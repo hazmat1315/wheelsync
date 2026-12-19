@@ -1,0 +1,958 @@
+import Combine
+import Foundation
+
+/// Owns the link to the desktop: discovery, connection, pairing, the mirror of the server's state,
+/// and local echo. Views observe this object and call its intent methods; they never see the wire.
+///
+/// Logic lives in the value types under `Link/`. This class performs their effects.
+@MainActor
+final class LinkController: ObservableObject {
+    // MARK: Published state
+
+    @Published private(set) var phase: LinkSession.Phase = .idle
+    @Published private(set) var serverName: String?
+    @Published private(set) var desktops: [DiscoveredDesktop] = []
+    @Published private(set) var browserIssue: String?
+    /// True once a session has been live: the decks stay on screen through reconnects.
+    @Published private(set) var showsSurface = false
+    @Published private(set) var roundTripMs: Int?
+
+    @Published private(set) var decks: [DeckState] = DeckID.allCases.map { DeckState(deck: $0) }
+    @Published private(set) var mixer = MixerState()
+    @Published private(set) var tracks: [TrackSummary?] = [nil, nil]
+    @Published private(set) var loading: [DeckID: TrackSummary] = [:]
+
+    @Published private(set) var library = LibraryState()
+    @Published private(set) var youTube = YouTubeState()
+    @Published private(set) var downloads: [DownloadItem] = []
+    @Published private(set) var toasts: [Toast] = []
+    @Published private(set) var cueMonitor: CueMonitorState = .off
+    @Published private(set) var hasHeadphones = false
+    @Published private var echo = ControlEcho()
+
+    // MARK: High-rate state, polled by renderers instead of published
+
+    private(set) var playheads: [PlayheadTracker] = [PlayheadTracker(), PlayheadTracker()]
+    private(set) var platters: [PlatterAngle] = [PlatterAngle(), PlatterAngle()]
+    private(set) var deckMeters: [MeterBallistics] = [MeterBallistics(), MeterBallistics()]
+    private(set) var masterMeters: [MeterBallistics] = [MeterBallistics(), MeterBallistics()]
+    private(set) var waveforms = WaveformStore()
+
+    // MARK: Dependencies
+
+    private let store: any PairingStore
+    private let browser: any DesktopBrowsing
+    private let cueOutput: any CueOutput
+    private let makeTransport: (DesktopAddress) -> any LinkTransport
+    private let clock: () -> Double
+
+    // MARK: Connection internals
+
+    private enum PendingRequest {
+        case library(requestID: UInt32)
+        case playlists
+        case youTubeSearch(requestID: UInt32)
+        case download(requestID: UInt32)
+        case load(DeckID)
+        case waveform
+        case cueStream
+    }
+
+    private static let libraryTimeout = 10.0
+    private static let youTubeTimeout = 45.0
+    private static let loadTimeout = 30.0
+
+    private var session: LinkSession
+    private var transport: (any LinkTransport)?
+    private var sequencer = FrameSequencer()
+    private var target: DesktopAddress?
+    private var pending: [UInt32: PendingRequest] = [:]
+    private var lastRequestID: UInt32 = 0
+    private var libraryRequestedAt = 0.0
+    private var youTubeRequestedAt = 0.0
+    private var loadRequestedAt: [DeckID: Double] = [:]
+    private var lastToastID = 0
+    private var timer: Timer?
+    private var isSuspended = false
+
+    /// Fingers on platters / CUE buttons right now, and what the server last heard about them. They
+    /// differ after a link drop, and the server must not be left holding a record.
+    private var platterHeld: Set<DeckID> = []
+    private var platterHeldOnServer: Set<DeckID> = []
+    private var cueHeld: Set<DeckID> = []
+    private var cueHeldOnServer: Set<DeckID> = []
+
+    private var cueReceiver: CueStreamReceiver?
+
+    init(
+        store: any PairingStore,
+        browser: any DesktopBrowsing,
+        cueOutput: any CueOutput,
+        deviceName: String,
+        appVersion: String,
+        clock: @escaping () -> Double = LinkController.monotonicSeconds,
+        makeTransport: @escaping (DesktopAddress) -> any LinkTransport
+    ) {
+        self.store = store
+        self.browser = browser
+        self.cueOutput = cueOutput
+        self.clock = clock
+        self.makeTransport = makeTransport
+        let identity = LinkSession.Identity(
+            clientID: store.clientID, deviceName: deviceName, appVersion: appVersion)
+        session = LinkSession(identity: identity) { serverID in
+            MainActor.assumeIsolated {
+                store.token(forServer: serverID)
+            }
+        }
+        browser.onChange = { [weak self] found in
+            self?.desktopsChanged(found)
+        }
+        browser.onIssue = { [weak self] issue in
+            self?.browserIssue = issue
+        }
+        cueOutput.onRouteChange = { [weak self] in
+            self?.updateHeadphones()
+        }
+    }
+
+    nonisolated static func monotonicSeconds() -> Double {
+        return Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
+    var now: Double {
+        return clock()
+    }
+
+    var isLive: Bool {
+        return phase == .live
+    }
+
+    // MARK: - Lifecycle
+
+    /// Starts discovery and the 10 Hz housekeeping timer.
+    func start() {
+        browser.start()
+        updateHeadphones()
+        guard timer == nil else {
+            return
+        }
+        let newTimer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.tick()
+            }
+        }
+        // `.common` keeps heartbeats going while the user scrolls the library.
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
+    }
+
+    /// iOS is about to freeze the app: leave cleanly instead of timing out on the desktop.
+    func suspend() {
+        guard !isSuspended, target != nil else {
+            return
+        }
+        switch phase {
+        case .idle, .stopped:
+            return
+        default:
+            isSuspended = true
+            run(session.stop())
+        }
+    }
+
+    func resume() {
+        guard isSuspended else {
+            return
+        }
+        isSuspended = false
+        run(session.start(knownServerID: session.serverID, now: now))
+    }
+
+    // MARK: - Connecting
+
+    func connect(to desktop: DiscoveredDesktop) {
+        guard desktop.isCompatible else {
+            showToast("Update required: this desktop speaks a different protocol version.", true)
+            return
+        }
+        connect(address: desktop.address, serverID: desktop.serverID)
+    }
+
+    /// Returns false when the text isn't a usable `host:port`.
+    func connect(typed text: String) -> Bool {
+        guard let address = DesktopAddress.parse(text) else {
+            return false
+        }
+        let label = address.display
+        store.typedAddresses = Array(
+            ([label] + store.typedAddresses.filter { $0 != label }).prefix(5))
+        connect(address: address, serverID: store.serverID(forAddress: label))
+        return true
+    }
+
+    var typedAddresses: [String] {
+        return store.typedAddresses
+    }
+
+    func disconnect() {
+        isSuspended = false
+        // Don't jump straight back in at the next launch.
+        store.lastServerID = nil
+        run(session.stop())
+        target = nil
+    }
+
+    func retryNow() {
+        run(session.retryNow(now: now))
+    }
+
+    func submitPin(_ pin: String) {
+        run(session.submitPin(pin, now: now))
+    }
+
+    private func connect(address: DesktopAddress, serverID: String?) {
+        // Leave the old desktop first, so its Goodbye and cleanup don't hit the new session.
+        run(session.stop())
+        isSuspended = false
+        target = address
+        resetMirror()
+        run(session.start(knownServerID: serverID, now: now))
+    }
+
+    private func desktopsChanged(_ found: [DiscoveredDesktop]) {
+        desktops = found
+        guard phase == .idle, let last = store.lastServerID, store.token(forServer: last) != nil,
+            let match = found.first(where: { $0.serverID == last && $0.isCompatible })
+        else {
+            return
+        }
+        connect(to: match)
+    }
+
+    /// The first attempt uses what the user picked. Retries alternate with whatever mDNS currently
+    /// advertises for the same desktop, in case its address changed.
+    private func currentAddress() -> DesktopAddress? {
+        if session.backoff.attempt % 2 == 1, let id = session.serverID,
+            let match = desktops.first(where: { $0.serverID == id })
+        {
+            return match.address
+        }
+        return target
+    }
+
+    private func resetMirror() {
+        showsSurface = false
+        roundTripMs = nil
+        decks = DeckID.allCases.map { DeckState(deck: $0) }
+        mixer = MixerState()
+        tracks = [nil, nil]
+        loading = [:]
+        library = LibraryState()
+        youTube = YouTubeState()
+        downloads = []
+        playheads = [PlayheadTracker(), PlayheadTracker()]
+        platters = [PlatterAngle(), PlatterAngle()]
+        platterHeldOnServer = []
+        cueHeldOnServer = []
+        waveforms.removeAll()
+        echo.reset()
+    }
+
+    // MARK: - Session effects
+
+    private func run(_ effects: [LinkSession.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .openTransport:
+                openTransport()
+            case .closeTransport:
+                transport?.close()
+                transport = nil
+            case .send(let message):
+                transmit(message)
+            case .sendAndClose(let message):
+                if let data = try? FrameCodec.encode(message, seq: sequencer.next()) {
+                    transport?.sendAndClose(data)
+                } else {
+                    transport?.close()
+                }
+                transport = nil
+            case .saveToken(let serverID, let token):
+                store.setToken(token, forServer: serverID)
+            case .forgetToken(let serverID):
+                store.setToken(nil, forServer: serverID)
+            case .becameLive:
+                becameLive()
+            case .lostLive:
+                lostLive()
+            }
+        }
+        publishSession()
+    }
+
+    private func publishSession() {
+        if phase != session.phase {
+            phase = session.phase
+        }
+        if serverName != session.serverName && session.serverName != nil {
+            serverName = session.serverName
+        }
+        if case .stopped = session.phase, !isSuspended, showsSurface {
+            showsSurface = false
+        }
+    }
+
+    private func openTransport() {
+        transport?.close()
+        transport = nil
+        guard let address = currentAddress() else {
+            return
+        }
+        sequencer = FrameSequencer()
+        pending.removeAll()
+        let newTransport = makeTransport(address)
+        newTransport.onEvent = { [weak self, weak newTransport] event in
+            guard let self = self, let source = newTransport, self.transport === source else {
+                return
+            }
+            self.handle(event)
+        }
+        transport = newTransport
+        newTransport.open()
+    }
+
+    private func handle(_ event: TransportEvent) {
+        switch event {
+        case .opened:
+            run(session.transportOpened(now: now))
+        case .message(let data):
+            // Unknown types and malformed frames are dropped, never fatal (§3.3).
+            guard let frame = try? FrameCodec.decode(data) else {
+                return
+            }
+            run(session.received(frame.message, now: now))
+            apply(frame.message)
+        case .closed:
+            transport = nil
+            run(session.transportClosed(now: now))
+        }
+    }
+
+    @discardableResult
+    private func transmit(_ message: LinkMessage) -> UInt32? {
+        guard let transport = transport else {
+            return nil
+        }
+        let seq = sequencer.next()
+        guard let data = try? FrameCodec.encode(message, seq: seq) else {
+            return nil
+        }
+        transport.send(data)
+        return seq
+    }
+
+    /// Sends a command if the session is live. Nothing is queued while disconnected: replaying old
+    /// gestures after a reconnect would be worse than losing them.
+    @discardableResult
+    private func send(_ message: LinkMessage) -> UInt32? {
+        guard session.phase == .live else {
+            return nil
+        }
+        return transmit(message)
+    }
+
+    private func send(_ message: LinkMessage, expecting request: PendingRequest) -> Bool {
+        guard let seq = send(message) else {
+            return false
+        }
+        pending[seq] = request
+        if pending.count > 256 {
+            // Successful replies don't quote a seq, so old entries are simply aged out.
+            pending = pending.filter { seq &- $0.key < 128 }
+        }
+        return true
+    }
+
+    private func nextRequestID() -> UInt32 {
+        lastRequestID = lastRequestID &+ 1
+        return lastRequestID
+    }
+
+    private func becameLive() {
+        showsSurface = true
+        if let id = session.serverID {
+            store.lastServerID = id
+            if case .hostPort = target, let label = target?.display {
+                store.setServerID(id, forAddress: label)
+            }
+        }
+        echo.reset()
+        waveforms.dropPending()
+        reconcileHeldButtons()
+        refreshLibrary()
+        requestPlaylists()
+    }
+
+    private func lostLive() {
+        echo.reset()
+        pending.removeAll()
+        loading = [:]
+        roundTripMs = nil
+        library.requestID = nil
+        youTube.requestID = nil
+        deckMeters = [MeterBallistics(), MeterBallistics()]
+        masterMeters = [MeterBallistics(), MeterBallistics()]
+        for index in downloads.indices where downloads[index].isActive {
+            downloads[index].isInterrupted = true
+        }
+        stopCueOutput()
+        cueMonitor = .off
+    }
+
+    /// After a reconnect, tell the server about touches that started or ended while we were away.
+    private func reconcileHeldButtons() {
+        for deck in DeckID.allCases {
+            if platterHeldOnServer.contains(deck) != platterHeld.contains(deck) {
+                sendPlatter(deck, touched: platterHeld.contains(deck))
+            }
+            // A CUE press isn't replayed (it would jump the deck); only a missed release is.
+            if cueHeldOnServer.contains(deck) && !cueHeld.contains(deck) {
+                sendCue(deck, down: false)
+            }
+        }
+    }
+
+    // MARK: - Housekeeping
+
+    func tick() {
+        let time = now
+        run(session.tick(now: time))
+        if echo.hasExpired(now: time) {
+            echo.expire(now: time)
+        }
+        if toasts.contains(where: { $0.expires <= time }) {
+            toasts.removeAll { $0.expires <= time }
+        }
+        guard isLive else {
+            return
+        }
+        planWaveforms(time)
+        if library.isLoading && time - libraryRequestedAt > LinkController.libraryTimeout {
+            library.requestID = nil
+            library.error = "The desktop didn't answer."
+        }
+        if youTube.isSearching && time - youTubeRequestedAt > LinkController.youTubeTimeout {
+            youTube.requestID = nil
+            youTube.error = "The search took too long."
+        }
+        for (deck, started) in loadRequestedAt
+        where loading[deck] != nil && time - started > LinkController.loadTimeout {
+            loading[deck] = nil
+        }
+    }
+
+    private func planWaveforms(_ time: Double) {
+        for deck in DeckID.allCases {
+            guard let track = tracks[deck.index] else {
+                continue
+            }
+            let requests = waveforms.plan(
+                trackID: track.id, positionS: playheads[deck.index].position(at: time),
+                lookaheadS: 20, now: time, nextRequestID: { self.nextRequestID() })
+            for request in requests {
+                _ = send(.waveformRequest(request), expecting: .waveform)
+            }
+        }
+    }
+
+    func showToast(_ text: String, _ isWarning: Bool) {
+        guard toasts.last?.text != text else {
+            return
+        }
+        lastToastID += 1
+        toasts.append(
+            Toast(id: lastToastID, text: text, isWarning: isWarning, expires: now + 4))
+        if toasts.count > 3 {
+            toasts.removeFirst()
+        }
+    }
+
+    // MARK: - Incoming state
+
+    private func apply(_ message: LinkMessage) {
+        guard session.phase == .live else {
+            return
+        }
+        switch message {
+        case .deckState(let state):
+            applyDeckState(state)
+        case .deckPosition(let position):
+            applyPosition(position)
+        case .mixerState(let state):
+            if mixer != state {
+                mixer = state
+            }
+        case .trackInfo(let deck, let track, _):
+            applyTrackInfo(deck, track)
+        case .meters(let meters):
+            let time = now
+            deckMeters[0].update(meters.deckA, now: time)
+            deckMeters[1].update(meters.deckB, now: time)
+            masterMeters[0].update(meters.masterL, now: time)
+            masterMeters[1].update(meters.masterR, now: time)
+        case .pong:
+            updateRoundTrip()
+        case .waveformData(let data):
+            _ = waveforms.receive(data)
+        case .libraryResults(let requestID, let total, let offset, let page):
+            _ = library.receive(
+                requestID: requestID, total: Int(total), offset: Int(offset), page: page)
+        case .playlists(_, let playlists):
+            library.playlists = playlists
+        case .youTubeResults(let requestID, let results):
+            if youTube.requestID == requestID {
+                youTube.requestID = nil
+                youTube.results = results
+                youTube.error = results.isEmpty ? "No results." : nil
+            }
+        case .downloadProgress(let requestID, let stage, let percent, let trackID, let text):
+            applyDownload(requestID, stage, percent, trackID, text)
+        case .cueStreamConfig(let config):
+            applyCueConfig(config)
+        case .cueAudio(let packet):
+            cueReceiver?.receive(packet)
+        case .error(let code, let refSeq, let text):
+            applyError(code: code, refSeq: refSeq, text: text)
+        case .notice(let level, let text):
+            showToast(text, level == .warning)
+        default:
+            break
+        }
+    }
+
+    private func updateRoundTrip() {
+        guard let micros = session.clock.lastRoundTripUs else {
+            return
+        }
+        let rounded = Int((Double(micros) / 1000).rounded())
+        if roundTripMs != rounded {
+            roundTripMs = rounded
+        }
+    }
+
+    private func applyDeckState(_ state: DeckState) {
+        let index = state.deck.index
+        let previous = decks[index]
+        if previous != state {
+            decks[index] = state
+        }
+        playheads[index].durationS = state.durationS
+        playheads[index].isHeld = state.jogTouched || platterHeld.contains(state.deck)
+        if state.loopActive, let start = state.loopInS, let end = state.loopOutS, start < end {
+            playheads[index].loop = start...end
+        } else {
+            playheads[index].loop = nil
+        }
+        if previous.trackID != state.trackID {
+            let time = now
+            playheads[index].update(
+                positionS: state.positionS, playing: state.playing,
+                tempo: Double(state.tempoRatio), sampledAt: time, now: time)
+        }
+    }
+
+    private func applyPosition(_ position: DeckPosition) {
+        let time = now
+        let sampledAt = session.clock.clientSeconds(serverUs: position.serverTimeUs) ?? time
+        playheads[position.deck.index].update(
+            positionS: position.positionS, playing: position.playing,
+            tempo: Double(position.effectiveTempo), sampledAt: sampledAt, now: time)
+    }
+
+    private func applyTrackInfo(_ deck: DeckID, _ track: TrackSummary?) {
+        tracks[deck.index] = track
+        loading[deck] = nil
+        waveforms.retain(Set(tracks.compactMap { $0?.id }))
+        planWaveforms(now)
+    }
+
+    private func applyDownload(
+        _ requestID: UInt32, _ stage: DownloadStage, _ percent: Float, _ trackID: UInt64?,
+        _ text: String
+    ) {
+        guard let index = downloads.firstIndex(where: { $0.id == requestID }) else {
+            return
+        }
+        downloads[index].stage = stage
+        downloads[index].percent = Double(percent)
+        downloads[index].trackID = trackID
+        downloads[index].message = text
+        if stage == .done {
+            if !text.isEmpty {
+                downloads[index].title = text
+            }
+            refreshLibrary()
+        }
+    }
+
+    private func applyError(code: UInt16, refSeq: UInt32, text: String) {
+        let request = pending.removeValue(forKey: refSeq)
+        switch request {
+        case .library(let requestID):
+            if library.requestID == requestID {
+                library.requestID = nil
+                library.error = text
+            }
+        case .youTubeSearch(let requestID):
+            if youTube.requestID == requestID {
+                youTube.requestID = nil
+                youTube.error = text
+            }
+        case .download(let requestID):
+            applyDownload(requestID, .failed, 0, nil, text)
+        case .load(let deck):
+            loading[deck] = nil
+            showToast("Deck \(deck.label): \(text)", true)
+        case .waveform:
+            // Usually "track no longer loaded". The planner asks again if it still matters.
+            break
+        case .cueStream:
+            cueMonitor = .unavailable(text)
+        case .playlists, .none:
+            showToast(text, true)
+        }
+    }
+
+    // MARK: - Controls with local echo
+
+    func value(_ id: ControlID) -> Float {
+        return echo.localValue(id, now: now) ?? id.value(mixer: mixer, decks: decks)
+    }
+
+    func beginEdit(_ id: ControlID) {
+        guard isLive else {
+            return
+        }
+        echo.begin(id, value: value(id))
+    }
+
+    func edit(_ id: ControlID, _ newValue: Float) {
+        let clamped = id.clamp(newValue)
+        guard isLive, clamped != value(id) else {
+            return
+        }
+        echo.change(id, value: clamped, now: now)
+        send(id.message(value: clamped, pitchRangePct: pitchRange(for: id)))
+    }
+
+    func endEdit(_ id: ControlID) {
+        echo.end(id, now: now)
+    }
+
+    func resetControl(_ id: ControlID) {
+        edit(id, id.defaultValue)
+    }
+
+    func toggleHeadphoneCue(_ deck: DeckID) {
+        let id = ControlID.headphoneCue(deck)
+        edit(id, value(id) > 0.5 ? 0 : 1)
+    }
+
+    /// Changes the fader range without changing the tempo (as far as the new range allows).
+    func setPitchRange(_ deck: DeckID, _ rangePct: UInt8) {
+        let state = decks[deck.index]
+        let position = PitchMath.position(forRatio: state.tempoRatio, rangePct: rangePct)
+        send(.pitch(deck, position: position, rangePct: rangePct))
+    }
+
+    func setCrossfaderCurve(_ curve: CrossfaderCurve) {
+        send(.crossfaderCurve(curve))
+    }
+
+    private func pitchRange(for id: ControlID) -> UInt8 {
+        if case .pitch(let deck) = id {
+            return decks[deck.index].pitchRangePct
+        }
+        return 0
+    }
+
+    // MARK: - Deck controls
+
+    func togglePlay(_ deck: DeckID) {
+        send(.transport(deck, .togglePlay))
+    }
+
+    func cuePressed(_ deck: DeckID) {
+        cueHeld.insert(deck)
+        sendCue(deck, down: true)
+    }
+
+    func cueReleased(_ deck: DeckID) {
+        cueHeld.remove(deck)
+        sendCue(deck, down: false)
+    }
+
+    private func sendCue(_ deck: DeckID, down: Bool) {
+        guard send(.transport(deck, down ? .cueDown : .cueUp)) != nil else {
+            return
+        }
+        if down {
+            cueHeldOnServer.insert(deck)
+        } else {
+            cueHeldOnServer.remove(deck)
+        }
+    }
+
+    func jumpToStart(_ deck: DeckID) {
+        send(.transport(deck, .jumpToStart))
+    }
+
+    func seek(_ deck: DeckID, to positionS: Double) {
+        let duration = decks[deck.index].durationS
+        guard decks[deck.index].trackID != nil, duration > 0 else {
+            return
+        }
+        send(.seek(deck, positionS: min(max(0, positionS), duration)))
+    }
+
+    func hotCue(_ deck: DeckID, _ index: Int, _ action: HotCueAction) {
+        guard (0..<LinkProtocol.hotCueCount).contains(index) else {
+            return
+        }
+        send(.hotCue(deck, index: UInt8(index), action))
+    }
+
+    func loop(_ deck: DeckID, _ action: LoopAction, beats: Float = 0) {
+        send(.loop(deck, action, beats: beats))
+    }
+
+    func toggleSync(_ deck: DeckID) {
+        send(.sync(deck, decks[deck.index].syncEnabled ? .disable : .enable))
+    }
+
+    func toggleFX(_ deck: DeckID, _ kind: FXKind) {
+        let slot = decks[deck.index].slot(kind)
+        send(.fx(deck, kind, slot.enabled ? .off : .on, amount: slot.amount, beats: slot.beats))
+    }
+
+    func setFX(_ deck: DeckID, _ kind: FXKind, amount: Float? = nil, beats: Float? = nil) {
+        let slot = decks[deck.index].slot(kind)
+        send(
+            .fx(
+                deck, kind, .setParams, amount: amount ?? slot.amount, beats: beats ?? slot.beats))
+    }
+
+    // MARK: - Jog wheel
+
+    func platterGrabbed(_ deck: DeckID) {
+        let time = now
+        let playhead = playheads[deck.index].position(at: time)
+        platterHeld.insert(deck)
+        playheads[deck.index].isHeld = true
+        platters[deck.index].grab(playhead: playhead)
+        sendPlatter(deck, touched: true)
+    }
+
+    func platterReleased(_ deck: DeckID) {
+        platterHeld.remove(deck)
+        playheads[deck.index].isHeld = decks[deck.index].jogTouched
+        platters[deck.index].release(playhead: playheads[deck.index].position(at: now))
+        sendPlatter(deck, touched: false)
+    }
+
+    private func sendPlatter(_ deck: DeckID, touched: Bool) {
+        guard send(.jogTouch(deck, touched: touched)) != nil else {
+            return
+        }
+        if touched {
+            platterHeldOnServer.insert(deck)
+        } else {
+            platterHeldOnServer.remove(deck)
+        }
+    }
+
+    /// One display frame of accumulated jog movement.
+    func jogMoved(_ deck: DeckID, _ delta: JogTracker.Delta) {
+        let index = deck.index
+        if delta.mode == .scratch {
+            platters[index].rotate(byRevs: delta.revs)
+        }
+        guard send(.jog(deck, delta.mode, deltaRevs: Float(delta.revs))) != nil,
+            decks[index].trackID != nil
+        else {
+            return
+        }
+        // Scratching moves the record; so does the ring while the deck is paused (search).
+        if delta.mode == .scratch || !playheads[index].isPlaying {
+            playheads[index].scrub(bySeconds: delta.revs * LinkProtocol.secondsPerRevolution)
+        }
+    }
+
+    func playheadPosition(_ deck: DeckID) -> Double {
+        return playheads[deck.index].position(at: now)
+    }
+
+    func platterRevolutions(_ deck: DeckID) -> Double {
+        return platters[deck.index].revolutions(playhead: playheadPosition(deck))
+    }
+
+    // MARK: - Library
+
+    func searchLibrary(_ query: String) {
+        library.query = query
+        library.playlist = nil
+        requestLibraryPage(offset: 0)
+    }
+
+    func openPlaylist(_ playlist: PlaylistSummary?) {
+        library.playlist = playlist
+        library.query = ""
+        requestLibraryPage(offset: 0)
+    }
+
+    func refreshLibrary() {
+        requestLibraryPage(offset: 0)
+    }
+
+    func loadMoreLibrary() {
+        if library.canLoadMore {
+            requestLibraryPage(offset: library.tracks.count)
+        }
+    }
+
+    private func requestLibraryPage(offset: Int) {
+        let id = nextRequestID()
+        let limit = LibraryState.pageSize
+        let message: LinkMessage
+        if let playlist = library.playlist {
+            message = .playlistTracksRequest(
+                requestID: id, playlistID: playlist.id, offset: UInt32(offset), limit: limit)
+        } else {
+            message = .libraryQuery(
+                requestID: id, query: library.query, offset: UInt32(offset), limit: limit)
+        }
+        if send(message, expecting: .library(requestID: id)) {
+            library.requestID = id
+            library.error = nil
+            libraryRequestedAt = now
+        }
+    }
+
+    func requestPlaylists() {
+        _ = send(.playlistsRequest(requestID: nextRequestID()), expecting: .playlists)
+    }
+
+    /// A playing deck is protected: loading would stop it dead.
+    func canLoad(_ deck: DeckID) -> Bool {
+        return isLive && !decks[deck.index].playing
+    }
+
+    func load(_ track: TrackSummary, on deck: DeckID) {
+        guard canLoad(deck) else {
+            showToast("Deck \(deck.label) is playing. Pause it before loading.", true)
+            return
+        }
+        let isReload = decks[deck.index].trackID == track.id
+        if send(.loadTrack(deck, trackID: track.id), expecting: .load(deck)), !isReload {
+            // Reloading the same track sends no new TrackInfo, so there is nothing to wait for.
+            loading[deck] = track
+            loadRequestedAt[deck] = now
+        }
+    }
+
+    // MARK: - YouTube
+
+    func searchYouTube(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        let id = nextRequestID()
+        let message = LinkMessage.youTubeSearch(requestID: id, query: trimmed, limit: 20)
+        if send(message, expecting: .youTubeSearch(requestID: id)) {
+            youTube.query = trimmed
+            youTube.requestID = id
+            youTube.error = nil
+            youTube.results = []
+            youTubeRequestedAt = now
+        }
+    }
+
+    func download(_ result: YouTubeResult) {
+        download(url: result.url, title: result.title)
+    }
+
+    func retryDownload(_ item: DownloadItem) {
+        downloads.removeAll { $0.id == item.id }
+        download(url: item.url, title: item.title)
+    }
+
+    func downloadItem(forURL url: String) -> DownloadItem? {
+        return downloads.last { $0.url == url }
+    }
+
+    private func download(url: String, title: String) {
+        if let existing = downloadItem(forURL: url), existing.isActive {
+            return
+        }
+        let id = nextRequestID()
+        let message = LinkMessage.youTubeDownload(requestID: id, url: url)
+        if send(message, expecting: .download(requestID: id)) {
+            downloads.append(DownloadItem(id: id, url: url, title: title))
+        }
+    }
+
+    // MARK: - Headphone monitoring
+
+    func toggleCueMonitor() {
+        switch cueMonitor {
+        case .off:
+            if send(.cueStreamRequest(.pcmFallback), expecting: .cueStream) {
+                cueMonitor = .requesting
+            }
+        case .requesting, .playing:
+            send(.cueStreamRequest(.stop))
+            stopCueOutput()
+            cueMonitor = .off
+        case .unavailable:
+            break
+        }
+    }
+
+    private func applyCueConfig(_ config: CueStreamConfig) {
+        // Replies to a stop request arrive after we've already switched off.
+        guard cueMonitor == .requesting || cueMonitor == .playing else {
+            return
+        }
+        guard config.accepted else {
+            stopCueOutput()
+            cueMonitor = .unavailable(
+                config.reason.isEmpty ? "The desktop has no headphone stream." : config.reason)
+            return
+        }
+        do {
+            let receiver = try CueStreamReceiver(config: config)
+            try cueOutput.start(buffer: receiver.buffer, sampleRate: Double(config.sampleRate))
+            cueReceiver = receiver
+            cueMonitor = .playing
+            updateHeadphones()
+        } catch {
+            send(.cueStreamRequest(.stop))
+            stopCueOutput()
+            cueMonitor = .unavailable("This iPad can't play the stream the desktop offered.")
+        }
+    }
+
+    private func stopCueOutput() {
+        cueReceiver = nil
+        cueOutput.stop()
+    }
+
+    private func updateHeadphones() {
+        let connected = cueOutput.hasHeadphones
+        if hasHeadphones != connected {
+            hasHeadphones = connected
+        }
+    }
+}

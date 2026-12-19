@@ -16,6 +16,9 @@ pairings.json
 .DS_Store
 Thumbs.db
 
-# Future iPad project
+# iPad project: XcodeGen output and builds
+/ipad/*.xcodeproj/
+/ipad/Wheelsync/Info.plist
+/ipad/build/
 xcuserdata/
 DerivedData/

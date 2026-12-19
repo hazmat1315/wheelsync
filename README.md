@@ -3,11 +3,11 @@
 A two-device virtual DJ setup:
 
 * **Desktop app** (this repo, `desktop/`). Holds the song library, which you build by searching and downloading from YouTube with `yt-dlp`. Runs the two-deck audio engine and mixer, and plays the master output on the computer's sound card.
-* **iPad app** (next build session). A touch controller with jog wheels, faders, EQ/FX pads and library browsing. It connects to the desktop over the local Wi-Fi.
+* **iPad app** (`ipad/`). A touch controller with jog wheels, faders, EQ/FX pads and library browsing. It connects to the desktop over the local Wi-Fi.
 
 The desktop always produces the audio. The iPad is a remote control and, later, a headphone-cue monitor. They talk over **Wheelsync Link**, a small binary WebSocket protocol on the LAN with mDNS discovery. The protocol is fully specified in **[PROTOCOL.md](PROTOCOL.md)**.
 
-> Status: **Session A**. The protocol spec and desktop core are done: engine, library, YouTube import, Link server, and an egui shell. The iPad app is not started yet.
+> Status: the protocol spec, the desktop core and the first version of the iPad app are in place. See [ipad/README.md](ipad/README.md) for the iPad app.
 
 ## Architecture
 
@@ -120,7 +120,7 @@ The tests cover:
 
 ## Roadmap
 
-1. **Session B: iPad app** (SwiftUI) implementing PROTOCOL.md: discovery, pairing, decks with jog wheels, mixer, FX pads, library, waveforms, and local echo.
+1. **iPad app** (SwiftUI) implementing PROTOCOL.md: first version done, see `ipad/`.
 2. **Headphone cue stream**: encode the existing cue bus (`Engine::render_with_cue`) and send it as `CueAudio` frames. The wire format is already specified; the codec choice is an open question below.
 3. **Key-lock / time-stretch** (replace the resampler in `Deck::read_frame`) and **musical key detection** (the `MusicalKey` type is already plumbed through the library, protocol and UI).
 4. Persist hot cues, beat grids and user BPM corrections per track. Add beat-grid editing.
