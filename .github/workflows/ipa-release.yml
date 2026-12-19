@@ -17,43 +17,22 @@ permissions:
 
 # Xcode is pinned to exactly 26.6, the newest on the macos-26 runner images. If the app needs an API
 # that 26.6 doesn't ship, change the app to use an older API. Don't move this pin.
+#
+# One job. Measured on the old two-job pipeline, the biggest cost was the iPhone simulator's cold
+# boot plus app install and launch: 2.5-4.5 minutes inside `xcodebuild test`, every run. So the
+# simulator starts booting in the background at the beginning of the job, and the Debug test
+# build and the Release device build run while it boots. The tests then run on a simulator that
+# is already up. The IPA is published only if the tests pass: "Create prerelease" is the last
+# step, and a failure in any earlier step skips it.
+
+env:
+  XCODEGEN_VERSION: 2.49.1
+  XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+  SIM_NAME: iPhone 17 Pro
+  DERIVED_DATA: build/dd  # relative to ipad/, which .gitignore already ignores (/ipad/build/)
 
 jobs:
-  test:
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: 26.6
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate project
-        working-directory: ipad
-        run: xcodegen generate
-      - name: Wait for the simulator
-        # On a fresh runner xcodebuild can start before CoreSimulator has registered any devices, and
-        # then fails with "Unable to find a device".
-        run: |
-          for attempt in $(seq 1 12); do
-            if xcrun simctl list devices available | grep -q "iPhone 17 Pro ("; then
-              break
-            fi
-            echo "No iPhone 17 Pro yet (attempt $attempt)"
-            sleep 10
-          done
-          xcrun simctl list runtimes
-          xcrun simctl list devices available
-      - name: Run unit tests
-        working-directory: ipad
-        run: |
-          xcodebuild test -project Wheelsync.xcodeproj -scheme Wheelsync \
-            -only-testing:WheelsyncTests \
-            -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
-
-  release:
-    needs: test
+  test-and-release:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -63,25 +42,113 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: 26.6
+
+      - name: Start booting the simulator
+        # Pick the iPhone 17 Pro on the newest iOS runtime the pinned SDK supports (xcodebuild
+        # picked that same device when it was given the name), then boot it in the background.
+        # On a fresh runner CoreSimulator can take a few seconds to register devices, so this waits
+        # for the device first.
+        run: |
+          set -euo pipefail
+          sysctl -n hw.ncpu machdep.cpu.brand_string || true
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          udid=""
+          for attempt in $(seq 1 12); do
+            udid=$(xcrun simctl list devices available -j | python3 -I -c '
+          import json, sys
+          name, sdk = sys.argv[1], tuple(int(p) for p in sys.argv[2].split("."))
+          def ver(key):  # com.apple.CoreSimulator.SimRuntime.iOS-26-5 -> (26, 5)
+              return tuple(int(p) for p in key.rsplit(".", 1)[1].split("-")[1:])
+          found = [(ver(rt), d["udid"]) for rt, devs in json.load(sys.stdin)["devices"].items()
+                   if ".SimRuntime.iOS-" in rt for d in devs if d["name"] == name]
+          usable = [f for f in found if f[0] <= sdk] or found
+          print(max(usable)[1] if usable else "")
+          ' "$SIM_NAME" "$sdk")
+            [ -n "$udid" ] && break
+            echo "No $SIM_NAME yet (attempt $attempt)"
+            sleep 10
+          done
+          if [ -z "$udid" ]; then
+            xcrun simctl list runtimes
+            xcrun simctl list devices available
+            echo "::error::No $SIM_NAME simulator on this runner"
+            exit 1
+          fi
+          echo "Simulator: $SIM_NAME $udid (iOS SDK $sdk)"
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          # bootstatus -b boots the device and waits for it, including first-boot data migration.
+          nohup xcrun simctl bootstatus "$udid" -b > "$RUNNER_TEMP/sim-boot.log" 2>&1 &
+
       - name: Install XcodeGen
-        run: brew install xcodegen
+        # The prebuilt release binary (about 6 MB) installs in seconds. If the download or the
+        # checksum fails, fall back to Homebrew so a GitHub hiccup can't fail the build.
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/xcodegen-dl"
+          mkdir -p "$dir"
+          url="https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          if curl -fsSL --retry 3 --retry-delay 2 -o "$dir/xcodegen.zip" "$url" \
+             && echo "$XCODEGEN_SHA256  $dir/xcodegen.zip" | shasum -a 256 -c - \
+             && unzip -q "$dir/xcodegen.zip" -d "$dir" \
+             && "$dir/xcodegen/bin/xcodegen" --version; then
+            echo "$dir/xcodegen/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::XcodeGen $XCODEGEN_VERSION download failed; falling back to brew"
+            brew install xcodegen
+          fi
+
       - name: Generate project
         working-directory: ipad
         run: xcodegen generate
+
+      - name: Build for testing
+        working-directory: ipad
+        run: |
+          xcodebuild build-for-testing -project Wheelsync.xcodeproj -scheme Wheelsync \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath "$DERIVED_DATA" \
+            -quiet -skipMacroValidation -skipPackagePluginValidation \
+            COMPILER_INDEX_STORE_ENABLE=NO
+
       - name: Build device app and package the IPA
+        # Built before the tests so that it overlaps the simulator boot. It is published only by the
+        # last step, which runs only if the tests pass.
         working-directory: ipad
         run: |
           set -euo pipefail
           xcodebuild build -project Wheelsync.xcodeproj -scheme Wheelsync \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
+            -derivedDataPath "$DERIVED_DATA" \
+            -quiet -skipMacroValidation -skipPackagePluginValidation \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
           mkdir -p build/package/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/Wheelsync.app build/package/Payload/
+          cp -R "$DERIVED_DATA/Build/Products/Release-iphoneos/Wheelsync.app" build/package/Payload/
           # Ad-hoc signature only: sideloading tools re-sign it with the owner's Apple ID.
           codesign --force --sign - --timestamp=none build/package/Payload/Wheelsync.app
           (cd build/package && zip -qry "../Wheelsync-${GITHUB_SHA::7}.ipa" Payload)
+
+      - name: Wait for the simulator
+        # Usually already booted by now. If the background boot failed, this step only reports it:
+        # xcodebuild boots the simulator itself in the next step, as it always used to.
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          echo "--- background boot log"
+          cat "$RUNNER_TEMP/sim-boot.log" || true
+
+      - name: Run unit tests
+        working-directory: ipad
+        run: |
+          xcodebuild test-without-building -project Wheelsync.xcodeproj -scheme Wheelsync \
+            -only-testing:WheelsyncTests \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath "$DERIVED_DATA" \
+            -collect-test-diagnostics never
+
       - name: Create prerelease
+        # Runs only if every step above succeeded, so a failing test publishes nothing.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
