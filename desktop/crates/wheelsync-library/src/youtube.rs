@@ -5,6 +5,15 @@
 //! Audio is extracted to **M4A (AAC)**: symphonia, our pure-Rust decoder, has no Opus
 //! decoder, so YouTube's Opus/WebM streams are converted by ffmpeg when no native M4A
 //! stream is available.
+//!
+//! **Instant play** ([`YouTubeBackend::resolve_stream`]) asks yt-dlp for the direct URL of
+//! an audio format the engine can decode while it downloads — see [`STREAM_FORMAT`]. It is
+//! the same `bestaudio[ext=m4a]` the download prefers, so the stream and the downloaded
+//! file are normally the same bytes and the deck can switch between them sample-accurately.
+//!
+//! Downloads pass `--concurrent-fragments` ([`CONCURRENT_FRAGMENTS`]) so DASH/HLS formats
+//! fetch several fragments at once, and can be cancelled ([`CancelToken`]): the yt-dlp
+//! process is killed and its partial files removed.
 
 use crate::tools::{self, NotFound, Resolution, Tool};
 use serde_json::Value;
@@ -12,7 +21,25 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use thiserror::Error;
+
+/// Fragments yt-dlp downloads in parallel (`--concurrent-fragments`). Only formats split into
+/// fragments (DASH/HLS) benefit; single-file formats ignore it.
+pub const CONCURRENT_FRAGMENTS: u32 = 8;
+
+/// yt-dlp format selector for instant play. Only codecs the engine (symphonia, pure Rust)
+/// decodes while streaming qualify: AAC in MP4/M4A first (YouTube itag 140, also what the
+/// download keeps), then any AAC audio-only format, then MP3, and as a last resort a
+/// progressive MP4 with AAC audio (it carries video bytes too, but plays). Opus/WebM —
+/// YouTube's "bestaudio" for most videos — is *not* decodable here, so it is never picked.
+pub const STREAM_FORMAT: &str =
+    "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[acodec=mp3]/best[ext=mp4][acodec^=mp4a]";
+
+/// Format selector for library downloads (kept to M4A/AAC: see the module docs).
+pub const DOWNLOAD_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio/best";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct YtSearchResult {
@@ -47,6 +74,38 @@ pub enum DownloadEvent {
     Converting,
 }
 
+/// A direct, playable URL for a video's audio (see [`YouTubeBackend::resolve_stream`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StreamInfo {
+    /// Direct media URL (googlevideo.com for YouTube). Short-lived: resolve right before use.
+    pub url: String,
+    /// Headers yt-dlp says the request needs (User-Agent and friends).
+    pub http_headers: Vec<(String, String)>,
+    /// Container extension (`m4a`, `mp4`, `mp3`): the decoder's probe hint.
+    pub ext: String,
+    /// Audio codec as yt-dlp reports it (`mp4a.40.2`...).
+    pub acodec: String,
+    pub filesize: Option<u64>,
+    pub meta: YtMetadata,
+}
+
+/// Cancels a download (or anything else that polls it). Cloning shares the flag; cancelling
+/// twice is harmless.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> CancelToken {
+        CancelToken::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Downloaded {
     pub path: PathBuf,
@@ -64,6 +123,15 @@ pub enum YtError {
     Parse(String),
     #[error("not a YouTube URL or video id: {0}")]
     InvalidUrl(String),
+    /// YouTube refuses this video here: age-restricted, region-blocked, private, removed or
+    /// members-only. The message says which.
+    #[error("{0}")]
+    Restricted(String),
+    /// No format the engine can decode while streaming (download it instead).
+    #[error("no streamable audio format: {0}")]
+    NoStreamableFormat(String),
+    #[error("cancelled")]
+    Cancelled,
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -79,6 +147,138 @@ pub trait YouTubeBackend: Send + Sync {
         dest_dir: &Path,
         progress: &mut dyn FnMut(DownloadEvent),
     ) -> Result<Downloaded, YtError>;
+
+    /// [`Self::download`] that stops with [`YtError::Cancelled`] soon after `cancel` fires,
+    /// leaving no partial files behind. The default only checks before starting.
+    fn download_cancellable(
+        &self,
+        url: &str,
+        dest_dir: &Path,
+        progress: &mut dyn FnMut(DownloadEvent),
+        cancel: &CancelToken,
+    ) -> Result<Downloaded, YtError> {
+        if cancel.is_cancelled() {
+            return Err(YtError::Cancelled);
+        }
+        let r = self.download(url, dest_dir, progress);
+        if cancel.is_cancelled() {
+            return Err(YtError::Cancelled);
+        }
+        r
+    }
+
+    /// Direct URL of a streamable audio format of `url`, for instant play. Backends without
+    /// streaming report [`YtError::NoStreamableFormat`].
+    fn resolve_stream(&self, url: &str) -> Result<StreamInfo, YtError> {
+        Err(YtError::NoStreamableFormat(format!(
+            "this source cannot stream {url}"
+        )))
+    }
+}
+
+/// Turn yt-dlp's error output into a [`YtError`], recognising the "you can't watch this
+/// here" cases so the user gets a clear reason instead of a stack of yt-dlp text.
+pub fn classify_failure(code: Option<i32>, stderr: &str) -> YtError {
+    let lower = stderr.to_lowercase();
+    let reason = if lower.contains("confirm your age")
+        || lower.contains("age-restricted")
+        || lower.contains("inappropriate for some users")
+    {
+        Some("age-restricted on YouTube (needs a signed-in account)")
+    } else if lower.contains("available in your country")
+        || lower.contains("geo restrict")
+        || lower.contains("geo-restrict")
+        || lower.contains("blocked it in your country")
+    {
+        Some("not available in your country")
+    } else if lower.contains("private video") {
+        Some("this video is private")
+    } else if lower.contains("members-only") || lower.contains("join this channel") {
+        Some("members-only video")
+    } else if lower.contains("video unavailable") || lower.contains("has been removed") {
+        Some("video unavailable (removed or blocked)")
+    } else if lower.contains("requested format is not available") {
+        return YtError::NoStreamableFormat("no AAC/MP3 audio for this video (Opus only)".into());
+    } else {
+        None
+    };
+    match reason {
+        Some(r) => YtError::Restricted(format!("{r}: {}", last_error_line(stderr))),
+        None => YtError::Failed {
+            code,
+            stderr: stderr.trim().to_owned(),
+        },
+    }
+}
+
+fn last_error_line(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| l.contains("ERROR"))
+        .unwrap_or_else(|| stderr.trim())
+        .trim()
+}
+
+/// Whether yt-dlp's chosen format can be decoded while streaming.
+pub fn is_streamable(ext: &str, acodec: &str) -> bool {
+    let a = acodec.to_ascii_lowercase();
+    if a.starts_with("mp4a") || a == "aac" || a == "mp3" {
+        return true;
+    }
+    // yt-dlp leaves acodec unset or "none" for some audio-only m4a/mp3 entries.
+    (a.is_empty() || a == "none") && matches!(ext, "m4a" | "mp3")
+}
+
+/// Parse `--dump-json` output of a single-format selection into a [`StreamInfo`].
+/// Falls back to the first of `requested_formats` when the top level has no URL.
+pub fn parse_stream_json(json: &str) -> Result<StreamInfo, YtError> {
+    let v: Value = serde_json::from_str(json.trim()).map_err(|e| YtError::Parse(e.to_string()))?;
+    let meta = meta_from_json(&v).ok_or_else(|| YtError::Parse("missing id".into()))?;
+    let fmt = if str_field(&v, "url").is_some() {
+        &v
+    } else {
+        v.get("requested_formats")
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter()
+                    .find(|f| str_field(f, "acodec").is_some_and(|c| c != "none"))
+            })
+            .ok_or_else(|| YtError::Parse("yt-dlp gave no stream URL".into()))?
+    };
+    let url = str_field(fmt, "url").ok_or_else(|| YtError::Parse("no url".into()))?;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(YtError::NoStreamableFormat(format!(
+            "not a plain HTTP stream ({})",
+            str_field(fmt, "protocol").unwrap_or_default()
+        )));
+    }
+    let ext = str_field(fmt, "ext").unwrap_or_default();
+    let acodec = str_field(fmt, "acodec").unwrap_or_default();
+    if !is_streamable(&ext, &acodec) {
+        return Err(YtError::NoStreamableFormat(format!("{ext}/{acodec}")));
+    }
+    let http_headers = fmt
+        .get("http_headers")
+        .and_then(Value::as_object)
+        .map(|h| {
+            h.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let filesize = ["filesize", "filesize_approx"]
+        .iter()
+        .find_map(|k| fmt.get(*k).and_then(Value::as_f64))
+        .map(|f| f as u64);
+    Ok(StreamInfo {
+        url,
+        http_headers,
+        ext,
+        acodec,
+        filesize,
+        meta,
+    })
 }
 
 /// Extract an 11-character video id from a URL (watch, youtu.be, shorts, embed, music)
@@ -218,6 +418,8 @@ pub struct YtDlp {
     /// PATH for the yt-dlp process (its own helpers, such as a JavaScript runtime, are
     /// looked up there).
     pub child_path: Option<OsString>,
+    /// `--concurrent-fragments` for downloads.
+    pub concurrent_fragments: u32,
 }
 
 impl Default for YtDlp {
@@ -228,6 +430,7 @@ impl Default for YtDlp {
             yt_dlp_searched: vec![],
             ffmpeg_missing: None,
             child_path: None,
+            concurrent_fragments: CONCURRENT_FRAGMENTS,
         }
     }
 }
@@ -307,10 +510,10 @@ impl YtDlp {
     fn run_capture(&self, mut cmd: Command) -> Result<String, YtError> {
         let out = cmd.output().map_err(|e| self.spawn_err(e))?;
         if !out.status.success() {
-            return Err(YtError::Failed {
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            });
+            return Err(classify_failure(
+                out.status.code(),
+                &String::from_utf8_lossy(&out.stderr),
+            ));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
@@ -320,6 +523,53 @@ impl YtDlp {
         let mut c = self.program();
         c.arg("--version").stdin(Stdio::null());
         Ok(self.run_capture(c)?.trim().to_owned())
+    }
+
+    /// Arguments of a download (after the common ones from [`Self::command`]).
+    pub fn download_args(&self, url: &str, dest_dir: &Path) -> Vec<OsString> {
+        let mut a: Vec<OsString> = [
+            "--no-playlist",
+            "--newline",
+            "--progress",
+            "--concurrent-fragments",
+            &self.concurrent_fragments.max(1).to_string(),
+            "-f",
+            DOWNLOAD_FORMAT,
+            "--extract-audio",
+            "--audio-format",
+            "m4a",
+            "--audio-quality",
+            "0",
+            "--progress-template",
+            &format!(
+                "download:{PROGRESS_TAG}%(progress.status)s %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
+            ),
+            "--print",
+            &format!("after_move:{DONE_TAG}%(.{{id,title,uploader,channel,artist,creator,track,duration,webpage_url,filepath}})j"),
+            "-o",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        a.push(dest_dir.join("%(id)s.%(ext)s").into_os_string());
+        a.push("--".into());
+        a.push(url.into());
+        a
+    }
+
+    /// Arguments of [`YouTubeBackend::resolve_stream`].
+    pub fn resolve_args(url: &str) -> Vec<OsString> {
+        [
+            "--dump-json",
+            "--no-playlist",
+            "-f",
+            STREAM_FORMAT,
+            "--",
+            url,
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect()
     }
 
     fn checked_url(url: &str) -> Result<String, YtError> {
@@ -359,37 +609,28 @@ impl YouTubeBackend for YtDlp {
         dest_dir: &Path,
         progress: &mut dyn FnMut(DownloadEvent),
     ) -> Result<Downloaded, YtError> {
+        self.download_cancellable(url, dest_dir, progress, &CancelToken::new())
+    }
+
+    fn download_cancellable(
+        &self,
+        url: &str,
+        dest_dir: &Path,
+        progress: &mut dyn FnMut(DownloadEvent),
+        cancel: &CancelToken,
+    ) -> Result<Downloaded, YtError> {
         let url = Self::checked_url(url)?;
         if let Some(nf) = &self.ffmpeg_missing {
             return Err(YtError::NotInstalled(nf.clone()));
         }
+        if cancel.is_cancelled() {
+            return Err(YtError::Cancelled);
+        }
         std::fs::create_dir_all(dest_dir)?;
-        let template = dest_dir.join("%(id)s.%(ext)s");
         let mut c = self.command();
-        c.args([
-            "--no-playlist",
-            "--newline",
-            "--progress",
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio/best",
-            "--extract-audio",
-            "--audio-format",
-            "m4a",
-            "--audio-quality",
-            "0",
-            "--progress-template",
-            &format!(
-                "download:{PROGRESS_TAG}%(progress.status)s %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"
-            ),
-            "--print",
-            &format!("after_move:{DONE_TAG}%(.{{id,title,uploader,channel,artist,creator,track,duration,webpage_url,filepath}})j"),
-            "-o",
-        ])
-        .arg(&template)
-        .arg("--")
-        .arg(&url)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        c.args(self.download_args(&url, dest_dir))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = c.spawn().map_err(|e| self.spawn_err(e))?;
         let mut stderr = child.stderr.take().expect("piped");
         let err_thread = std::thread::spawn(move || {
@@ -397,24 +638,117 @@ impl YouTubeBackend for YtDlp {
             let _ = stderr.read_to_string(&mut s);
             s
         });
+        // Lines arrive on a channel so the cancel flag is checked even while yt-dlp is quiet.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().expect("piped");
+        let out_thread = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut done = None;
-        for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
-            let line = line?;
-            if let Some(ev) = parse_progress_line(&line) {
-                progress(ev);
-            } else if let Some(d) = parse_done_line(&line) {
-                done = Some(d);
+        let mut cancelled = false;
+        loop {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                let _ = child.kill();
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(line)) => {
+                    if let Some(ev) = parse_progress_line(&line) {
+                        progress(ev);
+                    } else if let Some(d) = parse_done_line(&line) {
+                        done = Some(d);
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.into());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         let status = child.wait()?;
+        let _ = out_thread.join();
         let stderr = err_thread.join().unwrap_or_default();
+        if cancelled {
+            if let Some(id) = parse_video_id(&url) {
+                remove_partial_files(dest_dir, &id);
+            }
+            return Err(YtError::Cancelled);
+        }
         if !status.success() {
-            return Err(YtError::Failed {
-                code: status.code(),
-                stderr: stderr.trim().to_owned(),
-            });
+            return Err(classify_failure(status.code(), &stderr));
         }
         done.ok_or_else(|| YtError::Parse("yt-dlp did not report the output file".into()))
+    }
+
+    fn resolve_stream(&self, url: &str) -> Result<StreamInfo, YtError> {
+        let url = Self::checked_url(url)?;
+        let mut c = self.command();
+        c.args(Self::resolve_args(&url));
+        let out = self.run_capture(c)?;
+        match parse_stream_json(&out) {
+            // Older yt-dlp builds sometimes leave the URL out of the JSON: ask for it alone.
+            Err(YtError::Parse(why)) if out.trim_start().starts_with('{') => {
+                tracing::warn!("stream JSON incomplete ({why}); asking yt-dlp for the URL");
+                let mut c = self.command();
+                c.args(["-g", "--no-playlist", "-f", STREAM_FORMAT, "--"])
+                    .arg(&url);
+                let direct = self.run_capture(c)?;
+                let first = direct
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| l.starts_with("http"))
+                    .ok_or_else(|| YtError::Parse("yt-dlp -g printed no URL".into()))?;
+                let v: Value =
+                    serde_json::from_str(out.trim()).map_err(|e| YtError::Parse(e.to_string()))?;
+                let ext = str_field(&v, "ext").unwrap_or_else(|| "m4a".into());
+                let acodec = str_field(&v, "acodec").unwrap_or_default();
+                if !is_streamable(&ext, &acodec) {
+                    return Err(YtError::NoStreamableFormat(format!("{ext}/{acodec}")));
+                }
+                Ok(StreamInfo {
+                    url: first.to_owned(),
+                    meta: meta_from_json(&v).ok_or(YtError::Parse(why))?,
+                    ext,
+                    acodec,
+                    ..Default::default()
+                })
+            }
+            r => r,
+        }
+    }
+}
+
+/// Remove what an interrupted yt-dlp leaves for `video_id` in `dir` (`.part`, `.ytdl`,
+/// `.temp` files and unmerged `.fNNN.` format files). Finished files are kept.
+pub fn remove_partial_files(dir: &Path, video_id: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&format!("{video_id}.")) else {
+            continue;
+        };
+        let partial = rest.ends_with(".part")
+            || rest.ends_with(".ytdl")
+            || rest.contains(".temp")
+            || rest.contains(".part-Frag")
+            || (rest.starts_with('f')
+                && rest[1..]
+                    .split('.')
+                    .next()
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
+        if partial {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -619,21 +953,267 @@ mod tests {
         let bad = dir.path().join("bad-yt-dlp");
         std::fs::write(
             &bad,
-            "#!/bin/sh\necho 'ERROR: Video unavailable' >&2\nexit 1\n",
+            "#!/bin/sh\necho 'ERROR: [youtube] x: HTTP Error 500' >&2\nexit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
         let y = YtDlp {
-            binary: bad,
+            binary: bad.clone(),
             ..Default::default()
         };
         match y.download("dQw4w9WgXcQ", dir.path(), &mut |_| {}) {
             Err(YtError::Failed {
                 code: Some(1),
                 stderr,
-            }) => assert!(stderr.contains("unavailable")),
+            }) => assert!(stderr.contains("HTTP Error 500")),
             other => panic!("unexpected {other:?}"),
         }
+        // A video YouTube won't serve here gets a clear reason.
+        std::fs::write(
+            &bad,
+            "#!/bin/sh\necho 'ERROR: [youtube] x: Video unavailable' >&2\nexit 1\n",
+        )
+        .unwrap();
+        match y.download("dQw4w9WgXcQ", dir.path(), &mut |_| {}) {
+            Err(YtError::Restricted(m)) => assert!(m.contains("unavailable"), "{m}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn download_args_include_fragment_concurrency() {
+        let y = YtDlp::default();
+        let args: Vec<String> = y
+            .download_args(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                Path::new("/lib"),
+            )
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let i = args
+            .iter()
+            .position(|a| a == "--concurrent-fragments")
+            .expect("flag present");
+        assert_eq!(args[i + 1], CONCURRENT_FRAGMENTS.to_string());
+        assert_eq!(CONCURRENT_FRAGMENTS, 8);
+        let f = args.iter().position(|a| a == "-f").unwrap();
+        assert_eq!(args[f + 1], DOWNLOAD_FORMAT);
+        // The URL comes last, after "--", so it can never be read as an option.
+        assert_eq!(args[args.len() - 2], "--");
+        let y = YtDlp {
+            concurrent_fragments: 3,
+            ..Default::default()
+        };
+        let args = y.download_args("x", Path::new("/lib"));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--concurrent-fragments" && w[1] == "3")
+        );
+    }
+
+    /// The flag really reaches the yt-dlp process.
+    #[cfg(unix)]
+    #[test]
+    fn scripted_binary_receives_the_fragment_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let argfile = dir.path().join("args");
+        let out = dir.path().join("dQw4w9WgXcQ.m4a");
+        let bin = script(
+            dir.path(),
+            "yt",
+            &format!(
+                "for a in \"$@\"; do echo \"$a\" >> '{}'; done\necho 'WSDONE {{\"id\":\"dQw4w9WgXcQ\",\"filepath\":\"{}\"}}'\n",
+                argfile.display(),
+                out.display()
+            ),
+        );
+        let y = YtDlp {
+            binary: bin,
+            ..Default::default()
+        };
+        y.download("dQw4w9WgXcQ", dir.path(), &mut |_| {}).unwrap();
+        let args = std::fs::read_to_string(&argfile).unwrap();
+        let lines: Vec<&str> = args.lines().collect();
+        let i = lines
+            .iter()
+            .position(|l| *l == "--concurrent-fragments")
+            .unwrap();
+        assert_eq!(lines[i + 1], "8");
+    }
+
+    const STREAM_JSON: &str = r#"{"id":"tKi9Z-f6qX4","title":"deadmau5 - Strobe","channel":"deadmau5","duration":634.0,"webpage_url":"https://www.youtube.com/watch?v=tKi9Z-f6qX4","format_id":"140","ext":"m4a","acodec":"mp4a.40.2","vcodec":"none","protocol":"https","filesize":10264573,"url":"https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140&x=1","http_headers":{"User-Agent":"Mozilla/5.0","Accept":"*/*"}}"#;
+
+    #[test]
+    fn stream_json_parsing() {
+        let s = parse_stream_json(STREAM_JSON).unwrap();
+        assert!(s.url.starts_with("https://rr1---sn-abc.googlevideo.com/"));
+        assert_eq!((s.ext.as_str(), s.acodec.as_str()), ("m4a", "mp4a.40.2"));
+        assert_eq!(s.filesize, Some(10_264_573));
+        assert_eq!(s.meta.video_id, "tKi9Z-f6qX4");
+        assert_eq!(s.meta.duration_s, Some(634.0));
+        assert!(
+            s.http_headers
+                .contains(&("User-Agent".into(), "Mozilla/5.0".into()))
+        );
+
+        // URL only under requested_formats (merged selections).
+        let nested = r#"{"id":"tKi9Z-f6qX4","title":"t","requested_formats":[{"acodec":"none","url":"https://v"},{"ext":"m4a","acodec":"mp4a.40.2","url":"https://a"}]}"#;
+        assert_eq!(parse_stream_json(nested).unwrap().url, "https://a");
+
+        // Opus/WebM can't be decoded while streaming.
+        let opus = STREAM_JSON
+            .replace("\"ext\":\"m4a\"", "\"ext\":\"webm\"")
+            .replace("mp4a.40.2", "opus");
+        assert!(matches!(
+            parse_stream_json(&opus),
+            Err(YtError::NoStreamableFormat(_))
+        ));
+        // HLS manifests are not plain streams.
+        let m3u8 = STREAM_JSON.replace("https://rr1", "m3u8://rr1");
+        assert!(matches!(
+            parse_stream_json(&m3u8),
+            Err(YtError::NoStreamableFormat(_))
+        ));
+        assert!(matches!(parse_stream_json("nope"), Err(YtError::Parse(_))));
+        assert!(is_streamable("mp3", ""));
+        assert!(!is_streamable("webm", "vorbis"));
+    }
+
+    #[test]
+    fn failures_are_classified() {
+        let r = |e: &str| match classify_failure(Some(1), e) {
+            YtError::Restricted(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert!(r("ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate for some users.").starts_with("age-restricted"));
+        assert!(
+            r("ERROR: [youtube] x: The uploader has not made this video available in your country")
+                .starts_with("not available in your country")
+        );
+        assert!(
+            r("ERROR: [youtube] x: Private video. Sign in if you've been granted access")
+                .starts_with("this video is private")
+        );
+        assert!(
+            r("ERROR: [youtube] x: Join this channel to get access to members-only content")
+                .starts_with("members-only")
+        );
+        assert!(matches!(
+            classify_failure(
+                Some(1),
+                "ERROR: [youtube] x: Requested format is not available"
+            ),
+            YtError::NoStreamableFormat(_)
+        ));
+        assert!(matches!(
+            classify_failure(Some(2), "ERROR: network down"),
+            YtError::Failed { code: Some(2), .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_stream_with_scripted_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let argfile = dir.path().join("args");
+        let bin = script(
+            dir.path(),
+            "yt",
+            &format!(
+                "echo \"$@\" > '{}'\ncat <<'JSON'\n{STREAM_JSON}\nJSON\n",
+                argfile.display()
+            ),
+        );
+        let y = YtDlp {
+            binary: bin,
+            ..Default::default()
+        };
+        let s = y.resolve_stream("https://youtu.be/tKi9Z-f6qX4").unwrap();
+        assert_eq!(s.ext, "m4a");
+        let args = std::fs::read_to_string(&argfile).unwrap();
+        assert!(args.contains(STREAM_FORMAT), "{args}");
+        assert!(args.contains("--dump-json"), "{args}");
+
+        // Age-restricted: a clear error, no panic, no stream.
+        let bin = script(
+            dir.path(),
+            "yt-age",
+            "echo 'ERROR: [youtube] x: Sign in to confirm your age' >&2\nexit 1\n",
+        );
+        let y = YtDlp {
+            binary: bin,
+            ..Default::default()
+        };
+        assert!(matches!(
+            y.resolve_stream("tKi9Z-f6qX4"),
+            Err(YtError::Restricted(_))
+        ));
+        assert!(matches!(
+            y.resolve_stream("not a video"),
+            Err(YtError::InvalidUrl(_))
+        ));
+    }
+
+    /// Cancelling kills yt-dlp promptly, removes its partial files, and is idempotent.
+    #[cfg(unix)]
+    #[test]
+    fn cancel_kills_the_download_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("dQw4w9WgXcQ.m4a.part");
+        let keep = dir.path().join("otherVideo1.m4a.part");
+        let done = dir.path().join("dQw4w9WgXcQ.m4a");
+        std::fs::write(&keep, b"x").unwrap();
+        std::fs::write(&done, b"finished earlier").unwrap();
+        let bin = script(
+            dir.path(),
+            "yt",
+            &format!(
+                "echo partial > '{}'\necho 'WSPROG downloading 10 100 NA'\nexec sleep 30\n",
+                part.display()
+            ),
+        );
+        let y = YtDlp {
+            binary: bin,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let c2 = cancel.clone();
+        let t = std::time::Instant::now();
+        let mut events = 0;
+        let r = y.download_cancellable(
+            "dQw4w9WgXcQ",
+            dir.path(),
+            &mut |_| {
+                events += 1;
+                c2.cancel();
+                c2.cancel();
+            },
+            &cancel,
+        );
+        assert!(matches!(r, Err(YtError::Cancelled)), "{r:?}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "killed, not waited for"
+        );
+        assert_eq!(events, 1);
+        assert!(!part.exists(), "partial file removed");
+        assert!(keep.exists(), "other videos untouched");
+        assert!(done.exists(), "finished files untouched");
+        // Cancelled before starting: nothing runs.
+        assert!(matches!(
+            y.download_cancellable("dQw4w9WgXcQ", dir.path(), &mut |_| {}, &cancel),
+            Err(YtError::Cancelled)
+        ));
     }
 
     /// Talks to the real YouTube via the installed yt-dlp + ffmpeg. Opt-in:
@@ -665,5 +1245,8 @@ mod tests {
         );
         let m = y.metadata("jNQXAC9IVRw").unwrap();
         assert!(m.duration_s.unwrap() > 10.0);
+        let s = y.resolve_stream("jNQXAC9IVRw").unwrap();
+        assert!(s.url.starts_with("https://"), "{}", s.url);
+        assert!(is_streamable(&s.ext, &s.acodec), "{} {}", s.ext, s.acodec);
     }
 }

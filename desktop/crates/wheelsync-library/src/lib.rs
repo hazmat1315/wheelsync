@@ -4,11 +4,17 @@
 
 pub mod db;
 pub mod import;
+pub mod queue;
 pub mod tools;
 pub mod youtube;
 
-pub use db::{AnalysisStatus, Library, LibraryError, NewTrack, Playlist, Track};
-pub use import::{FetchError, derive_artist_title, fetch_youtube_track};
+pub use db::{AnalysisStatus, DownloadStatus, Library, LibraryError, NewTrack, Playlist, Track};
+pub use import::{
+    FetchError, FetchOptions, derive_artist_title, fetch_youtube_track, fetch_youtube_track_with,
+    new_track_from, new_track_from_meta,
+};
+pub use queue::{DownloadQueue, DownloadSlot, MAX_CONCURRENT_DOWNLOADS};
 pub use youtube::{
-    DownloadEvent, Downloaded, YouTubeBackend, YtDlp, YtError, YtMetadata, YtSearchResult,
+    CONCURRENT_FRAGMENTS, CancelToken, DownloadEvent, Downloaded, StreamInfo, YouTubeBackend,
+    YtDlp, YtError, YtMetadata, YtSearchResult,
 };

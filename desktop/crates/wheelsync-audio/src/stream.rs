@@ -281,15 +281,8 @@ impl StreamBuffer {
         if t == 0.0 {
             return Some((at(i, 0), at(i, 1)));
         }
-        let h = |ch| {
-            crate::deck::hermite(
-                at(i - 1, ch),
-                at(i, ch),
-                at(i + 1, ch),
-                at(i + 2, ch),
-                t,
-            )
-        };
+        let h =
+            |ch| crate::deck::hermite(at(i - 1, ch), at(i, ch), at(i + 1, ch), at(i + 2, ch), t);
         Some((h(0), h(1)))
     }
 
@@ -759,8 +752,8 @@ impl DecoderThread {
             if let Some(want) = self.buffer.take_request() {
                 let (s, e) = self.buffer.window();
                 let slack = (SEEK_AHEAD_SLACK_S * sr) as u64;
-                let reachable = want >= s
-                    && (want <= e + slack && !self.buffer.is_finished() || want < e);
+                let reachable =
+                    want >= s && (want <= e + slack && !self.buffer.is_finished() || want < e);
                 if !reachable {
                     self.seek_to(want as f64 / sr);
                     continue;
@@ -942,10 +935,7 @@ pub mod testing {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .is_ok()
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "injected",
-                ));
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "injected"));
             }
             let start = if self.ranges { offset } else { 0 };
             Ok(FetchResponse {
@@ -975,7 +965,6 @@ pub mod testing {
         };
         (crate::decode::wav_pcm16_bytes(&buf), buf)
     }
-
 }
 
 #[cfg(test)]
@@ -1092,7 +1081,11 @@ mod tests {
         assert!(opens.contains(&10_000), "reopened at the drop: {opens:?}");
         let got = decoded(&h.buffer);
         assert_eq!(got.len(), src.samples.len());
-        assert!(got.iter().zip(&src.samples).all(|(a, b)| (a - b).abs() < 1e-3));
+        assert!(
+            got.iter()
+                .zip(&src.samples)
+                .all(|(a, b)| (a - b).abs() < 1e-3)
+        );
     }
 
     #[test]
@@ -1150,7 +1143,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(h.buffer.window().0 > 0, "window restarted: {:?}", h.buffer);
-        assert!(f.opens.lock().unwrap().len() >= 2, "re-requested with a range");
+        assert!(
+            f.opens.lock().unwrap().len() >= 2,
+            "re-requested with a range"
+        );
     }
 
     #[test]

@@ -1,8 +1,11 @@
 //! Turning downloads into library tracks.
 
-use crate::db::{Library, LibraryError, NewTrack, Track};
-use crate::youtube::{DownloadEvent, YouTubeBackend, YtError, YtMetadata, parse_video_id};
-use std::path::Path;
+use crate::db::{DownloadStatus, Library, LibraryError, NewTrack, Track};
+use crate::queue::DownloadQueue;
+use crate::youtube::{
+    CancelToken, DownloadEvent, Downloaded, YouTubeBackend, YtError, YtMetadata, parse_video_id,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 use wheelsync_core::TrackSource;
@@ -72,10 +75,46 @@ pub fn derive_artist_title(m: &YtMetadata) -> (String, String) {
     (m.artist.clone().unwrap_or(uploader), strip_noise(&m.title))
 }
 
+/// Library row for a finished download.
+pub fn new_track_from(d: &Downloaded) -> NewTrack {
+    let mut t = new_track_from_meta(&d.meta, d.path.clone());
+    t.duration_ms = d.meta.duration_s.map_or(0, |s| (s * 1000.0).round() as u32);
+    t
+}
+
+/// Library row for a video, before its file exists (instant play).
+pub fn new_track_from_meta(meta: &YtMetadata, path: PathBuf) -> NewTrack {
+    let (artist, title) = derive_artist_title(meta);
+    NewTrack {
+        title: if title.is_empty() {
+            meta.video_id.clone()
+        } else {
+            title
+        },
+        artist,
+        duration_ms: meta.duration_s.map_or(0, |s| (s * 1000.0).round() as u32),
+        bpm: None,
+        key: None,
+        path,
+        source: TrackSource::YouTube,
+        source_id: Some(meta.video_id.clone()),
+    }
+}
+
+/// How [`fetch_youtube_track_with`] runs.
+pub struct FetchOptions<'a> {
+    /// Concurrency limit shared with other downloads.
+    pub queue: &'a DownloadQueue,
+    pub cancel: CancelToken,
+    /// Called once if the download has to wait for a free slot.
+    pub on_queued: &'a mut dyn FnMut(),
+}
+
 /// Download (unless already in the library) and import a YouTube track.
 ///
 /// The library mutex is only held for the quick lookups/inserts, never during the
-/// download itself.
+/// download itself. Runs in the global [`DownloadQueue`] (at most
+/// [`crate::MAX_CONCURRENT_DOWNLOADS`] at once).
 pub fn fetch_youtube_track(
     backend: &dyn YouTubeBackend,
     library: &Mutex<Library>,
@@ -83,42 +122,56 @@ pub fn fetch_youtube_track(
     dest_dir: &Path,
     progress: &mut dyn FnMut(DownloadEvent),
 ) -> Result<Track, FetchError> {
+    let opts = FetchOptions {
+        queue: DownloadQueue::global(),
+        cancel: CancelToken::new(),
+        on_queued: &mut || {},
+    };
+    fetch_youtube_track_with(backend, library, url, dest_dir, progress, opts)
+}
+
+/// [`fetch_youtube_track`] with an explicit queue and cancel token.
+///
+/// A row left by an earlier failed or cancelled download (instant play) is completed in
+/// place, so it keeps its id and hot cues.
+pub fn fetch_youtube_track_with(
+    backend: &dyn YouTubeBackend,
+    library: &Mutex<Library>,
+    url: &str,
+    dest_dir: &Path,
+    progress: &mut dyn FnMut(DownloadEvent),
+    opts: FetchOptions<'_>,
+) -> Result<Track, FetchError> {
     let video_id = parse_video_id(url).ok_or_else(|| YtError::InvalidUrl(url.to_owned()))?;
-    if let Some(existing) = library
+    let existing = library
         .lock()
         .unwrap()
-        .find_by_source_id(TrackSource::YouTube, &video_id)?
-        && existing.path.exists()
+        .find_by_source_id(TrackSource::YouTube, &video_id)?;
+    if let Some(t) = &existing
+        && t.download_status == DownloadStatus::Complete
+        && t.path.exists()
     {
-        return Ok(existing);
+        return Ok(t.clone());
     }
     std::fs::create_dir_all(dest_dir).map_err(YtError::Io)?;
-    let d = backend.download(url, dest_dir, progress)?;
-    let (artist, title) = derive_artist_title(&d.meta);
-    let new = NewTrack {
-        title: if title.is_empty() {
-            d.meta.video_id.clone()
-        } else {
-            title
-        },
-        artist,
-        duration_ms: d.meta.duration_s.map_or(0, |s| (s * 1000.0).round() as u32),
-        bpm: None,
-        key: None,
-        path: d.path.clone(),
-        source: TrackSource::YouTube,
-        source_id: Some(d.meta.video_id.clone()),
-    };
+    let _slot = opts.queue.acquire(&opts.cancel, opts.on_queued)?;
+    let d = backend.download_cancellable(url, dest_dir, progress, &opts.cancel)?;
+    let new = new_track_from(&d);
     let lib = library.lock().unwrap();
-    let id = lib.add_track(&new)?;
+    let id = match existing {
+        Some(t) => {
+            lib.complete_download(t.id, &new)?;
+            t.id
+        }
+        None => lib.add_track(&new)?,
+    };
     Ok(lib.get_track(id)?.ok_or(LibraryError::NotFound)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::youtube::{Downloaded, YtSearchResult, watch_url};
-    use std::path::PathBuf;
+    use crate::youtube::{YtSearchResult, watch_url};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Fake backend: canned search results; "downloads" write a small file.
@@ -248,5 +301,54 @@ mod tests {
             ("Real Artist".into(), "Real Track".into())
         );
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn retry_completes_a_failed_instant_play_row_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Mutex::new(Library::open_in_memory().unwrap());
+        let yt = FakeYt {
+            downloads: AtomicUsize::new(0),
+        };
+        let meta = yt.metadata("dQw4w9WgXcQ").unwrap();
+        let pending = new_track_from_meta(&meta, dir.path().join("dQw4w9WgXcQ.m4a"));
+        let id = {
+            let l = lib.lock().unwrap();
+            let id = l.add_pending_download(&pending).unwrap();
+            l.fail_download(id).unwrap();
+            id
+        };
+        let t = fetch_youtube_track(&yt, &lib, "dQw4w9WgXcQ", dir.path(), &mut |_| {}).unwrap();
+        assert_eq!(t.id, id, "same row, same hot cues");
+        assert_eq!(t.download_status, DownloadStatus::Complete);
+        assert_eq!(t.title, "One More Time");
+        assert_eq!(lib.lock().unwrap().count_tracks().unwrap(), 1);
+    }
+
+    #[test]
+    fn cancelled_fetch_never_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Mutex::new(Library::open_in_memory().unwrap());
+        let yt = FakeYt {
+            downloads: AtomicUsize::new(0),
+        };
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let q = DownloadQueue::new(3);
+        let r = fetch_youtube_track_with(
+            &yt,
+            &lib,
+            "dQw4w9WgXcQ",
+            dir.path(),
+            &mut |_| {},
+            FetchOptions {
+                queue: &q,
+                cancel,
+                on_queued: &mut || {},
+            },
+        );
+        assert!(matches!(r, Err(FetchError::YouTube(YtError::Cancelled))));
+        assert_eq!(yt.downloads.load(Ordering::SeqCst), 0);
+        assert_eq!(q.active(), 0);
     }
 }

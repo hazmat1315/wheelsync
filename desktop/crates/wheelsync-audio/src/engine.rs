@@ -1204,7 +1204,10 @@ mod tests {
         assert_ramp(&out, from);
         assert!(!e.snapshot().stalled[0]);
         assert!(s.status().reconnects() >= 1);
-        assert!(f.opens.lock().unwrap().iter().any(|&o| o > 0), "Range reopen");
+        assert!(
+            f.opens.lock().unwrap().iter().any(|&o| o > 0),
+            "Range reopen"
+        );
     }
 
     #[test]
@@ -1286,6 +1289,9 @@ mod tests {
         assert!(h.replace(DeckId::A, local));
         render(&mut e, 1);
         let after = e.snapshot().decks[0].position_s;
-        assert!((after - before).abs() < 2.0 / SR as f64, "{before} → {after}");
+        assert!(
+            (after - before).abs() < 2.0 / SR as f64,
+            "{before} → {after}"
+        );
     }
 }

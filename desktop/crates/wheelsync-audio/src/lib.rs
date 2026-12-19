@@ -24,14 +24,14 @@ pub mod key;
 pub mod output;
 pub mod stream;
 
-pub use deck::{DeckAudio, DeckTrack};
 pub use cue_tap::{CueBlock, CueTap, TapClosed};
+pub use deck::{DeckAudio, DeckTrack};
 pub use decode::{AudioBuffer, DecodeError, decode_file};
-pub use stream::{
-    DEFAULT_BUFFER_TARGET_S, FetchResponse, RangeFetcher, StreamBuffer, StreamError, StreamHandle,
-    StreamOptions, StreamState, StreamStatus, start_stream, start_stream_with_status,
-};
 pub use engine::{
     AnalysisSource, Engine, EngineHandle, EngineSnapshot, HotCueChange, PreparedTrack, TrackMeta,
     analyse_file, prepare_track,
+};
+pub use stream::{
+    DEFAULT_BUFFER_TARGET_S, FetchResponse, RangeFetcher, StreamBuffer, StreamError, StreamHandle,
+    StreamOptions, StreamState, StreamStatus, start_stream, start_stream_with_status,
 };
