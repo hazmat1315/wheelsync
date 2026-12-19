@@ -141,6 +141,13 @@ struct CueAudioTests {
         #expect(abs(amplitude(r, 1000) - 0.5) < 0.03)
         #expect(amplitude(l, 1000) < 0.03)
         #expect(amplitude(r, 440) < 0.03)
+        // In step with the desktop's tone, which starts at phase 0. Being 2.5 ms off (the 120 frames
+        // Apple's decoder drops) would turn the 1 kHz tone upside down.
+        var inPhase = 0.0
+        for (index, sample) in r.enumerated() {
+            inPhase += Double(sample) * sin(2 * Double.pi * 1000 * Double(index) / 48_000)
+        }
+        #expect(abs(2 * inPhase / Double(r.count) - 0.5) < 0.03)
     }
 
     @Test func opusGapsAndGarbageDoNotStopTheStream() throws {
@@ -155,7 +162,8 @@ struct CueAudioTests {
         }
         receive(3, [])
         // One short gap (with the bad packet in it), one long enough to reset the decoder.
-        for seq in [5, 6, 14, 15, 16] {
+        // After a reset Opus fades in over 100 ms or so, hence the packets up to the last one.
+        for seq in [5, 6] + Array(14...19) {
             receive(seq, packets[seq])
         }
         #expect(receiver.lostPackets == 2 + 7)

@@ -30,7 +30,9 @@ struct OpusCueDecoder: CueDecoder {
     private let inputFormat: AVAudioFormat
     private let converter: AVAudioConverter
     private let output: AVAudioPCMBuffer
+    private let framesPerPacket: Int
     private var framesToSkip: Int
+    private var isFirstPacket = true
 
     init(config: CueStreamConfig) throws {
         guard let head = OpusHead(config.codecConfig), head.channels == Int(config.channels),
@@ -55,6 +57,7 @@ struct OpusCueDecoder: CueDecoder {
         inputFormat = source
         converter = newConverter
         output = buffer
+        framesPerPacket = Int(config.framesPerPacket)
         framesToSkip = head.preSkip
     }
 
@@ -92,6 +95,11 @@ struct OpusCueDecoder: CueDecoder {
         }
 
         let frames = Int(output.frameLength)
+        if isFirstPacket {
+            // Apple's decoder drops the first 120 frames itself. They are part of the encoder delay.
+            isFirstPacket = false
+            framesToSkip = max(0, framesToSkip - max(0, framesPerPacket - frames))
+        }
         let skipped = min(framesToSkip, frames)
         framesToSkip -= skipped
         let left = channels[0]
