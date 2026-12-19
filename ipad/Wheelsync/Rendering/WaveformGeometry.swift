@@ -50,9 +50,10 @@ struct WaveformGeometry {
             let barWidth = Float(Double(group) / waveform.binsPerSecond * perSecond)
             var bin = firstBin / group * group
             while bin < lastBin && bars.count < WaveformGeometry.maximumBars {
+                let left = x(Double(bin) / waveform.binsPerSecond)
                 appendColumn(
-                    waveform, bin: bin, count: group,
-                    x: x(Double(bin) / waveform.binsPerSecond), barWidth: barWidth, to: &bars)
+                    waveform, bin: bin, count: group, x: left, barWidth: barWidth,
+                    played: left + barWidth <= Float(centre), to: &bars)
                 bin += group
             }
         }
@@ -82,7 +83,9 @@ struct WaveformGeometry {
             for point in 0..<points {
                 let first = Int(Double(point) * perPoint)
                 let count = max(1, Int(Double(point + 1) * perPoint) - first)
-                appendColumn(waveform, bin: first, count: count, x: Float(point), barWidth: 1, to: &bars)
+                appendColumn(
+                    waveform, bin: first, count: count, x: Float(point), barWidth: 1,
+                    played: false, to: &bars)
             }
         }
         let shade = SIMD4<Float>(0, 0, 0, 0.5)
@@ -106,31 +109,44 @@ struct WaveformGeometry {
 
     // MARK: - Pieces
 
+    /// One column: a vertical line spanning the loudest bin's envelope (band RMS, scaled by
+    /// the waveform's `WaveformLevels`). Bins are rectified (|x| peak and band RMS), so the
+    /// line is symmetric about the centre. Not the sample peak: a limited master peaks at full
+    /// scale in almost every bin and would draw as a solid bar. Played columns are dimmed.
     private func appendColumn(
-        _ waveform: Waveform, bin: Int, count: Int, x: Float, barWidth: Float,
+        _ waveform: Waveform, bin: Int, count: Int, x: Float, barWidth: Float, played: Bool,
         to bars: inout [BarInstance]
     ) {
         let last = min(bin + count, waveform.totalBins)
         guard bin >= 0, bin < last else {
             return
         }
-        var peak: UInt8 = 0
+        var best: Float = 0
         var low: UInt8 = 0
         var mid: UInt8 = 0
         var high: UInt8 = 0
         for index in bin..<last {
             let offset = index * WaveformData.bytesPerBin
-            peak = max(peak, waveform.bins[offset])
-            low = max(low, waveform.bins[offset + 1])
-            mid = max(mid, waveform.bins[offset + 2])
-            high = max(high, waveform.bins[offset + 3])
+            let envelope = WaveformLevels.envelope(
+                low: waveform.bins[offset + 1], mid: waveform.bins[offset + 2],
+                high: waveform.bins[offset + 3])
+            if envelope > best {
+                best = envelope
+                low = waveform.bins[offset + 1]
+                mid = waveform.bins[offset + 2]
+                high = waveform.bins[offset + 3]
+            }
         }
-        guard peak > 0 else {
+        let level = waveform.levels.height(best)
+        guard level > 0 else {
             return
         }
-        let barHeight = max(1, Float(peak) / 255 * height * 0.94)
+        let barHeight = max(1, level * height * 0.94)
         let rect = SIMD4<Float>(x, (height - barHeight) / 2, barWidth, barHeight)
-        let color = WaveformGeometry.color(low: low, mid: mid, high: high)
+        var color = WaveformGeometry.color(low: low, mid: mid, high: high)
+        if played {
+            color = SIMD4<Float>(color.x * 0.42, color.y * 0.42, color.z * 0.42, 1)
+        }
         bars.append(BarInstance(rect: rect, color: color))
     }
 
@@ -204,6 +220,104 @@ struct WaveformGeometry {
             return bar.rect.x < width && bar.rect.x + bar.rect.z > 0
         }
         return Array(visible.suffix(WaveformGeometry.maximumBars))
+    }
+}
+
+/// Waveform display scaling, the same maths as the desktop (`wheelsync-ui/src/waveform.rs`).
+/// The envelope of a bin is its combined band RMS (not the sample peak: a limited master
+/// peaks at full scale in almost every bin and would draw as a solid bar). Height blends
+/// - level: (envelope / reference)^gamma, reference = 99th percentile of the audible bins;
+/// - rank: the bin's percentile within the track,
+/// so loud masters keep distinct kicks and gaps, quiet masters fill the lane, and quiet
+/// passages keep visible detail.
+struct WaveformLevels: Equatable {
+    static let percentile: Float = 0.99
+    static let gamma: Float = 0.8
+    static let levelWeight: Float = 0.3
+    /// About -54 dBFS: quieter bins (and unloaded, zeroed ones) don't count.
+    static let silent: Float = 2.0 / 255
+    /// About -30 dBFS: never scale up further, and fade the rank term out below it.
+    static let minimumReference: Float = 8.0 / 255
+    static let buckets = 1024
+    /// Histogram range: three full-scale bands give sqrt(3).
+    static let range: Float = 1.75
+
+    /// Envelope drawn at full height.
+    private(set) var reference: Float = 1
+    /// edges[k]: fraction of audible bins in buckets below k (buckets + 1 entries), or empty.
+    private(set) var edges: [Float] = []
+
+    init() {}
+
+    /// Measures packed bins (4 bytes each: peak, low, mid, high).
+    init(bins: [UInt8]) {
+        var histogram = [Int](repeating: 0, count: WaveformLevels.buckets)
+        var count = 0
+        var offset = 0
+        while offset + 3 < bins.count {
+            let value = WaveformLevels.envelope(
+                low: bins[offset + 1], mid: bins[offset + 2], high: bins[offset + 3])
+            if value >= WaveformLevels.silent {
+                histogram[WaveformLevels.bucket(value)] += 1
+                count += 1
+            }
+            offset += WaveformData.bytesPerBin
+        }
+        guard count > 0 else {
+            return
+        }
+        let target = Int((Double(count) * Double(WaveformLevels.percentile)).rounded(.up))
+        var seen = 0
+        var found: Int?
+        var edges: [Float] = [0]
+        edges.reserveCapacity(WaveformLevels.buckets + 1)
+        for (bucket, binsInBucket) in histogram.enumerated() {
+            seen += binsInBucket
+            edges.append(Float(seen) / Float(count))
+            if found == nil && seen >= target {
+                found = bucket
+            }
+        }
+        let top = found ?? (WaveformLevels.buckets - 1)
+        reference = max(
+            Float(top + 1) / Float(WaveformLevels.buckets) * WaveformLevels.range,
+            WaveformLevels.minimumReference)
+        self.edges = edges
+    }
+
+    /// Combined band RMS of one bin, linear (0 to about 1.7).
+    static func envelope(low: UInt8, mid: UInt8, high: UInt8) -> Float {
+        let l = Float(low)
+        let m = Float(mid)
+        let h = Float(high)
+        return (l * l + m * m + h * h).squareRoot() / 255
+    }
+
+    private static func bucket(_ envelope: Float) -> Int {
+        return min(Int(envelope / range * Float(buckets)), buckets - 1)
+    }
+
+    /// Fraction (0...1) of the full height for an envelope value.
+    func height(_ envelope: Float) -> Float {
+        guard envelope > 0, reference > 0 else {
+            return 0
+        }
+        let level = pow(min(envelope / reference, 1), WaveformLevels.gamma)
+        guard edges.count == WaveformLevels.buckets + 1 else {
+            return level
+        }
+        var rank: Float = 0
+        if envelope >= WaveformLevels.silent {
+            let position = envelope / WaveformLevels.range * Float(WaveformLevels.buckets)
+            let bucket = WaveformLevels.bucket(envelope)
+            let fraction = min(max(position - Float(bucket), 0), 1)
+            let below = edges[bucket]
+            let cumulative = below + (edges[bucket + 1] - below) * fraction
+            rank = min(cumulative / WaveformLevels.percentile, 1)
+                * min(envelope / WaveformLevels.minimumReference, 1)
+        }
+        let weight = WaveformLevels.levelWeight
+        return weight * level + (1 - weight) * rank
     }
 }
 

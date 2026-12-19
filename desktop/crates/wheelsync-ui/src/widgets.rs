@@ -3,7 +3,7 @@
 
 use crate::icons::{self, Icon};
 use crate::theme::{Theme, mix, radius};
-use crate::waveform::{self, Ballistics, BeatLine};
+use crate::waveform::{self, Ballistics, BeatLine, Column, WaveLevels};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Mesh, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, Vec2, Widget, pos2, vec2,
@@ -753,15 +753,52 @@ pub struct Markers<'a> {
     pub loop_s: Option<(f64, f64)>,
 }
 
-/// Whole-track overview. `progress` 0..1; played part in the dimmed accent. Returns the
-/// clicked/dragged-to position as a fraction of the track.
+/// Paint `cols` as vertical min→max lines, one per `col_w`, centred on `rect`'s middle.
+/// Columns left of `played_x` use `played`; the rest are coloured per bin.
+fn paint_columns(
+    painter: &egui::Painter,
+    rect: Rect,
+    cols: &[Column],
+    played_x: f32,
+    played: Color32,
+    colour: impl Fn(&WaveBin) -> Color32,
+) {
+    if cols.is_empty() {
+        return;
+    }
+    let col_w = rect.width() / cols.len() as f32;
+    let mid = painter.round_to_pixel_center(rect.center().y);
+    let half = rect.height() * 0.5 - 1.0;
+    // One physical pixel: the thinnest line that is still drawn crisply.
+    let px = 1.0 / painter.pixels_per_point();
+    let mut mesh = Mesh::default();
+    for (c, col) in cols.iter().enumerate() {
+        if col.is_silent() {
+            continue;
+        }
+        let x = rect.left() + c as f32 * col_w;
+        let top = mid - (col.max * half).max(px);
+        let bottom = mid - (col.min * half).min(-px);
+        let fill = if x + col_w <= played_x {
+            played
+        } else {
+            colour(&col.bin)
+        };
+        mesh.add_colored_rect(Rect::from_x_y_ranges(x..=x + col_w, top..=bottom), fill);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Whole-track overview. Played part in the dimmed accent. Returns the clicked/dragged-to
+/// position as a fraction of the track.
 #[allow(clippy::too_many_arguments)]
 pub fn overview(
     ui: &mut Ui,
     theme: &Theme,
     accent: Color32,
     bins: &[WaveBin],
-    scratch: &mut Vec<WaveBin>,
+    levels: &WaveLevels,
+    scratch: &mut Vec<Column>,
     duration_s: f64,
     position_s: f64,
     markers: &Markers,
@@ -781,26 +818,20 @@ pub fn overview(
             accent.gamma_multiply(0.18),
         );
     }
-    let cols = rect.width().max(1.0) as usize;
+    // One column per physical pixel.
+    let cols = (rect.width() * ui.pixels_per_point()).max(1.0) as usize;
     if bins.is_empty() {
         painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
     } else {
-        waveform::columns(bins, 0.0..bins.len() as f64, cols, scratch);
-        let progress_x = x_at(position_s);
-        let played = mix(accent, p.well, 0.62);
-        let mut mesh = Mesh::default();
-        let mid = rect.center().y;
-        for (c, b) in scratch.iter().enumerate() {
-            let x = rect.left() + c as f32;
-            let h = (b.peak as f32 / 255.0 * rect.height() * 0.46).max(0.5);
-            let col = if x < progress_x {
-                played
-            } else {
-                wave_colour(theme, accent, b)
-            };
-            mesh.add_colored_rect(Rect::from_x_y_ranges(x..=x + 1.0, mid - h..=mid + h), col);
-        }
-        painter.add(Shape::mesh(mesh));
+        waveform::columns(bins, 0.0..bins.len() as f64, cols, levels, scratch);
+        paint_columns(
+            &painter,
+            rect.shrink2(vec2(0.0, 1.0)),
+            scratch,
+            x_at(position_s),
+            mix(accent, p.well, 0.68),
+            |b| wave_colour(theme, accent, b),
+        );
     }
     // Hot cues: small numbered flags on top.
     for (n, hc) in markers.hot_cues.iter().enumerate() {
@@ -853,81 +884,102 @@ fn n_label(n: usize) -> &'static str {
         .unwrap_or("·")
 }
 
-/// Zoomed waveform centred on the playhead, with the beat grid.
-#[allow(clippy::too_many_arguments)]
-pub fn zoomed(
-    ui: &mut Ui,
+/// What one lane of the main (scrolling) waveform shows.
+pub struct Lane<'a> {
+    pub label: &'a str,
+    pub accent: Color32,
+    pub bins: &'a [WaveBin],
+    pub levels: &'a WaveLevels,
+    pub samples_per_bin: u32,
+    pub sample_rate: u32,
+    pub position_s: f64,
+    /// Track seconds across the lane. The main view passes `ZOOM_WINDOW_S × tempo` so
+    /// that both lanes share one real-time scale and synced beat grids line up.
+    pub window_s: f64,
+    /// (bpm, beat offset) of the track's grid.
+    pub grid: (Option<f32>, f64),
+    pub markers: Markers<'a>,
+}
+
+/// One deck's lane of the main waveform, drawn into `rect`: scrolling waveform centred on
+/// the playhead, beat grid, cues and loop, accent stripe and deck letter on the left.
+pub fn wave_lane(
+    painter: &egui::Painter,
+    rect: Rect,
     theme: &Theme,
-    accent: Color32,
-    bins: &[WaveBin],
-    samples_per_bin: u32,
-    sample_rate: u32,
-    scratch: &mut Vec<WaveBin>,
-    position_s: f64,
-    grid: (Option<f32>, f64),
-    markers: &Markers,
-    height: f32,
+    lane: &Lane,
+    scratch: &mut Vec<Column>,
 ) {
     let p = &theme.p;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(radius::SMALL), p.well);
-    let window = waveform::ZOOM_WINDOW_S;
+    let accent = lane.accent;
+    let painter = painter.with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, p.well);
+    let window = lane.window_s.max(1e-3);
+    let position_s = lane.position_s;
     let (t0, t1) = (position_s - window / 2.0, position_s + window / 2.0);
     let x_at = |t: f64| rect.left() + ((t - t0) / window) as f32 * rect.width();
-    if bins.is_empty() {
+    let centre_x = painter.round_to_pixel_center(rect.center().x);
+    let markers = &lane.markers;
+    // Accent stripe + deck letter (as on the iPad).
+    let stripe = Rect::from_min_size(rect.min, vec2(3.0, rect.height()));
+    if lane.bins.is_empty() {
         painter.hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
         painter.text(
-            rect.center() - vec2(0.0, 12.0),
+            rect.center() + vec2(0.0, -10.0),
             Align2::CENTER_CENTER,
-            "Load a track from the library",
+            format!("Deck {} · load a track from the library", lane.label),
             Theme::body(12.0),
             p.text_faint,
         );
+        painter.rect_filled(stripe, 0.0, accent.gamma_multiply(0.5));
         return;
     }
     if let Some((a, b)) = markers.loop_s {
         painter.rect_filled(
-            Rect::from_x_y_ranges(
-                x_at(a).max(rect.left())..=x_at(b).min(rect.right()),
-                rect.y_range(),
-            ),
+            Rect::from_x_y_ranges(x_at(a)..=x_at(b), rect.y_range()),
             0.0,
             accent.gamma_multiply(0.16),
         );
     }
-    let cols = (rect.width() / 2.0).max(1.0) as usize; // 2-pt columns read cleaner
-    let range = waveform::zoom_bins(position_s, window, samples_per_bin, sample_rate);
-    waveform::columns(bins, range, cols, scratch);
-    let mid = rect.center().y;
-    let col_w = rect.width() / cols as f32;
-    let centre_x = rect.center().x;
-    let played = mix(accent, p.well, 0.55);
-    let mut mesh = Mesh::default();
-    for (c, b) in scratch.iter().enumerate() {
-        if b.peak == 0 {
-            continue;
-        }
-        let x = rect.left() + c as f32 * col_w;
-        let h = b.peak as f32 / 255.0 * rect.height() * 0.46;
-        let col = if x + col_w <= centre_x {
-            played
-        } else {
-            wave_colour(theme, accent, b)
-        };
-        mesh.add_colored_rect(Rect::from_x_y_ranges(x..=x + col_w, mid - h..=mid + h), col);
-    }
-    painter.add(Shape::mesh(mesh));
-    // Beat grid over the waveform: bars bright, beats faint.
-    let (bpm, offset) = grid;
+    // One column per physical pixel: crisp lines, no shimmer from resampling.
+    let cols = (rect.width() * painter.pixels_per_point()).max(1.0) as usize;
+    let range = waveform::zoom_bins(position_s, window, lane.samples_per_bin, lane.sample_rate);
+    waveform::columns(lane.bins, range, cols, lane.levels, scratch);
+    paint_columns(
+        &painter,
+        rect.shrink2(vec2(0.0, 2.0)),
+        scratch,
+        centre_x,
+        mix(accent, p.well, 0.62),
+        |b| wave_colour(theme, accent, b),
+    );
+    // Beat grid over the waveform: bars bright and full height, beats as ticks + faint
+    // lines so the grid reads without hiding the waveform.
+    let (bpm, offset) = lane.grid;
+    let tick = (rect.height() * 0.12).max(4.0);
     for BeatLine { time_s, downbeat } in waveform::beat_lines(bpm, offset, t0, t1) {
-        let x = x_at(time_s);
-        let (col, w) = if downbeat {
-            (p.text.gamma_multiply(0.6), 1.5)
+        let x = painter.round_to_pixel_center(x_at(time_s));
+        if downbeat {
+            painter.vline(
+                x,
+                rect.y_range(),
+                Stroke::new(1.5, p.text.gamma_multiply(0.75)),
+            );
         } else {
-            (p.well.gamma_multiply(0.55), 1.0)
-        };
-        painter.vline(x, rect.y_range(), Stroke::new(w, col));
+            painter.vline(
+                x,
+                rect.y_range(),
+                Stroke::new(1.0, p.text.gamma_multiply(0.12)),
+            );
+            let s = Stroke::new(1.0, p.text.gamma_multiply(0.5));
+            painter.vline(x, rect.top()..=rect.top() + tick, s);
+            painter.vline(x, rect.bottom() - tick..=rect.bottom(), s);
+        }
+    }
+    if let Some((a, b)) = markers.loop_s {
+        for t in [a, b] {
+            painter.vline(x_at(t), rect.y_range(), Stroke::new(1.5, accent));
+        }
     }
     for (n, hc) in markers.hot_cues.iter().enumerate() {
         if let Some(t) = hc.filter(|t| (t0..t1).contains(t)) {
@@ -948,7 +1000,20 @@ pub fn zoomed(
         let x = x_at(c);
         painter.vline(x, rect.y_range(), Stroke::new(1.5, p.warning));
     }
-    painter.vline(centre_x, rect.y_range(), Stroke::new(2.0, p.text));
+    painter.rect_filled(stripe, 0.0, accent);
+    let badge = Rect::from_min_size(rect.min + vec2(7.0, 5.0), vec2(16.0, 16.0));
+    painter.rect_filled(
+        badge,
+        CornerRadius::same(radius::SMALL),
+        p.well.gamma_multiply(0.85),
+    );
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        lane.label,
+        Theme::strong(11.0),
+        accent,
+    );
 }
 
 // ---------------------------------------------------------------- platter
