@@ -85,12 +85,26 @@ struct FrameCodecTests {
     @Test func everyTruncationThrowsInsteadOfCrashing() throws {
         for frame in GoldenFrames.all {
             let bytes = try #require(Hex.bytes(frame.hex))
-            for length in 0..<bytes.count {
+            var required = bytes.count
+            if case .cueStreamRequest = frame.message {
+                // `accept_codecs` was appended later and may be missing.
+                required -= 1
+            }
+            for length in 0..<required {
                 #expect(throws: CodecError.truncated) {
                     _ = try FrameCodec.decode(Data(bytes[0..<length]))
                 }
             }
         }
+    }
+
+    @Test func cueRequestsFromBeforeAcceptCodecsStillDecode() throws {
+        var expected = CueStreamRequest.opus
+        let bytes = try FrameCodec.encode(.cueStreamRequest(expected), seq: 4)
+        // The example in PROTOCOL.md §14.
+        #expect(Hex.string([UInt8](bytes)) == "0004000004000000010280bb000002800002")
+        expected.acceptCodecs = 0
+        #expect(try FrameCodec.decode(bytes.dropLast()).message == .cueStreamRequest(expected))
     }
 
     @Test func ignoresTrailingBytesAndHeaderFlags() throws {

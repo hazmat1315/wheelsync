@@ -273,6 +273,122 @@ struct LinkControllerTests {
         #expect(!rig.link.library.canLoadMore)
     }
 
+    /// Answers the last library request, as the desktop does.
+    private func answer(_ rig: Rig, _ tracks: [TrackSummary], offset: UInt32 = 0, total: Int) throws {
+        let id = try #require(requestID(rig))
+        rig.transport.serverSends(
+            .libraryResults(requestID: id, total: UInt32(total), offset: offset, tracks: tracks))
+    }
+
+    /// Time passes on a healthy link.
+    private func wait(_ rig: Rig, _ seconds: Double) {
+        rig.transport.serverSends(
+            .pong(clientTimeUs: LinkSession.micros(rig.time), serverTimeUs: 1))
+        rig.advance(seconds)
+    }
+
+    private func queries(_ rig: Rig) -> [UInt32] {
+        return rig.transport.messages.compactMap { message in
+            if case .libraryQuery(_, _, let offset, _) = message {
+                return offset
+            }
+            return nil
+        }
+    }
+
+    @Test func bpmAndKeyAppearWhenTheDesktopHasAnalysedATrack() throws {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.setLibraryVisible(true)
+        rig.link.searchLibrary("a")
+        var tracks = page(1...3)
+        tracks[0].key = MusicalKey(wire: 14)
+        tracks[1].bpm = nil
+        tracks[2].key = MusicalKey(wire: 14)
+        try answer(rig, tracks, total: 3)
+        rig.transport.clearSent()
+
+        wait(rig, 1)
+        #expect(queries(rig).isEmpty)
+        wait(rig, 1.1)
+        // Only the rows from the unfinished one on; no spinner and no page reset.
+        let id = try #require(requestID(rig))
+        #expect(
+            rig.transport.messages.contains(
+                .libraryQuery(requestID: id, query: "a", offset: 1, limit: 100)))
+        #expect(!rig.link.library.isLoading)
+
+        tracks[1].bpm = 128
+        tracks[1].key = MusicalKey(wire: 3)
+        // A track that isn't listed yet doesn't push the others around.
+        try answer(rig, [tracks[1], tracks[2]] + page(9...9), offset: 1, total: 4)
+        #expect(rig.link.library.tracks == tracks)
+        #expect(rig.link.library.total == 3)
+
+        // Everything is known now.
+        rig.transport.clearSent()
+        for _ in 0..<20 {
+            wait(rig, 1)
+        }
+        #expect(queries(rig).isEmpty)
+    }
+
+    @Test func libraryChecksSlowDownAndStopWhenTheListIsHidden() throws {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.searchLibrary("")
+        let tracks = page(1...1)
+        try answer(rig, tracks, total: 1)
+        rig.transport.clearSent()
+        wait(rig, 2.5)
+        #expect(queries(rig).isEmpty)
+
+        rig.link.setLibraryVisible(true)
+        var times: [Int] = []
+        for second in 0..<40 {
+            rig.transport.clearSent()
+            wait(rig, 1)
+            if !queries(rig).isEmpty {
+                times.append(second)
+                try answer(rig, tracks, total: 1)
+            }
+        }
+        // This track has no key and never will: 2, 4, 8, then every 10 seconds.
+        #expect(times == [0, 2, 6, 14, 24, 34])
+
+        rig.link.setLibraryVisible(false)
+        rig.transport.clearSent()
+        for _ in 0..<15 {
+            wait(rig, 1)
+        }
+        #expect(queries(rig).isEmpty)
+        #expect(rig.link.isLive)
+    }
+
+    @Test func longListsAreCheckedPageByPageAndErrorsStayQuiet() throws {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.setLibraryVisible(true)
+        rig.link.searchLibrary("")
+        try answer(rig, page(1...100), total: 150)
+        rig.link.loadMoreLibrary()
+        try answer(rig, page(101...150), offset: 100, total: 150)
+        rig.transport.clearSent()
+        wait(rig, 2)
+        let polls = rig.transport.sent.filter { frame in
+            if case .libraryQuery = frame.message {
+                return true
+            }
+            return false
+        }
+        let seq = try #require(polls.last?.seq)
+        rig.transport.serverSends(.error(code: 14, refSeq: seq, message: "database is locked"))
+        #expect(rig.link.library.error == nil)
+        #expect(rig.link.toasts.isEmpty)
+        wait(rig, 2)
+        #expect(queries(rig) == [100, 0])
+    }
+
     @Test func playingDecksAreProtectedFromLoading() {
         let rig = Rig()
         rig.goLive()
@@ -410,17 +526,47 @@ struct LinkControllerTests {
 
     // MARK: Headphone cue stream
 
-    @Test func cueStreamAsksForPCMAndAcceptsARefusal() {
+    @Test func cueStreamAsksForOpusAndAcceptsARefusal() {
         let rig = Rig()
         rig.goLive()
         rig.link.toggleCueMonitor()
-        #expect(rig.transport.messages == [.cueStreamRequest(.pcmFallback)])
-        #expect(CueStreamRequest.pcmFallback.codec == .pcmS16)
+        #expect(rig.transport.messages == [.cueStreamRequest(.opus)])
         // How a desktop turns a stream down.
-        var config = GoldenFrames.cueConfig
-        config.codec = .pcmS16
-        rig.transport.serverSends(.cueStreamConfig(config))
+        rig.transport.serverSends(.cueStreamConfig(GoldenFrames.cueConfig))
         #expect(rig.link.cueMonitor == .unavailable("not yet"))
+        #expect(rig.cueOutput.buffer == nil)
+    }
+
+    @Test func desktopsFromBeforeOpusAreAskedForPCM() throws {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        let seq = try #require(rig.transport.sent.last?.seq)
+        rig.transport.serverSends(.error(code: 1, refSeq: seq, message: "invalid CueCodec"))
+        #expect(rig.transport.messages.last == .cueStreamRequest(.pcmFallback))
+        #expect(rig.link.cueMonitor == .requesting)
+        #expect(rig.link.toasts.isEmpty)
+
+        let retry = try #require(rig.transport.sent.last?.seq)
+        rig.transport.serverSends(.error(code: 1, refSeq: retry, message: "no"))
+        #expect(rig.link.cueMonitor == .unavailable("no"))
+    }
+
+    @Test func opusThatDoesNotPlayFallsBackToPCM() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        var config = GoldenFrames.cueConfig
+        config.accepted = true
+        config.streamID = 3
+        rig.transport.serverSends(.cueStreamConfig(config))
+        #expect(rig.link.cueMonitor == .playing)
+        for seq in 0..<10 {
+            rig.transport.serverSends(
+                .cueAudio(CueAudio(streamID: 3, seq: UInt32(seq), ptsSamples: 0, payload: [])))
+        }
+        #expect(rig.transport.messages.last == .cueStreamRequest(.pcmFallback))
+        #expect(rig.link.cueMonitor == .requesting)
         #expect(rig.cueOutput.buffer == nil)
     }
 
@@ -431,6 +577,8 @@ struct LinkControllerTests {
         var config = GoldenFrames.cueConfig
         config.accepted = true
         config.codec = CueCodec(rawValue: 200)
+        rig.transport.serverSends(.cueStreamConfig(config))
+        #expect(rig.transport.messages.last == .cueStreamRequest(.pcmFallback))
         rig.transport.serverSends(.cueStreamConfig(config))
         #expect(rig.transport.messages.last == .cueStreamRequest(.stop))
         #expect(

@@ -131,6 +131,11 @@ struct CueCodec: RawRepresentable, Hashable {
 
     static let pcmS16 = CueCodec(rawValue: 1)
     static let opus = CueCodec(rawValue: 2)
+
+    /// This codec's bit in `CueStreamRequest.acceptCodecs`.
+    var acceptBit: UInt8 {
+        return rawValue < 8 ? 1 << rawValue : 0
+    }
 }
 
 enum NoticeLevel: UInt8, CaseIterable {
@@ -324,8 +329,15 @@ struct CueStreamRequest: Equatable {
     var sampleRate: UInt32
     var channels: UInt8
     var bitrateKbps: UInt16
+    /// Other codecs this app can play: bit n = codec n. 0 when the sender predates the field.
+    var acceptCodecs: UInt8 = 0
 
-    /// v1 asks for the PCM fallback. The bitrate is informational for PCM: 48 kHz × 16 bit × 2 ch.
+    /// Opus, or PCM if the desktop can't encode it.
+    static let opus = CueStreamRequest(
+        enable: true, codec: .opus, sampleRate: 48_000, channels: 2, bitrateKbps: 128,
+        acceptCodecs: CueCodec.pcmS16.acceptBit)
+
+    /// PCM only. The bitrate is informational: 48 kHz × 16 bit × 2 ch.
     static let pcmFallback = CueStreamRequest(
         enable: true, codec: .pcmS16, sampleRate: 48_000, channels: 2, bitrateKbps: 1536)
 

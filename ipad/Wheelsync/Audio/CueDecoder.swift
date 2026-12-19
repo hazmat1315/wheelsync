@@ -6,11 +6,17 @@ enum CueDecoderError: Error, Equatable {
     case badPacket
 }
 
-/// Turns `CueAudio` payloads into samples. A compressed codec (Opus) slots in by adding a
-/// conforming type and one row in `CueCodecTable`; nothing downstream changes.
+/// Turns `CueAudio` payloads into samples. A codec is a conforming type plus one row in
+/// `CueCodecTable`; nothing downstream changes.
 protocol CueDecoder {
     /// Interleaved stereo float samples in −1…1. Mono sources are duplicated to both sides.
     mutating func decode(_ payload: [UInt8]) throws -> [Float]
+    /// `count` packets are missing before the next one. The caller plays silence for them.
+    mutating func packetsLost(_ count: Int)
+}
+
+extension CueDecoder {
+    mutating func packetsLost(_ count: Int) {}
 }
 
 /// Every codec this app can play, best first. Negotiation and decoding both read this table, and
@@ -25,10 +31,15 @@ enum CueCodecTable {
 
     static let entries: [Entry] = [
         Entry(
+            codec: .opus, request: .opus,
+            makeDecoder: { config in
+                return try OpusCueDecoder(config: config)
+            }),
+        Entry(
             codec: .pcmS16, request: .pcmFallback,
             makeDecoder: { config in
                 return try PCM16Decoder(channels: Int(config.channels))
-            })
+            }),
     ]
 
     static var request: CueStreamRequest {

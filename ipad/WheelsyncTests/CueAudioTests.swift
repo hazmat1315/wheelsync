@@ -9,7 +9,8 @@ struct CueAudioTests {
     ) -> CueStreamConfig {
         return CueStreamConfig(
             accepted: true, streamID: 7, codec: codec, sampleRate: sampleRate, channels: channels,
-            bitrateKbps: 1536, framesPerPacket: 480, codecConfig: [], reason: "")
+            bitrateKbps: 1536, framesPerPacket: 480,
+            codecConfig: codec == .opus ? GoldenFrames.opusHead : [], reason: "")
     }
 
     private func packet(_ seq: UInt32, frames: Int, value: Int16, stream: UInt32 = 7) -> CueAudio {
@@ -55,8 +56,16 @@ struct CueAudioTests {
     }
 
     @Test func factoryRefusesWhatItCannotPlay() {
-        #expect(throws: CueDecoderError.unsupportedCodec(.opus)) {
-            _ = try CueDecoderFactory.make(for: self.config(codec: .opus))
+        let unknown = CueCodec(rawValue: 200)
+        #expect(throws: CueDecoderError.unsupportedCodec(unknown)) {
+            _ = try CueDecoderFactory.make(for: self.config(codec: unknown))
+        }
+        // Opus always runs at 48 kHz, and its header has to agree with the stream.
+        #expect(throws: CueDecoderError.self) {
+            _ = try CueDecoderFactory.make(for: self.config(codec: .opus, sampleRate: 44_100))
+        }
+        #expect(throws: CueDecoderError.self) {
+            _ = try CueDecoderFactory.make(for: self.config(codec: .opus, channels: 1))
         }
         #expect(throws: CueDecoderError.self) {
             _ = try CueDecoderFactory.make(for: self.config(channels: 6))
@@ -67,13 +76,112 @@ struct CueAudioTests {
     }
 
     @Test func everyCodecInTheTableCanBeRequestedAndDecoded() throws {
-        #expect(CueCodecTable.request == .pcmFallback)
+        #expect(CueCodecTable.request == .opus)
+        #expect(CueStreamRequest.opus.acceptCodecs == 0x02)
         #expect(Set(CueCodecTable.entries.map { $0.codec }).count == CueCodecTable.entries.count)
         for entry in CueCodecTable.entries {
             #expect(entry.request.codec == entry.codec)
             #expect(entry.request.enable)
             _ = try CueDecoderFactory.make(for: config(codec: entry.codec))
         }
+    }
+
+    // MARK: Opus, with packets from the desktop's encoder
+
+    private func opusPackets() throws -> [[UInt8]] {
+        var packets: [[UInt8]] = []
+        for hex in OpusFixture.packets {
+            let bytes = try #require(Hex.bytes(hex))
+            packets.append(bytes)
+        }
+        return packets
+    }
+
+    /// Amplitude of the `hz` component at 48 kHz.
+    private func amplitude(_ samples: [Float], _ hz: Double) -> Double {
+        var real = 0.0
+        var imaginary = 0.0
+        for (index, sample) in samples.enumerated() {
+            let angle = 2 * Double.pi * hz * Double(index) / 48_000
+            real += Double(sample) * cos(angle)
+            imaginary += Double(sample) * sin(angle)
+        }
+        return 2 * (real * real + imaginary * imaginary).squareRoot() / Double(samples.count)
+    }
+
+    @Test func opusHeadIsChecked() {
+        let head = OpusHead(GoldenFrames.opusHead)
+        #expect(head?.channels == 2)
+        #expect(head?.preSkip == 312)
+        #expect(OpusHead([]) == nil)
+        #expect(OpusHead(Array(GoldenFrames.opusHead.dropLast())) == nil)
+        var surround = GoldenFrames.opusHead
+        surround[9] = 6
+        #expect(OpusHead(surround) == nil)
+    }
+
+    @Test func opusFromTheDesktopDecodesToTheRightTones() throws {
+        var decoder = try OpusCueDecoder(config: config(codec: .opus))
+        var left: [Float] = []
+        var right: [Float] = []
+        for packet in try opusPackets() {
+            let samples = try decoder.decode(packet)
+            for frame in 0..<(samples.count / 2) {
+                left.append(samples[frame * 2])
+                right.append(samples[frame * 2 + 1])
+            }
+        }
+        // 200 ms minus the encoder delay (312 frames).
+        #expect(left.count == 9600 - 312)
+        // 100 ms after the codec has settled: whole periods of both tones.
+        try #require(left.count >= 7200)
+        let l = Array(left[2400..<7200])
+        let r = Array(right[2400..<7200])
+        #expect(abs(amplitude(l, 440) - 0.5) < 0.03)
+        #expect(abs(amplitude(r, 1000) - 0.5) < 0.03)
+        #expect(amplitude(l, 1000) < 0.03)
+        #expect(amplitude(r, 440) < 0.03)
+    }
+
+    @Test func opusGapsAndGarbageDoNotStopTheStream() throws {
+        var receiver = try CueStreamReceiver(config: config(codec: .opus))
+        let packets = try opusPackets()
+        func receive(_ seq: Int, _ payload: [UInt8]) {
+            receiver.receive(
+                CueAudio(streamID: 7, seq: UInt32(seq), ptsSamples: 0, payload: payload))
+        }
+        for seq in 0..<3 {
+            receive(seq, packets[seq])
+        }
+        receive(3, [])
+        // One short gap (with the bad packet in it), one long enough to reset the decoder.
+        for seq in [5, 6, 14, 15, 16] {
+            receive(seq, packets[seq])
+        }
+        #expect(receiver.lostPackets == 2 + 7)
+        #expect(!receiver.isFailing)
+        let output = renderStereo(receiver.buffer, 2400)
+        #expect(output.contains { abs($0) > 0.2 })
+        #expect(output.allSatisfy { abs($0) < 1.5 })
+    }
+
+    private func renderStereo(_ buffer: CueJitterBuffer, _ frames: Int) -> [Float] {
+        var left = [Float](repeating: 0, count: frames)
+        var right = [Float](repeating: 0, count: frames)
+        buffer.render(frames: frames, left: &left, right: &right)
+        return left + right
+    }
+
+    @Test func aDecoderThatProducesNothingIsReported() throws {
+        var receiver = try CueStreamReceiver(config: config())
+        for seq in 0..<10 {
+            #expect(!receiver.isFailing)
+            receiver.receive(
+                CueAudio(streamID: 7, seq: UInt32(seq), ptsSamples: 0, payload: [1]))
+        }
+        #expect(receiver.isFailing)
+        receiver.receive(packet(10, frames: 10, value: 1))
+        #expect(!receiver.isFailing)
     }
 
     @Test func playbackWaitsForTheJitterCushion() {

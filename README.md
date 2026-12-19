@@ -30,7 +30,7 @@ The desktop always produces the audio. The iPad is a remote control and a headph
 │     Deck A/B: in-RAM track · Hermite resampler · CDJ cue · loops · hot cues  │
 │     strip: trim → 3-band EQ → DJ filter → FX (echo/reverb/sweep) → fader     │
 │     crossfader (smooth/linear/sharp) → master → soft limiter ──▶ cpal device │
-│     cue bus (pre-fader) ──▶ headphone mix ──▶ PCM stream to the iPad         │
+│     cue bus (pre-fader) ──▶ headphone mix ──▶ Opus/PCM stream to the iPad    │
 │   decode: symphonia (pure Rust) · analysis: BPM, beat phase, key, waveforms  │
 │                                                                              │
 │  wheelsync-library ── SQLite (FTS5 search, playlists) ⇄ yt-dlp + ffmpeg      │
@@ -45,7 +45,7 @@ The desktop always produces the audio. The iPad is a remote control and a headph
 | `wheelsync-core` | Deck/mixer state model, `ControlEvent`, BPM and Camelot key types, and the hand-written binary codec for every Link message. Round-trip, truncation-fuzz and golden-byte tests. |
 | `wheelsync-audio` | `decode` (symphonia → stereo f32), `deck` (sample-accurate playhead, CDJ cue, loops, hot cues, scratch/bend jog, sync), `dsp` (RBJ biquads, isolator-style EQ, one-knob filter, crossfader curves, smoothing, soft clip), `fx` (tempo-synced echo, Freeverb-style reverb, LFO filter sweep), `analysis` (onset-autocorrelation BPM, comb-filter phase, 3-band waveforms), `key` (chroma + key-profile key detection), `engine` (mixer, cue bus, lock-free command queue, snapshot), `output` (in-memory sink, paced null output, cpal). |
 | `wheelsync-library` | SQLite schema with versioned migrations (tracks with beat grid and key, hot cues, playlists, FTS5 index kept in sync by triggers), CRUD and search, the `YouTubeBackend` trait, the `YtDlp` subprocess backend (search, metadata, download with progress, M4A extraction), and import with artist/title cleanup and de-duplication. |
-| `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), 30 Hz state diffing, the PCM headphone cue stream, mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track`, `HotCueSaver` and `AnalysisQueue` (background BPM, beat grid and key analysis of imports) services. |
+| `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), 30 Hz state diffing, the headphone cue stream (Opus or PCM), mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track`, `HotCueSaver` and `AnalysisQueue` (background BPM, beat grid and key analysis of imports) services. |
 | `wheelsync-ui` | egui shell: library list and search, YouTube search and download with progress, two deck panels (overview waveform, transport, pitch, hot cues, loops, FX), mixer, and Link status with the pairing PIN. |
 | `wheelsync` | Binary: CLI, data directory, audio device selection with null fallback, Link server, UI or `--headless`. |
 
@@ -108,14 +108,14 @@ install -Dm644 wheelsync/wheelsync.png ~/.local/share/icons/hicolor/1024x1024/ap
 
 Requirements on every platform:
 * Rust **1.100.1**. It is pinned in `rust-toolchain.toml`, and rustup or mise picks it up automatically.
-* A C compiler. SQLite is compiled in through `rusqlite`'s `bundled` feature.
+* A C compiler and **CMake**. SQLite (through `rusqlite`'s `bundled` feature) and libopus (through `opusic-sys`) are compiled in.
 * `yt-dlp` and `ffmpeg` on `PATH` for YouTube search and download. Without them the app still runs, and those features report "not installed".
 
 | OS | Extra prerequisites |
 |---|---|
-| macOS | Xcode Command Line Tools (`xcode-select --install`). `brew install yt-dlp ffmpeg` |
-| Linux | `pkg-config` and ALSA headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib` on Arch, `alsa-lib-devel` on Fedora). X11 or Wayland for the UI. |
-| Windows | MSVC Build Tools (C++ workload). `winget install yt-dlp.yt-dlp Gyan.FFmpeg` |
+| macOS | Xcode Command Line Tools (`xcode-select --install`). `brew install cmake yt-dlp ffmpeg` |
+| Linux | `cmake`, `pkg-config` and ALSA headers (`libasound2-dev` on Debian/Ubuntu, `alsa-lib` on Arch, `alsa-lib-devel` on Fedora). X11 or Wayland for the UI. |
+| Windows | MSVC Build Tools (C++ workload, which includes CMake). `winget install yt-dlp.yt-dlp Gyan.FFmpeg` |
 
 ```sh
 cd desktop
@@ -158,7 +158,7 @@ The tests cover:
 * FX impulse responses, BPM and phase detection on synthetic click tracks, key detection on synthetic chord progressions, WAV and AAC/M4A decoding.
 * Codec round-trips, golden bytes, and truncation/garbage handling.
 * Library CRUD, schema migration, hot cue and beat grid storage, background analysis of imports, FTS search, playlists, the fake yt-dlp backend, and a scripted stand-in yt-dlp binary.
-* Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM cue stream, stored hot cues, reconnect and replace.
+* Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM and Opus cue streams, stored hot cues, reconnect and replace.
 
 ## Design notes
 
@@ -171,26 +171,28 @@ The tests cover:
 * **Dependencies:** pure-Rust where possible (symphonia, mdns-sd, tokio, egui). The heavyweight or native pieces, and why:
   * `cpal`: the platform audio API.
   * `rusqlite` with bundled SQLite: the same FTS5 behaviour on every OS.
+  * `opus`: encodes the headphone cue stream. These are thin safe bindings to libopus 1.6, the reference codec, which `opusic-sys` bundles and links statically. We preferred it to the pure-Rust ports because they are young and little used, and to `audiopus` because that has had no release since 2021.
   * `eframe`: windowing and OpenGL.
   * `yt-dlp` and `ffmpeg`: external executables, not linked.
 
 ## Roadmap
 
 1. **iPad app** (SwiftUI) implementing PROTOCOL.md: first version done, see `ipad/`.
-2. **Opus headphone cue stream**: the stream works as PCM today. The Opus wire format is specified (PROTOCOL.md §10.3) and needs an encoder on the desktop and a decoder on the iPad.
-3. **Key-lock / time-stretch** (replace the resampler in `Deck::read_frame`).
+2. **One active controller**: other paired iPads become read-only. Needs a protocol addition and a way to hand over control.
+3. **Key-lock / time-stretch** with Signalsmith Stretch (replace the resampler in `Deck::read_frame`).
 4. Beat-grid editing and user BPM/key corrections (the library already stores both).
 5. Better analysis: spectral-flux onsets, octave-error handling, and variable-tempo grids.
 6. Library: drag-and-drop or folder import, tags and metadata editing, crate management in the UI.
 7. Desktop UX: scrolling zoomed waveforms, keyboard and MIDI mapping, recording the master to file.
-8. Packaging: signed and notarised macOS `.app`, Windows installer, Linux AppImage or Flatpak. CI already publishes unsigned builds for all three (see [Install](#install)).
+8. **TLS on the link**, with the certificate pinned at pairing.
+9. Packaging: signed and notarised macOS `.app`, Windows installer, Linux AppImage or Flatpak. CI already publishes unsigned builds for all three (see [Install](#install)).
 
-## Open questions (for the owner)
+## Settled decisions
 
-1. **Download format.** Should we keep transcoding to M4A/AAC (simple, decodable today, but Opus sources lose a generation of quality), or add an Opus decoder and keep YouTube's original Opus streams?
-2. **Link encryption.** v1 uses plain `ws://` with PIN pairing. Should a later version add TLS with a certificate pinned at pairing time?
-3. **Multiple controllers.** Several paired iPads can currently control the same engine at once, and the last write wins. Keep that, or allow one active controller with others read-only?
-4. **Time-stretch library for key-lock.** Signalsmith Stretch (MIT, C++ via FFI) or Rubber Band (GPL/commercial)?
+1. **Download format:** downloads stay M4A/AAC for v1. Keeping YouTube's original Opus streams, with an Opus decoder on the desktop, can come later if wanted.
+2. **Link encryption:** the link stays `ws://` with PIN pairing for v1. TLS with a certificate pinned at pairing is a later milestone.
+3. **Multiple iPads:** one active controller, the others read-only. This is not built yet: today every paired iPad can control the engine and the last write wins.
+4. **Key-lock:** Signalsmith Stretch (MIT), when key-lock is built.
 
 ## License
 

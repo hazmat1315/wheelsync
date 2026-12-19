@@ -34,6 +34,9 @@ tempfile = "3"
 # Decoding: symphonia is pure Rust (no ffmpeg/C linkage at runtime).
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "isomp4", "aac", "mp3", "flac", "ogg", "vorbis"] }
 cpal = "0.18"
+# Opus encoder for the headphone cue stream: safe bindings over the reference libopus, which
+# opusic-sys bundles and links statically (needs cmake and a C compiler at build time).
+opus = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 tokio-tungstenite = "0.30"

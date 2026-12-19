@@ -39,6 +39,31 @@ struct LibraryState: Equatable {
         total = page.isEmpty ? tracks.count : newTotal
         return true
     }
+
+    /// The first row at or after `start`, wrapping around, whose BPM or key isn't known. Either the
+    /// desktop hasn't analysed the track yet, or it found none.
+    func unanalysedRow(from start: Int) -> Int? {
+        func isWaiting(_ index: Int) -> Bool {
+            return tracks[index].bpm == nil || tracks[index].key == nil
+        }
+        let split = min(max(0, start), tracks.count)
+        return (split..<tracks.count).first(where: isWaiting)
+            ?? (0..<split).first(where: isWaiting)
+    }
+
+    /// Updates the listed rows in place from a fresh copy. Rows are matched by track, not position,
+    /// so nothing moves under the user's finger. Returns false if nothing changed.
+    mutating func updateRows(from page: [TrackSummary]) -> Bool {
+        let fresh = Dictionary(page.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var changed = false
+        for index in tracks.indices {
+            if let track = fresh[tracks[index].id], track != tracks[index] {
+                tracks[index] = track
+                changed = true
+            }
+        }
+        return changed
+    }
 }
 
 struct YouTubeState: Equatable {
@@ -102,6 +127,6 @@ enum CueMonitorState: Equatable {
     case off
     case requesting
     case playing
-    /// The desktop turned the stream down (v1 desktops always do) or it can't be played here.
+    /// The desktop turned the stream down, or it can't be played here.
     case unavailable(String)
 }

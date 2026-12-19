@@ -28,7 +28,7 @@ The shipped app is iPad only. Debug builds also run on iPhone, because CI hosts 
 | `Wheelsync/Protocol` | Wire types and the binary frame codec. Foundation only. |
 | `Wheelsync/Link` | Device-independent logic: the connection/pairing/reconnect state machine, clock sync, playhead extrapolation, jog tracking, local echo, meters, waveform cache. Foundation only. |
 | `Wheelsync/Platform` | Network.framework WebSocket, mDNS browser, Keychain. Each sits behind a protocol. |
-| `Wheelsync/Audio` | Headphone cue stream: decoder interface, PCM decoder, lock-free jitter buffer, AVAudioEngine output. |
+| `Wheelsync/Audio` | Headphone cue stream: decoder interface, Opus and PCM decoders, lock-free jitter buffer, AVAudioEngine output. |
 | `Wheelsync/App` | `LinkController`, the one observable object the views use. |
 | `Wheelsync/Rendering` | Metal pipelines, waveform geometry, jog wheel. |
 | `Wheelsync/Views` | SwiftUI screens and controls. |
@@ -43,12 +43,18 @@ The library is a sheet over the waveforms. It never covers the decks or the mixe
 
 Loading onto a playing deck needs a second tap on the same button within 4 seconds. The desktop then stops that deck and cues the new track at its start.
 
+New tracks first appear without a BPM and key, because the desktop analyses them in the background. While the library is open and shows such tracks, the app fetches their page again after 2 seconds, then less often (up to every 10 seconds) while nothing changes, and fills the values in where the rows are.
+
 ## Device name
 
 The desktop lists this iPad as `<name> (<model>, iOS <version>) #<id>`, and the connection screen shows the same text. Set the name in the field on that screen. It is kept in UserDefaults and used from the next connection on; pairings are not affected. If the field is empty, the name is the one iOS reports, which is usually just "iPad" because iOS only reveals the real device name to apps with a special entitlement. The id is the start of the per-install client id.
 
 ## Headphone cue
 
-The "iPad phones" button in the mixer plays the desktop's headphone cue mix on this iPad. The app asks for PCM, and desktops stream it: 16-bit stereo at the rate of the desktop's sound card, about 1.5 Mbit/s. Playback keeps a jitter buffer of about 50 ms, so it suits cueing, not scratching. If a desktop declines the stream (older builds did), the app greys out the button, and tapping it shows the reason.
+The "iPad phones" button in the mixer plays the desktop's headphone cue mix on this iPad. The app asks for Opus (48 kHz stereo, 128 kbit/s) and also accepts PCM (16-bit, at the rate of the desktop's sound card, about 1.5 Mbit/s). Playback keeps a jitter buffer of about 50 ms, so it suits cueing, not scratching. If a desktop declines the stream (older builds did), the app greys out the button, and tapping it shows the reason.
 
-Opus is the compressed codec of the protocol (PROTOCOL.md §10.3), with PCM as the fallback. Neither side implements it yet. To add a codec, write a `CueDecoder` and add its row to `CueCodecTable`; the first row is the one requested. Codec numbers the app doesn't know are turned down politely.
+Opus is decoded by iOS itself: `OpusCueDecoder` feeds each packet to an `AVAudioConverter` (AudioToolbox, `kAudioFormatOpus`). We chose this over compiling libopus or the desktop's Rust crate for iOS because it needs no xcframework, build script or bridging code. The cost is that this API has no packet-loss concealment, so gaps play as silence. The link is TCP, so gaps only happen when the Wi-Fi can't keep up. The unit tests decode packets made by the desktop's encoder (`OpusFixture.swift`) and check the tones.
+
+The app switches to PCM by itself if the desktop predates Opus, if the decoder can't be created, or if 10 packets in a row produce no sound.
+
+To add a codec, write a `CueDecoder` and add its row to `CueCodecTable`; the first row is the one requested. Codec numbers the app doesn't know are turned down politely.

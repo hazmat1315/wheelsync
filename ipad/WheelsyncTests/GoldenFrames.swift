@@ -202,8 +202,8 @@ enum GoldenFrames {
             .waveformData(waveform),
             "110300002c0000000a0000002a000000000000000044ac000000020000030000000000000003000000ff0102030000000009080706")
         add(
-            .cueStreamRequest(CueStreamRequest(enable: true, codec: .opus, sampleRate: 48_000, channels: 2, bitrateKbps: 128)),
-            "000400002d000000010280bb0000028000")
+            .cueStreamRequest(CueStreamRequest(enable: true, codec: .opus, sampleRate: 48_000, channels: 2, bitrateKbps: 128, acceptCodecs: 2)),
+            "000400002d000000010280bb000002800002")
         add(
             .cueStreamConfig(cueConfig),
             "010400002e00000000000000000280bb0000028000e00113004f707573486561640102380180bb000000000007006e6f7420796574")

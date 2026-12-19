@@ -143,6 +143,10 @@ private struct LibraryList: View {
         .onAppear {
             query = link.library.query
             link.requestPlaylists()
+            link.setLibraryVisible(true)
+        }
+        .onDisappear {
+            link.setLibraryVisible(false)
         }
         .task(id: query) {
             await searchAfterPause()

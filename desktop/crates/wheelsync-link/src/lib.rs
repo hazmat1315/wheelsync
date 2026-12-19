@@ -5,6 +5,7 @@
 mod cue_stream;
 mod mdns;
 pub mod pairing;
+mod resample;
 pub mod services;
 mod session;
 

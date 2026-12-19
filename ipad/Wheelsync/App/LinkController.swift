@@ -59,6 +59,7 @@ final class LinkController: ObservableObject {
 
     private enum PendingRequest {
         case library(requestID: UInt32)
+        case libraryPoll
         case playlists
         case youTubeSearch(requestID: UInt32)
         case download(requestID: UInt32)
@@ -68,6 +69,9 @@ final class LinkController: ObservableObject {
     }
 
     private static let libraryTimeout = 10.0
+    /// Seconds between checks for new BPM and key values: the first wait, doubling up to the second
+    /// while nothing changes (some tracks never get a BPM or key).
+    private static let libraryPollDelays = (first: 2.0, longest: 10.0)
     private static let youTubeTimeout = 45.0
     private static let loadTimeout = 30.0
 
@@ -78,6 +82,12 @@ final class LinkController: ObservableObject {
     private var pending: [UInt32: PendingRequest] = [:]
     private var lastRequestID: UInt32 = 0
     private var libraryRequestedAt = 0.0
+    private var isLibraryVisible = false
+    private var libraryPollID: UInt32?
+    private var libraryPollAt = 0.0
+    private var libraryPollDelay = LinkController.libraryPollDelays.first
+    /// Row to look from next, so a long list is checked page by page.
+    private var libraryPollRow = 0
     private var youTubeRequestedAt = 0.0
     private var loadRequestedAt: [DeckID: Double] = [:]
     private var lastToastID = 0
@@ -92,6 +102,8 @@ final class LinkController: ObservableObject {
     private var cueHeldOnServer: Set<DeckID> = []
 
     private var cueReceiver: CueStreamReceiver?
+    /// What the running or requested headphone stream was asked for with.
+    private var cueRequest = CueCodecTable.request
 
     init(
         store: any PairingStore,
@@ -428,6 +440,7 @@ final class LinkController: ObservableObject {
         replaceRequest = nil
         roundTripMs = nil
         library.requestID = nil
+        libraryPollID = nil
         youTube.requestID = nil
         deckMeters = [MeterBallistics(), MeterBallistics()]
         masterMeters = [MeterBallistics(), MeterBallistics()]
@@ -473,6 +486,7 @@ final class LinkController: ObservableObject {
             library.requestID = nil
             library.error = "The desktop didn't answer."
         }
+        pollLibrary(time)
         if youTube.isSearching && time - youTubeRequestedAt > LinkController.youTubeTimeout {
             youTube.requestID = nil
             youTube.error = "The search took too long."
@@ -537,8 +551,13 @@ final class LinkController: ObservableObject {
         case .waveformData(let data):
             _ = waveforms.receive(data)
         case .libraryResults(let requestID, let total, let offset, let page):
-            _ = library.receive(
+            if requestID == libraryPollID {
+                applyLibraryPoll(page)
+            } else if library.receive(
                 requestID: requestID, total: Int(total), offset: Int(offset), page: page)
+            {
+                expectLibraryChanges(from: Int(offset))
+            }
         case .playlists(_, let playlists):
             library.playlists = playlists
         case .youTubeResults(let requestID, let results):
@@ -553,6 +572,9 @@ final class LinkController: ObservableObject {
             applyCueConfig(config)
         case .cueAudio(let packet):
             cueReceiver?.receive(packet)
+            if cueReceiver?.isFailing == true {
+                cuePlaybackFailed()
+            }
         case .error(let code, let refSeq, let text):
             applyError(code: code, refSeq: refSeq, text: text)
         case .notice(let level, let text):
@@ -655,7 +677,13 @@ final class LinkController: ObservableObject {
             // Usually "track no longer loaded". The planner asks again if it still matters.
             break
         case .cueStream:
-            cueMonitor = .unavailable(text)
+            // Desktops from before Opus call the request malformed (§10.2).
+            if cueMonitor == .requesting && !retryCueStreamAsPCM() {
+                cueMonitor = .unavailable(text)
+            }
+        case .libraryPoll:
+            // Nobody asked for it; the next one may work.
+            libraryPollID = nil
         case .playlists, .none:
             showToast(text, true)
         }
@@ -860,19 +888,63 @@ final class LinkController: ObservableObject {
 
     private func requestLibraryPage(offset: Int) {
         let id = nextRequestID()
-        let limit = LibraryState.pageSize
-        let message: LinkMessage
-        if let playlist = library.playlist {
-            message = .playlistTracksRequest(
-                requestID: id, playlistID: playlist.id, offset: UInt32(offset), limit: limit)
-        } else {
-            message = .libraryQuery(
-                requestID: id, query: library.query, offset: UInt32(offset), limit: limit)
-        }
-        if send(message, expecting: .library(requestID: id)) {
+        if send(libraryPageMessage(id: id, offset: offset), expecting: .library(requestID: id)) {
             library.requestID = id
             library.error = nil
             libraryRequestedAt = now
+        }
+    }
+
+    private func libraryPageMessage(id: UInt32, offset: Int) -> LinkMessage {
+        let limit = LibraryState.pageSize
+        if let playlist = library.playlist {
+            return .playlistTracksRequest(
+                requestID: id, playlistID: playlist.id, offset: UInt32(offset), limit: limit)
+        }
+        return .libraryQuery(
+            requestID: id, query: library.query, offset: UInt32(offset), limit: limit)
+    }
+
+    // The protocol has no message for "a track was analysed", so while the list is on screen and
+    // shows tracks without a BPM or key, the page they are on is fetched again in the background.
+
+    func setLibraryVisible(_ visible: Bool) {
+        isLibraryVisible = visible
+        if visible {
+            expectLibraryChanges(from: 0)
+            libraryPollAt = now
+        }
+    }
+
+    /// Check again soon, starting with the page at `row`.
+    private func expectLibraryChanges(from row: Int) {
+        libraryPollDelay = LinkController.libraryPollDelays.first
+        libraryPollAt = now + libraryPollDelay
+        libraryPollRow = row
+    }
+
+    private func pollLibrary(_ time: Double) {
+        guard isLibraryVisible, !library.isLoading, time >= libraryPollAt,
+            let row = library.unanalysedRow(from: libraryPollRow)
+        else {
+            return
+        }
+        let id = nextRequestID()
+        if send(libraryPageMessage(id: id, offset: row), expecting: .libraryPoll) {
+            libraryPollID = id
+            libraryPollRow = row + Int(LibraryState.pageSize)
+            libraryPollAt = time + libraryPollDelay
+            libraryPollDelay = min(
+                libraryPollDelay * 2, LinkController.libraryPollDelays.longest)
+        }
+    }
+
+    private func applyLibraryPoll(_ page: [TrackSummary]) {
+        libraryPollID = nil
+        var updated = library
+        if updated.updateRows(from: page) {
+            library = updated
+            expectLibraryChanges(from: libraryPollRow)
         }
     }
 
@@ -958,9 +1030,7 @@ final class LinkController: ObservableObject {
     func toggleCueMonitor() {
         switch cueMonitor {
         case .off:
-            if send(.cueStreamRequest(CueCodecTable.request), expecting: .cueStream) {
-                cueMonitor = .requesting
-            }
+            requestCueStream(CueCodecTable.request)
         case .requesting, .playing:
             send(.cueStreamRequest(.stop))
             stopCueOutput()
@@ -968,6 +1038,35 @@ final class LinkController: ObservableObject {
         case .unavailable:
             break
         }
+    }
+
+    @discardableResult
+    private func requestCueStream(_ request: CueStreamRequest) -> Bool {
+        guard send(.cueStreamRequest(request), expecting: .cueStream) else {
+            return false
+        }
+        cueRequest = request
+        cueMonitor = .requesting
+        return true
+    }
+
+    /// Falls back to the codec that always works. False if that was what failed.
+    private func retryCueStreamAsPCM() -> Bool {
+        guard cueRequest != .pcmFallback else {
+            return false
+        }
+        stopCueOutput()
+        // A new request replaces the running stream, so there is nothing to stop first.
+        return requestCueStream(.pcmFallback)
+    }
+
+    private func cuePlaybackFailed() {
+        if retryCueStreamAsPCM() {
+            return
+        }
+        send(.cueStreamRequest(.stop))
+        stopCueOutput()
+        cueMonitor = .unavailable("This iPad can't play the stream the desktop offered.")
     }
 
     private func applyCueConfig(_ config: CueStreamConfig) {
@@ -988,9 +1087,7 @@ final class LinkController: ObservableObject {
             cueMonitor = .playing
             updateHeadphones()
         } catch {
-            send(.cueStreamRequest(.stop))
-            stopCueOutput()
-            cueMonitor = .unavailable("This iPad can't play the stream the desktop offered.")
+            cuePlaybackFailed()
         }
     }
 

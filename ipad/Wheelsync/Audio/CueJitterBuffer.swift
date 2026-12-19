@@ -92,6 +92,12 @@ struct CueStreamReceiver {
     private var expectedSeq: UInt32?
     private(set) var lostPackets = 0
     private(set) var latePackets = 0
+    private var silentInARow = 0
+
+    /// Packets arrive but nothing has come out of the decoder for a while (100 ms of 10 ms packets).
+    var isFailing: Bool {
+        return silentInARow >= 10
+    }
 
     init(config: CueStreamConfig) throws {
         decoder = try CueDecoderFactory.make(for: config)
@@ -113,10 +119,15 @@ struct CueStreamReceiver {
             }
             missing = Int(distance)
         }
+        if missing > 0 {
+            decoder.packetsLost(missing)
+        }
         guard let samples = try? decoder.decode(packet.payload) else {
             // `expectedSeq` is unchanged, so the next good packet conceals this one as a gap.
+            silentInARow += 1
             return
         }
+        silentInARow = samples.isEmpty ? silentInARow + 1 : 0
         expectedSeq = packet.seq &+ 1
         if missing > 0 {
             lostPackets += missing

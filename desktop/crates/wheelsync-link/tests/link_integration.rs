@@ -564,24 +564,22 @@ async fn full_session_controls_the_engine() {
     })
     .await;
 
-    // --- A client that only takes Opus is declined (the desktop has no encoder yet).
-    send(
-        &mut c,
-        16,
-        Message::CueStreamRequest {
-            enable: true,
+    // --- A client that only takes Opus gets it, and can stop it again.
+    for enable in [true, false] {
+        let request = Message::CueStreamRequest {
+            enable,
             codec: CueCodec::Opus,
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 128,
             accept_codecs: 0,
-        },
-    )
-    .await;
-    until(&mut c, |m| {
-        matches!(m, Message::CueStreamConfig(cfg) if !cfg.accepted).then_some(())
-    })
-    .await;
+        };
+        send(&mut c, 16, request).await;
+        until(&mut c, |m| {
+            matches!(m, Message::CueStreamConfig(cfg) if cfg.accepted == enable).then_some(())
+        })
+        .await;
+    }
 
     // --- YouTube search + download through the (fake) backend.
     send(
@@ -906,10 +904,9 @@ async fn request_cue(
     .await
 }
 
-/// Receive `packets` CueAudio messages, checking their headers; returns the PCM bytes.
-async fn collect_cue(c: &mut Client, cfg: &CueStreamConfig, packets: u32) -> Vec<u8> {
-    let frames = cfg.frames_per_packet as usize;
-    let (mut pcm, mut next) = (vec![], 0u32);
+/// Receive the first `count` CueAudio payloads of a stream, checking their headers.
+async fn collect_packets(c: &mut Client, cfg: &CueStreamConfig, count: usize) -> Vec<Vec<u8>> {
+    let mut packets = vec![];
     until(c, |m| {
         if let Message::CueAudio {
             stream_id,
@@ -918,17 +915,24 @@ async fn collect_cue(c: &mut Client, cfg: &CueStreamConfig, packets: u32) -> Vec
             payload,
         } = m
         {
+            let next = packets.len() as u64;
             assert_eq!(*stream_id, cfg.stream_id);
-            assert_eq!(*seq, next, "no packet lost");
-            assert_eq!(*pts_samples, next as u64 * frames as u64);
-            assert_eq!(payload.len(), frames * cfg.channels as usize * 2);
-            pcm.extend_from_slice(payload);
-            next += 1;
+            assert_eq!(*seq as u64, next, "no packet lost");
+            assert_eq!(*pts_samples, next * cfg.frames_per_packet as u64);
+            packets.push(payload.clone());
         }
-        (next == packets).then_some(())
+        (packets.len() == count).then_some(())
     })
     .await;
-    pcm
+    packets
+}
+
+/// The first `count` packets of a PCM stream.
+async fn collect_cue(c: &mut Client, cfg: &CueStreamConfig, count: usize) -> Vec<u8> {
+    let packets = collect_packets(c, cfg, count).await;
+    let size = cfg.frames_per_packet as usize * cfg.channels as usize * 2;
+    assert!(packets.iter().all(|p| p.len() == size));
+    packets.concat()
 }
 
 /// Amplitude of the `hz` component of `x`.
@@ -942,38 +946,47 @@ fn amplitude(x: &[f64], hz: f64, rate: f64) -> f64 {
     2.0 * re.hypot(im) / x.len() as f64
 }
 
+/// Deck A (clicks) is on air; deck B (chord) is cued with the crossfader fully on A.
+async fn play_a_and_cue_b(c: &mut Client, h: &Harness) {
+    load(c, 10, DeckId::A, h.track_id).await;
+    load(c, 11, DeckId::B, h.chord_id).await;
+    control(c, 12, ControlEvent::Crossfader { position: -1.0 }).await;
+    let cue_b = ControlEvent::HeadphoneCue {
+        deck: DeckId::B,
+        enabled: true,
+    };
+    control(c, 13, cue_b).await;
+    for deck in DeckId::ALL {
+        let action = TransportAction::Play;
+        control(c, 14, ControlEvent::Transport { deck, action }).await;
+    }
+    until(c, |m| {
+        matches!(m, Message::DeckPosition { deck: DeckId::B, position_s, .. } if *position_s > 0.1)
+            .then_some(())
+    })
+    .await;
+}
+
+/// `left` (48 kHz) is deck B's chord and nothing else.
+fn assert_is_chord(left: &[f64]) {
+    for hz in CHORD_HZ {
+        let a = amplitude(left, hz, 48_000.0);
+        assert!((a - CHORD_AMP).abs() < 0.01, "{hz} Hz amplitude {a}");
+    }
+    let power = left.iter().map(|x| x * x).sum::<f64>() / left.len() as f64;
+    let chord_power = 3.0 * CHORD_AMP * CHORD_AMP / 2.0;
+    assert!((power / chord_power - 1.0).abs() < 0.02, "power {power}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pcm_cue_stream_carries_the_cued_deck() {
     let h = start().await;
     let (mut c, _) = pair(&h, 1).await;
 
-    // Deck A (clicks) is on air; deck B (chord) is cued with the crossfader fully on A.
-    load(&mut c, 10, DeckId::A, h.track_id).await;
-    load(&mut c, 11, DeckId::B, h.chord_id).await;
-    control(&mut c, 12, ControlEvent::Crossfader { position: -1.0 }).await;
-    let cue_b = ControlEvent::HeadphoneCue {
-        deck: DeckId::B,
-        enabled: true,
-    };
-    control(&mut c, 13, cue_b).await;
-    for deck in DeckId::ALL {
-        let action = TransportAction::Play;
-        control(&mut c, 14, ControlEvent::Transport { deck, action }).await;
-    }
-    until(&mut c, |m| {
-        matches!(m, Message::DeckPosition { deck: DeckId::B, position_s, .. } if *position_s > 0.1)
-            .then_some(())
-    })
-    .await;
-
-    // Codecs the desktop can't encode are declined unless the client also takes PCM.
-    let cfg = request_cue(&mut c, 20, CueCodec::Opus, 2, 0).await;
-    assert!(!cfg.accepted && !cfg.reason.is_empty());
-    assert_eq!(cfg.codec, CueCodec::Opus, "echoes the request");
+    play_a_and_cue_b(&mut c, &h).await;
 
     let started = std::time::Instant::now();
-    let pcm_bit = CueCodec::PcmS16.accept_bit();
-    let cfg = request_cue(&mut c, 21, CueCodec::Opus, 2, pcm_bit).await;
+    let cfg = request_cue(&mut c, 21, CueCodec::PcmS16, 2, 0).await;
     assert!(cfg.accepted, "{}", cfg.reason);
     assert_eq!(cfg.codec, CueCodec::PcmS16);
     assert_eq!((cfg.sample_rate, cfg.channels), (48_000, 2));
@@ -993,15 +1006,9 @@ async fn pcm_cue_stream_carries_the_cued_deck() {
         .iter()
         .map(|f| i16::from_le_bytes([f[0], f[1]]) as f64 / 32767.0)
         .collect();
-    for hz in CHORD_HZ {
-        let a = amplitude(&left, hz, 48_000.0);
-        assert!((a - CHORD_AMP).abs() < 0.01, "{hz} Hz amplitude {a}");
-    }
-    let power = left.iter().map(|x| x * x).sum::<f64>() / left.len() as f64;
-    let chord_power = 3.0 * CHORD_AMP * CHORD_AMP / 2.0;
-    assert!((power / chord_power - 1.0).abs() < 0.02, "power {power}");
+    assert_is_chord(&left);
 
-    // A plain PCM request, as the iPad app sends it, replaces the stream. Mono works too.
+    // Another request replaces the stream. Mono works too.
     let mono = request_cue(&mut c, 22, CueCodec::PcmS16, 1, 0).await;
     assert!(mono.accepted && mono.stream_id != cfg.stream_id);
     assert_eq!((mono.channels, mono.bitrate_kbps), (1, 768));
@@ -1029,6 +1036,44 @@ async fn pcm_cue_stream_carries_the_cued_deck() {
         (positions == 10).then_some(())
     })
     .await;
+    h.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opus_cue_stream_decodes_to_the_cued_deck() {
+    let h = start().await;
+    let (mut c, _) = pair(&h, 1).await;
+    play_a_and_cue_b(&mut c, &h).await;
+
+    let pcm_bit = CueCodec::PcmS16.accept_bit();
+    let cfg = request_cue(&mut c, 20, CueCodec::Opus, 2, pcm_bit).await;
+    assert!(cfg.accepted, "{}", cfg.reason);
+    assert_eq!(cfg.codec, CueCodec::Opus, "preferred over PCM");
+    assert_eq!((cfg.sample_rate, cfg.channels), (48_000, 2));
+    assert_eq!(cfg.frames_per_packet, 480);
+    assert_eq!(cfg.bitrate_kbps, 256, "clamped to the codec's range");
+    let head = &cfg.codec_config;
+    assert_eq!((head.len(), &head[..10]), (19, &b"OpusHead\x01\x02"[..]));
+    let pre_skip = u16::from_le_bytes([head[10], head[11]]) as usize;
+
+    // One second, plus the encoder's delay and 100 ms for the codec to settle.
+    let packets = collect_packets(&mut c, &cfg, 120).await;
+    let bytes: usize = packets.iter().map(Vec::len).sum();
+    assert!(bytes < 120 * 480, "compressed at least 4:1, got {bytes}");
+    let mut decoder = opus::Decoder::new(cfg.sample_rate, opus::Channels::Stereo).unwrap();
+    let mut left = vec![];
+    for p in &packets {
+        let mut pcm = [0.0f32; 960];
+        assert_eq!(decoder.decode_float(p, &mut pcm, false).unwrap(), 480);
+        left.extend(pcm.as_chunks::<2>().0.iter().map(|f| f[0] as f64));
+    }
+    assert_is_chord(&left[pre_skip + 4800..][..48_000]);
+
+    // Switching back to PCM works on the same connection.
+    let pcm = request_cue(&mut c, 21, CueCodec::PcmS16, 2, 0).await;
+    assert!(pcm.accepted && pcm.codec == CueCodec::PcmS16);
+    assert!(pcm.stream_id != cfg.stream_id);
+    collect_cue(&mut c, &pcm, 5).await;
     h.server.shutdown().await;
 }
 

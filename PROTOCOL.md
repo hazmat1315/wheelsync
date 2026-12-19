@@ -25,7 +25,7 @@ Wheelsync Link connects a **controller** (the iPad app) to the **desktop app**, 
 ```
 
 * Scope: the same Wi-Fi LAN only. There is no relay and no internet connectivity.
-* One controller connection per device. Several devices may connect at once, and all of them control the same engine.
+* One controller connection per device. Several devices may connect at once. In this version all of them control the same engine and the last write wins. The planned rule is one active controller with the others read-only; it needs protocol additions that are not specified yet.
 
 ---
 
@@ -412,7 +412,7 @@ Errors: `Error(Unsupported)` if yt-dlp is missing on the desktop, `Error(Downloa
 | 3 | Done: `track_id` is the new (or existing) library track; `message` = title |
 | 4 | Failed: `message` = reason |
 
-`Done` doesn't wait for the BPM and key analysis, so the new track's `bpm` and `key` may be missing from LibraryResults at first. Query again later, or load the track.
+`Done` doesn't wait for the BPM and key analysis, so the new track's `bpm` and `key` may be missing from LibraryResults at first. There is no message for a finished analysis. A client that shows such tracks should repeat its query every few seconds while the list is visible, backing off if nothing changes, because some tracks never get a BPM or key. Loading a track also fills them in.
 
 If the video is already in the library, the server skips the download and replies Done straight away with the existing `track_id`.
 
@@ -507,7 +507,7 @@ The iPad can monitor the **headphone cue bus**: the channels with HeadphoneCue e
 | `codec` | Name | CueAudio payload | `codec_config` | Desktop status |
 |---|---|---|---|---|
 | `1` | PCM s16le | Interleaved signed 16-bit little-endian samples | Empty | **Streams** |
-| `2` | Opus | One Opus packet (§10.3) | `OpusHead`, 19 bytes (§10.3) | Declined (encoder planned) |
+| `2` | Opus | One Opus packet (§10.3) | `OpusHead`, 19 bytes (§10.3) | **Streams** |
 
 Opus is the compressed codec. PCM is the baseline and fallback: every server that streams at all can send it. Other values make the frame malformed. `0` is retired: early drafts assigned it to a codec that no release ever streamed, and it must not be reused.
 
@@ -521,7 +521,7 @@ Opus is the compressed codec. PCM is the baseline and fallback: every server tha
 | `u8` | `codec` | Preferred codec (§10.1) |
 | `u32` | `sample_rate` | Preferred rate in Hz. Recommended: 48000 |
 | `u8` | `channels` | `1` = mono downmix, anything else = stereo |
-| `u16` | `bitrate_kbps` | Target for compressed codecs. Ignored for PCM. |
+| `u16` | `bitrate_kbps` | Target for compressed codecs, clamped to the codec's range. `0` = the server's default (Opus: 128). Ignored for PCM. |
 | `u8` | `accept_codecs` | Codecs the client can also play: bit *n* set = codec *n* (so `0x02` = PCM). **Appended field; default `0`** (only `codec`) if the client doesn't send it. |
 
 The server uses `codec` if it can, otherwise a codec from `accept_codecs`, otherwise it declines. It **never** answers `accepted = true` with a codec the client did not name. A request while a stream is running replaces that stream (new `stream_id`).
@@ -565,7 +565,7 @@ Client guidance: keep a jitter buffer of about 40–60 ms and conceal gaps on `s
 
 ### 10.3 Opus (codec `2`)
 
-> Status: wire format assigned and final. The desktop has no Opus encoder yet and declines this codec, or falls back to PCM if `accept_codecs` allows it.
+> Status: implemented by the desktop (libopus, 10 ms packets, constrained VBR) and the iPad app.
 
 * **Packing:** each CueAudio payload is exactly **one Opus packet** as defined in RFC 6716 §3, starting with its TOC byte. No Ogg, RTP or length prefix, and not the self-delimiting framing of RFC 6716 appendix B. The packet length is CueAudio's `n`. A packet holds exactly one Opus frame (TOC code 0), so it is 2 to 1276 bytes: the TOC byte plus 1 to 1275 bytes of frame data.
 * **Byte order:** the Opus packet is an opaque byte string. Copy it unchanged and do not swap bytes. All fields around it (`stream_id`, `seq`, `pts_samples`, `n`) and the multi-byte fields in `OpusHead` are little-endian.
@@ -574,7 +574,7 @@ Client guidance: keep a jitter buffer of about 40–60 ms and conceal gaps on `s
 * **Frame size:** constant for the stream and declared in `frames_per_packet`: `240` (5 ms), `480` (10 ms, recommended), or `960` (20 ms). `pts_samples` advances by this amount per packet.
 * **Bitrate:** 32–256 kbps. Recommended: 128 for stereo. VBR is allowed, so payload sizes vary.
 * **No DTX:** the server sends a packet for every frame, including silence, so a jump in `seq` always means missing audio.
-* **Gaps:** for each missing packet call the decoder's loss concealment once (`opus_decode` with a null packet). For more than 5 missing packets, reset the decoder and output silence instead.
+* **Gaps:** for each missing packet call the decoder's loss concealment once (`opus_decode` with a null packet), or output silence if the decoder has none (Apple's `AudioConverter`). For more than 5 missing packets, reset the decoder and output silence.
 * **Decoder start:** each stream starts with a freshly reset encoder. Discard the first `pre_skip` decoded frames.
 
 `codec_config` is the 19-byte identification header of RFC 7845 §5.1 with channel mapping family 0:
@@ -607,7 +607,7 @@ Example for 48 kHz stereo with `pre_skip` = 312:
 
 * LAN only. The server binds to all interfaces on port 47290.
 * **PIN pairing** stops other people on the same Wi-Fi from taking over the decks by accident or casually. Tokens are 128-bit random values, compared in constant time and persisted on the desktop in `pairings.json`. The iPad should keep its token in the Keychain.
-* **No transport encryption** in v1. Anyone on the LAN can observe the traffic, and a determined attacker on the LAN could inject frames after a pairing. This trade-off is accepted for v1 and listed as an open question in the README.
+* **No transport encryption** in v1. Anyone on the LAN can observe the traffic, and a determined attacker on the LAN could inject frames after a pairing. This trade-off is accepted for v1. TLS with a certificate pinned at pairing is a later milestone.
 
 ---
 

@@ -1,6 +1,6 @@
 //! One controller connection: handshake → (pairing) → command loop with periodic state push.
 
-use crate::cue_stream::{self, CueStream};
+use crate::cue_stream::{self, CueStream, Encoder};
 use crate::pairing::PinOutcome;
 use crate::{ClientInfo, ServerShared, services};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -548,23 +548,26 @@ impl Session {
             } => {
                 // Any request replaces the stream that was running.
                 self.cue = None;
+                let engine = &self.sh.ctx.engine;
                 let started = if !enable {
-                    Err("cue stream stopped")
-                } else if !cue_stream::pcm_acceptable(codec, accept_codecs) {
-                    Err("this desktop can only stream PCM (codec 1)")
+                    Err("cue stream stopped".to_owned())
                 } else {
-                    self.sh
-                        .ctx
-                        .engine
-                        .tap_cue()
-                        .ok_or("the audio engine is busy; try again")
+                    Encoder::negotiate(
+                        codec,
+                        accept_codecs,
+                        engine.sample_rate(),
+                        channels,
+                        bitrate_kbps,
+                    )
+                    .and_then(|encoder| match engine.tap_cue() {
+                        Some(tap) => Ok((tap, encoder)),
+                        None => Err("the audio engine is busy; try again".to_owned()),
+                    })
                 };
                 let config = match started {
-                    Ok(tap) => {
+                    Ok((tap, encoder)) => {
                         self.last_stream_id += 1;
-                        let engine_rate = self.sh.ctx.engine.sample_rate();
-                        let stream =
-                            CueStream::new(self.last_stream_id, tap, engine_rate, channels);
+                        let stream = CueStream::new(self.last_stream_id, tap, encoder);
                         let config = stream.config();
                         self.cue = Some(stream);
                         config
@@ -578,7 +581,7 @@ impl Session {
                         bitrate_kbps,
                         frames_per_packet: 0,
                         codec_config: vec![],
-                        reason: reason.into(),
+                        reason,
                     },
                 };
                 let ok = self.send(Message::CueStreamConfig(config)).await;

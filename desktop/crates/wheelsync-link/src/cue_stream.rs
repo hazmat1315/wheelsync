@@ -1,6 +1,7 @@
 //! Headphone cue stream (PROTOCOL.md §10): cuts the engine's cue mix into `CueAudio`
-//! packets of signed 16-bit little-endian PCM.
+//! packets of signed 16-bit little-endian PCM or Opus.
 
+use crate::resample::Resampler;
 use std::time::Duration;
 use wheelsync_audio::{CueBlock, CueTap, TapClosed};
 use wheelsync_core::protocol::{CueCodec, CueStreamConfig, Message};
@@ -9,28 +10,193 @@ use wheelsync_core::protocol::{CueCodec, CueStreamConfig, Message};
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// 10 ms at 48 kHz.
 pub(crate) const FRAMES_PER_PACKET: usize = 480;
+/// Opus streams always run at this rate (§10.3).
+const OPUS_RATE: u32 = 48_000;
+/// Largest Opus packet with one frame: the TOC byte and 1275 bytes of data.
+const MAX_OPUS_PACKET: usize = 1276;
 
-/// Did the client ask for PCM, or say it can take it?
-pub(crate) fn pcm_acceptable(codec: CueCodec, accept_codecs: u8) -> bool {
-    codec == CueCodec::PcmS16 || accept_codecs & CueCodec::PcmS16.accept_bit() != 0
+/// The codecs a request allows, best first: the preferred one, then Opus, then PCM.
+fn acceptable(codec: CueCodec, accept_codecs: u8) -> impl Iterator<Item = CueCodec> {
+    let others = [CueCodec::Opus, CueCodec::PcmS16]
+        .into_iter()
+        .filter(move |c| *c != codec && accept_codecs & c.accept_bit() != 0);
+    std::iter::once(codec).chain(others)
 }
 
-/// Packs blocks of stereo float audio into fixed-size PCM packets.
+/// The codec of one stream with its parameters. Takes frames at `input_rate` and produces
+/// packets on a timeline at `sample_rate`.
+pub(crate) struct Encoder {
+    input_rate: u32,
+    sample_rate: u32,
+    channels: u8,
+    format: Format,
+}
+
+enum Format {
+    Pcm,
+    Opus {
+        encoder: opus::Encoder,
+        /// `None` if the engine runs at 48 kHz already.
+        resampler: Option<Resampler>,
+        pre_skip: u16,
+        kbps: u16,
+    },
+}
+
+impl Encoder {
+    /// Set up the first codec of the request that works. Never one the client didn't name.
+    /// `requested_channels` other than 1 gives stereo.
+    pub fn negotiate(
+        codec: CueCodec,
+        accept_codecs: u8,
+        engine_rate: u32,
+        requested_channels: u8,
+        kbps: u16,
+    ) -> Result<Encoder, String> {
+        let mut failure = None;
+        for candidate in acceptable(codec, accept_codecs) {
+            match Self::new(candidate, engine_rate, requested_channels, kbps) {
+                Ok(e) => return Ok(e),
+                Err(e) => {
+                    tracing::warn!("cue stream: {e}");
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        Err(failure.unwrap_or_default())
+    }
+
+    fn new(
+        codec: CueCodec,
+        engine_rate: u32,
+        requested_channels: u8,
+        kbps: u16,
+    ) -> Result<Encoder, String> {
+        let channels = if requested_channels == 1 { 1 } else { 2 };
+        let (sample_rate, format) = match codec {
+            // PCM is never resampled; the config tells the client the rate.
+            CueCodec::PcmS16 => (engine_rate, Format::Pcm),
+            CueCodec::Opus => {
+                let format = Self::opus(engine_rate, channels, kbps)
+                    .map_err(|e| format!("the Opus encoder failed to start: {e}"))?;
+                (OPUS_RATE, format)
+            }
+        };
+        Ok(Encoder {
+            input_rate: engine_rate,
+            sample_rate,
+            channels,
+            format,
+        })
+    }
+
+    fn opus(engine_rate: u32, channels: u8, kbps: u16) -> opus::Result<Format> {
+        let layout = if channels == 1 {
+            opus::Channels::Mono
+        } else {
+            opus::Channels::Stereo
+        };
+        let mut encoder = opus::Encoder::new(OPUS_RATE, layout, opus::Application::Audio)?;
+        let kbps = if kbps == 0 { 128 } else { kbps.clamp(32, 256) };
+        encoder.set_bitrate(opus::Bitrate::Bits(kbps as i32 * 1000))?;
+        encoder.set_dtx(false)?;
+        let pre_skip = encoder.get_lookahead()? as u16;
+        Ok(Format::Opus {
+            encoder,
+            resampler: (engine_rate != OPUS_RATE).then(|| Resampler::new(engine_rate, OPUS_RATE)),
+            pre_skip,
+            kbps,
+        })
+    }
+
+    fn codec(&self) -> CueCodec {
+        match self.format {
+            Format::Pcm => CueCodec::PcmS16,
+            Format::Opus { .. } => CueCodec::Opus,
+        }
+    }
+
+    fn bitrate_kbps(&self) -> u16 {
+        match self.format {
+            Format::Pcm => {
+                let kbps = self.sample_rate as u64 * self.channels as u64 * 16 / 1000;
+                kbps.min(u16::MAX as u64) as u16
+            }
+            Format::Opus { kbps, .. } => kbps,
+        }
+    }
+
+    /// `OpusHead` (RFC 7845 §5.1) for Opus, empty for PCM.
+    fn codec_config(&self) -> Vec<u8> {
+        let Format::Opus { pre_skip, .. } = self.format else {
+            return vec![];
+        };
+        let mut head = b"OpusHead\x01".to_vec();
+        head.push(self.channels);
+        head.extend_from_slice(&pre_skip.to_le_bytes());
+        head.extend_from_slice(&self.input_rate.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]); // output gain, channel mapping family
+        head
+    }
+
+    /// Convert stereo engine frames to the stream's rate.
+    fn resample(&mut self, frames: &[[f32; 2]], mut out: impl FnMut([f32; 2])) {
+        match &mut self.format {
+            Format::Opus {
+                resampler: Some(r), ..
+            } => r.push(frames, out),
+            _ => frames.iter().for_each(|f| out(*f)),
+        }
+    }
+
+    /// The input is about to jump.
+    fn discontinuity(&mut self) {
+        if let Format::Opus {
+            resampler: Some(r), ..
+        } = &mut self.format
+        {
+            r.reset();
+        }
+    }
+
+    /// Encode one packet's worth of interleaved samples.
+    fn encode(&mut self, samples: &[f32]) -> opus::Result<Vec<u8>> {
+        match &mut self.format {
+            Format::Pcm => Ok(samples
+                .iter()
+                .flat_map(|x| ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
+                .collect()),
+            Format::Opus { encoder, .. } => encoder.encode_vec_float(samples, MAX_OPUS_PACKET),
+        }
+    }
+}
+
+/// Cuts blocks of stereo float audio into packets of [`FRAMES_PER_PACKET`].
 struct Packetizer {
     stream_id: u32,
-    channels: u8,
+    encoder: Encoder,
     seq: u32,
     /// Engine frame counter at the start of the stream.
     origin: Option<u64>,
     /// Engine frame expected next.
     next_frame: u64,
-    /// Bytes of the packet being filled.
-    pending: Vec<u8>,
+    /// Interleaved samples of the packet being filled.
+    pending: Vec<f32>,
+    /// Position of the first pending frame on the stream's timeline.
+    pending_pts: u64,
 }
 
 impl Packetizer {
-    fn frame_bytes(&self) -> usize {
-        self.channels as usize * 2
+    fn new(stream_id: u32, encoder: Encoder) -> Packetizer {
+        Packetizer {
+            stream_id,
+            encoder,
+            seq: 0,
+            origin: None,
+            next_frame: 0,
+            pending: vec![],
+            pending_pts: 0,
+        }
     }
 
     fn push(&mut self, block: &CueBlock, out: &mut Vec<Message>) {
@@ -42,35 +208,42 @@ impl Packetizer {
             // Blocks were dropped because the client is too slow. Throw the partial packet
             // away and skip `seq` so the client conceals roughly the missing time; `pts`
             // stays exact.
-            let partial = (self.pending.len() / self.frame_bytes()) as u64;
-            let lost = block.start_frame - self.next_frame + partial;
+            let elapsed = (block.start_frame - origin) as u128;
+            let pts = elapsed * self.encoder.sample_rate as u128 / self.encoder.input_rate as u128;
+            let pts = pts as u64;
+            let lost = pts.saturating_sub(self.pending_pts);
             let skipped = (lost / FRAMES_PER_PACKET as u64).max(1);
             self.seq = self.seq.wrapping_add(skipped as u32);
             self.pending.clear();
+            self.pending_pts = pts;
             self.next_frame = block.start_frame;
+            self.encoder.discontinuity();
         }
-        let packet_bytes = FRAMES_PER_PACKET * self.frame_bytes();
-        let to_i16 = |x: f32| (x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        for f in block.samples().as_chunks::<2>().0 {
-            if self.channels == 1 {
-                let mono = to_i16(0.5 * (f[0] + f[1]));
-                self.pending.extend_from_slice(&mono.to_le_bytes());
+        let frames = block.samples().as_chunks::<2>().0;
+        self.next_frame += frames.len() as u64;
+        let (pending, mono) = (&mut self.pending, self.encoder.channels == 1);
+        self.encoder.resample(frames, |f| {
+            if mono {
+                pending.push(0.5 * (f[0] + f[1]));
             } else {
-                self.pending.extend_from_slice(&to_i16(f[0]).to_le_bytes());
-                self.pending.extend_from_slice(&to_i16(f[1]).to_le_bytes());
+                pending.extend_from_slice(&f);
             }
-            self.next_frame += 1;
-            if self.pending.len() == packet_bytes {
-                let payload =
-                    std::mem::replace(&mut self.pending, Vec::with_capacity(packet_bytes));
-                out.push(Message::CueAudio {
+        });
+        let packet = FRAMES_PER_PACKET * self.encoder.channels as usize;
+        while self.pending.len() >= packet {
+            match self.encoder.encode(&self.pending[..packet]) {
+                Ok(payload) => out.push(Message::CueAudio {
                     stream_id: self.stream_id,
                     seq: self.seq,
-                    pts_samples: self.next_frame - origin - FRAMES_PER_PACKET as u64,
+                    pts_samples: self.pending_pts,
                     payload,
-                });
-                self.seq = self.seq.wrapping_add(1);
+                }),
+                // The client sees the skipped `seq` and conceals it.
+                Err(e) => tracing::warn!("cue stream: {e}"),
             }
+            self.pending.drain(..packet);
+            self.pending_pts += FRAMES_PER_PACKET as u64;
+            self.seq = self.seq.wrapping_add(1);
         }
     }
 }
@@ -78,40 +251,28 @@ impl Packetizer {
 /// A running stream of one session. Dropping it stops the engine's feed.
 pub(crate) struct CueStream {
     tap: CueTap,
-    sample_rate: u32,
     packetizer: Packetizer,
 }
 
 impl CueStream {
-    /// `sample_rate` is the engine's; the stream is never resampled (the config tells the
-    /// client the rate). `requested_channels` other than 1 gives stereo.
-    pub fn new(stream_id: u32, tap: CueTap, sample_rate: u32, requested_channels: u8) -> Self {
+    pub fn new(stream_id: u32, tap: CueTap, encoder: Encoder) -> Self {
         CueStream {
             tap,
-            sample_rate,
-            packetizer: Packetizer {
-                stream_id,
-                channels: if requested_channels == 1 { 1 } else { 2 },
-                seq: 0,
-                origin: None,
-                next_frame: 0,
-                pending: Vec::new(),
-            },
+            packetizer: Packetizer::new(stream_id, encoder),
         }
     }
 
     pub fn config(&self) -> CueStreamConfig {
-        let channels = self.packetizer.channels;
-        let kbps = self.sample_rate as u64 * channels as u64 * 16 / 1000;
+        let encoder = &self.packetizer.encoder;
         CueStreamConfig {
             accepted: true,
             stream_id: self.packetizer.stream_id,
-            codec: CueCodec::PcmS16,
-            sample_rate: self.sample_rate,
-            channels,
-            bitrate_kbps: kbps.min(u16::MAX as u64) as u16,
+            codec: encoder.codec(),
+            sample_rate: encoder.sample_rate,
+            channels: encoder.channels,
+            bitrate_kbps: encoder.bitrate_kbps(),
             frames_per_packet: FRAMES_PER_PACKET as u16,
-            codec_config: vec![],
+            codec_config: encoder.codec_config(),
             reason: String::new(),
         }
     }
@@ -130,14 +291,17 @@ mod tests {
     use super::*;
 
     fn packetizer(channels: u8) -> Packetizer {
-        Packetizer {
-            stream_id: 7,
-            channels,
-            seq: 0,
-            origin: None,
-            next_frame: 0,
-            pending: vec![],
-        }
+        Packetizer::new(
+            7,
+            Encoder::new(CueCodec::PcmS16, 48_000, channels, 0).unwrap(),
+        )
+    }
+
+    fn opus(rate: u32, channels: u8, kbps: u16) -> Packetizer {
+        Packetizer::new(
+            7,
+            Encoder::new(CueCodec::Opus, rate, channels, kbps).unwrap(),
+        )
     }
 
     /// (seq, pts, payload) of every packet.
@@ -190,13 +354,122 @@ mod tests {
     }
 
     #[test]
-    fn pcm_is_used_only_when_the_client_allows_it() {
-        assert!(pcm_acceptable(CueCodec::PcmS16, 0));
-        assert!(!pcm_acceptable(CueCodec::Opus, 0));
-        assert!(!pcm_acceptable(CueCodec::Opus, CueCodec::Opus.accept_bit()));
-        assert!(pcm_acceptable(
-            CueCodec::Opus,
-            CueCodec::PcmS16.accept_bit()
-        ));
+    fn only_codecs_the_client_named_are_used() {
+        let list = |codec, accept| acceptable(codec, accept).collect::<Vec<_>>();
+        let (pcm, opus) = (CueCodec::PcmS16, CueCodec::Opus);
+        assert_eq!(list(pcm, 0), [pcm]);
+        assert_eq!(list(opus, 0), [opus]);
+        assert_eq!(list(opus, opus.accept_bit()), [opus]);
+        assert_eq!(list(opus, pcm.accept_bit()), [opus, pcm]);
+        assert_eq!(list(pcm, 0xFF), [pcm, opus]);
+    }
+
+    #[test]
+    fn opus_parameters_and_head() {
+        let e = Encoder::new(CueCodec::Opus, 44_100, 0, 128).unwrap();
+        assert_eq!(
+            (e.sample_rate, e.channels, e.bitrate_kbps()),
+            (48_000, 2, 128)
+        );
+        // The §10.3 example, with this engine's rate.
+        assert_eq!(
+            e.codec_config(),
+            b"OpusHead\x01\x02\x38\x01\x44\xAC\0\0\0\0\0"
+        );
+        for (asked, used) in [(0, 128), (1, 32), (1536, 256)] {
+            let e = Encoder::new(CueCodec::Opus, 48_000, 1, asked).unwrap();
+            assert_eq!((e.channels, e.bitrate_kbps()), (1, used));
+        }
+    }
+
+    /// Stereo tones (left 440 Hz, right 1 kHz), amplitude 0.5.
+    fn tones(rate: u32, start: usize, frames: usize) -> Vec<f32> {
+        (start..start + frames)
+            .flat_map(|i| {
+                [440.0, 1000.0].map(|hz| {
+                    (0.5 * (std::f64::consts::TAU * hz * i as f64 / rate as f64).sin()) as f32
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opus_decodes_to_the_input_at_any_engine_rate() {
+        for rate in [48_000u32, 44_100, 96_000] {
+            let mut p = opus(rate, 2, 128);
+            let mut packets = vec![];
+            for i in 0..(rate as usize / 2 / 256) {
+                let start = i * 256;
+                packets.extend(push(&mut p, start as u64, &tones(rate, start, 256)));
+            }
+            assert!((48..=50).contains(&packets.len()), "{}", packets.len());
+            let mut decoder = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
+            let mut audio = vec![];
+            for (i, (seq, pts, payload)) in packets.iter().enumerate() {
+                assert_eq!((*seq as usize, *pts as usize), (i, i * 480));
+                assert!((2..=MAX_OPUS_PACKET).contains(&payload.len()));
+                assert_eq!(payload[0] & 3, 0, "one frame per packet");
+                let mut pcm = [0.0; 960];
+                assert_eq!(decoder.decode_float(payload, &mut pcm, false).unwrap(), 480);
+                audio.extend_from_slice(&pcm);
+            }
+            // After `pre_skip` the output lines up with the input, sample by sample.
+            let Format::Opus { pre_skip, .. } = p.encoder.format else {
+                unreachable!()
+            };
+            let audio = &audio[pre_skip as usize * 2..];
+            let want = tones(48_000, 0, audio.len() / 2);
+            let (a, w) = (&audio[4800..], &want[4800..]);
+            let noise: f32 = a.iter().zip(w).map(|(a, w)| (a - w).powi(2)).sum();
+            let signal: f32 = w.iter().map(|w| w * w).sum();
+            assert!(noise < signal * 0.01, "{rate} Hz: {}", noise / signal);
+        }
+    }
+
+    #[test]
+    fn opus_sends_silence_and_gaps_keep_the_timeline() {
+        let mut p = opus(44_100, 2, 128);
+        let block = [0.0; 441 * 2];
+        let mut headers = vec![];
+        let blocks = (0..10).chain(30..40);
+        for i in blocks {
+            for (seq, pts, payload) in push(&mut p, 9000 + i * 441, &block) {
+                assert!(payload.len() >= 2, "no DTX");
+                headers.push((seq, pts));
+            }
+        }
+        // 100 ms in, 200 ms lost, 100 ms in. The resampler holds back each end.
+        let before = (0..9).map(|i| (i, i as u64 * 480));
+        let after = (0..9).map(|i| (30 + i, 14_400 + i as u64 * 480));
+        assert_eq!(headers, before.chain(after).collect::<Vec<_>>());
+    }
+
+    /// Prints `ipad/WheelsyncTests/OpusFixture.swift`:
+    /// `cargo test -p wheelsync-link --lib -- --ignored --nocapture opus_fixture`
+    #[test]
+    #[ignore = "generator for the iPad tests"]
+    fn opus_fixture() {
+        let mut p = opus(48_000, 2, 64);
+        println!(
+            "// Generated by the desktop's Opus encoder; see `opus_fixture` in cue_stream.rs."
+        );
+        println!("enum OpusFixture {{");
+        println!(
+            "    /// 200 ms, 10 ms per packet: left 440 Hz, right 1 kHz, both at amplitude 0.5."
+        );
+        println!("    static let packets: [String] = [");
+        for (_, _, payload) in push_all(&mut p, &tones(48_000, 0, 9600)) {
+            let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+            println!("        \"{hex}\",");
+        }
+        println!("    ]");
+        println!("}}");
+    }
+
+    fn push_all(p: &mut Packetizer, samples: &[f32]) -> Vec<(u32, u64, Vec<u8>)> {
+        let blocks = samples.chunks(512).enumerate();
+        blocks
+            .flat_map(|(i, b)| push(p, i as u64 * 256, b))
+            .collect()
     }
 }

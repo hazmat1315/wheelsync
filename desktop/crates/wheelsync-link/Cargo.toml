@@ -22,6 +22,7 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 # mdns-sd: pure-Rust mDNS/DNS-SD responder, no Avahi/Bonjour system dependency.
 mdns-sd.workspace = true
+opus.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
