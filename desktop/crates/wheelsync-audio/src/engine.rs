@@ -47,6 +47,8 @@ pub struct TrackMeta {
     pub bpm: Option<f32>,
     pub beat_offset_s: f64,
     pub key: Option<MusicalKey>,
+    /// Where the music starts (first downbeat), seconds; see [`TrackAnalysis::start_offset_s`].
+    pub start_offset_s: f64,
     pub detail: Waveform,
     pub overview: Waveform,
 }
@@ -57,6 +59,7 @@ impl TrackMeta {
             bpm: self.bpm,
             beat_offset_s: self.beat_offset_s,
             key: self.key,
+            start_offset_s: Some(self.start_offset_s),
         }
     }
 }
@@ -79,13 +82,15 @@ pub enum AnalysisSource {
         bpm: Option<f32>,
         key: Option<MusicalKey>,
     },
-    /// Use a stored result as is.
+    /// Use a stored result as is. A missing start offset (stored before it existed, or
+    /// cleared by a grid edit) is computed from the audio and the stored grid.
     Stored(TrackAnalysis),
 }
 
 impl AnalysisSource {
+    /// The result always has `start_offset_s` set.
     fn resolve(self, audio: &AudioBuffer) -> TrackAnalysis {
-        match self {
+        let mut a = match self {
             AnalysisSource::Stored(a) => a,
             AnalysisSource::Detect { bpm, key } => {
                 let beats = analysis::estimate_beats(audio);
@@ -95,9 +100,14 @@ impl AnalysisSource {
                         .or(beats.map(|b| b.bpm)),
                     beat_offset_s: beats.map_or(0.0, |b| b.beat_offset_s),
                     key: key.or_else(|| crate::key::detect_key(audio)),
+                    start_offset_s: None,
                 }
             }
+        };
+        if a.start_offset_s.is_none_or(|s| !s.is_finite()) {
+            a.start_offset_s = Some(analysis::start_position(audio, a.bpm, a.beat_offset_s));
         }
+        a
     }
 }
 
@@ -152,6 +162,7 @@ pub fn prepare_buffer(
         bpm: grid.bpm,
         beat_offset_s: grid.beat_offset_s,
         key: grid.key,
+        start_offset_s: grid.start_offset_s.unwrap_or(0.0),
         detail,
         overview,
     };
@@ -321,6 +332,7 @@ impl EngineHandle {
             track_id: m.track_id,
             bpm: m.bpm,
             beat_offset_s: m.beat_offset_s,
+            start_s: m.start_offset_s,
             key: m.key,
             hot_cues: track.hot_cues,
         };
@@ -347,6 +359,7 @@ impl EngineHandle {
             track_id: meta.track_id,
             bpm: meta.bpm,
             beat_offset_s: meta.beat_offset_s,
+            start_s: meta.start_offset_s,
             key: meta.key,
             hot_cues,
         };
@@ -379,6 +392,7 @@ impl EngineHandle {
                 track_id: m.track_id,
                 bpm: m.bpm,
                 beat_offset_s: m.beat_offset_s,
+                start_s: m.start_offset_s,
                 key: m.key,
                 hot_cues: track.hot_cues,
             },
@@ -794,6 +808,7 @@ mod tests {
             sample_rate: SR,
             bpm,
             beat_offset_s: 0.0,
+            start_offset_s: 0.0,
             key: None,
             detail: Waveform {
                 samples_per_bin: 256,
@@ -1024,10 +1039,12 @@ mod tests {
             bpm: Some(101.5),
             beat_offset_s: 0.321,
             key: MusicalKey::parse_camelot("3A"),
+            start_offset_s: Some(4.2),
         };
         let audio = || analysis::tests::click_track(128.0, 0.25, 20.0, 44_100);
         let p = prepare_buffer(audio(), 1, "t", "a", AnalysisSource::Stored(stored));
         assert_eq!(p.meta.analysis(), stored);
+        assert_eq!(p.meta.start_offset_s, 4.2);
         let known = AnalysisSource::Detect {
             bpm: Some(64.0),
             key: stored.key,
@@ -1370,6 +1387,7 @@ mod tests {
                 bpm: Some(124.0),
                 beat_offset_s: 0.1,
                 key: None,
+                start_offset_s: Some(0.0),
             }),
         );
         local.hot_cues = [None; NUM_HOT_CUES];

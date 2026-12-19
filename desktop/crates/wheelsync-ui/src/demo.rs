@@ -299,6 +299,7 @@ pub fn build(scene: Scene, settings_file: PathBuf) -> Demo {
                 bpm: Some(bpm),
                 beat_offset_s: 0.0,
                 key: MusicalKey::parse_camelot(key),
+                start_offset_s: Some(0.0),
             };
             let prepared =
                 prepare_buffer(audio, id, title, artist, AnalysisSource::Stored(analysis));

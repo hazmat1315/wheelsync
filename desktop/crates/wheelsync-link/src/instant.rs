@@ -444,6 +444,9 @@ fn run(deps: InstantDeps, s: InstantSession, url: String, emit: Emit) {
         bpm: None,
         beat_offset_s: 0.0,
         key: None,
+        // A stream is never analysed: it starts at 0. The downloaded file's start applies
+        // to JumpToStart once it replaces the stream.
+        start_offset_s: 0.0,
         detail: Waveform {
             samples_per_bin: 256,
             bins: vec![],

@@ -110,7 +110,7 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
@@ -190,10 +190,17 @@ ALTER TABLE tracks ADD COLUMN download_status TEXT NOT NULL DEFAULT 'complete'
     CHECK (download_status IN ('complete', 'downloading', 'failed'));
 "#;
 
-/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
+/// v5: where the music starts (first downbeat), seconds. NULL = not computed yet: tracks
+/// analysed before v5 get it on their next deck load (see `Library::fill_start_offset`).
+const SCHEMA_V5: &str = r#"
+ALTER TABLE tracks ADD COLUMN start_offset_s REAL;
+"#;
 
-const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version, t.analysis_status, t.download_status";
+/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] =
+    [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+
+const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version, t.analysis_status, t.download_status, t.start_offset_s";
 
 fn source_str(s: TrackSource) -> &'static str {
     match s {
@@ -235,6 +242,7 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
             bpm,
             beat_offset_s,
             key,
+            start_offset_s: r.get(14)?,
         }),
         analysis_status,
         download_status: DownloadStatus::parse(&r.get::<_, String>(13)?),
@@ -446,16 +454,24 @@ impl Library {
         if !a.beat_offset_s.is_finite() {
             return Err(LibraryError::Invalid("beat offset must be finite"));
         }
+        if a.start_offset_s.is_some_and(|s| !s.is_finite() || s < 0.0) {
+            return Err(LibraryError::Invalid(
+                "start offset must be finite and >= 0",
+            ));
+        }
+        // A `None` start offset (e.g. after a grid edit) is stored as NULL and recomputed
+        // from the new grid on the next load.
         let n = self.conn.execute(
             "UPDATE tracks SET bpm = ?2, musical_key = ?3, beat_offset_s = ?4,
-                analysis_version = ?5, analysis_status = 'done'
+                analysis_version = ?5, analysis_status = 'done', start_offset_s = ?6
              WHERE id = ?1",
             params![
                 id,
                 a.bpm.map(|b| b as f64),
                 a.key.map(|k| k.camelot()),
                 a.beat_offset_s,
-                ANALYSIS_VERSION
+                ANALYSIS_VERSION,
+                a.start_offset_s
             ],
         )?;
         if n == 0 {
@@ -463,6 +479,31 @@ impl Library {
         } else {
             Ok(())
         }
+    }
+
+    /// Store the start offset computed on load for a track analysed before start offsets
+    /// existed (lazy backfill). Only fills a missing value, and only while the stored grid
+    /// is still the one `a` was computed from, so a grid edit made meanwhile wins. Returns
+    /// whether it was stored.
+    pub fn fill_start_offset(&self, id: i64, a: &TrackAnalysis) -> Result<bool> {
+        let Some(start) = a.start_offset_s.filter(|s| s.is_finite() && *s >= 0.0) else {
+            return Err(LibraryError::Invalid(
+                "start offset must be finite and >= 0",
+            ));
+        };
+        let n = self.conn.execute(
+            "UPDATE tracks SET start_offset_s = ?2
+             WHERE id = ?1 AND start_offset_s IS NULL AND analysis_status = 'done'
+                AND analysis_version = ?3 AND bpm IS ?4 AND beat_offset_s = ?5",
+            params![
+                id,
+                start,
+                ANALYSIS_VERSION,
+                a.bpm.map(|b| b as f64),
+                a.beat_offset_s
+            ],
+        )?;
+        Ok(n > 0)
     }
 
     /// Record that a track can't be analysed, so it isn't tried over and over. Known BPM and
@@ -763,6 +804,7 @@ mod tests {
             bpm: Some(126.5),
             beat_offset_s: 0.125,
             key: None,
+            start_offset_s: Some(3.75),
         };
         lib.update_analysis(id, &analysis).unwrap();
         lib.update_metadata(id, "New", "Person").unwrap();
@@ -899,6 +941,7 @@ mod tests {
             bpm: Some(174.02),
             beat_offset_s: 0.0987654321,
             key: MusicalKey::parse_camelot("11B"),
+            start_offset_s: Some(12.345678901),
         };
         let (a, b) = {
             let lib = Library::open(&path).unwrap();
@@ -1133,5 +1176,110 @@ mod tests {
         let (tracks, n) = lib.search("", 0, 10).unwrap();
         assert_eq!(n, 1);
         assert_eq!(tracks[0].download_status, DownloadStatus::Complete);
+    }
+
+    #[test]
+    fn v4_library_migrates_to_unknown_start_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lib.db");
+        {
+            // Exactly what v4 (instant play) wrote: one analysed track, one pending.
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V1} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} PRAGMA user_version = 4;
+                 INSERT INTO tracks (title, bpm, beat_offset_s, analysis_version, analysis_status,
+                     path, added_at, source)
+                 VALUES ('Old', 128, 0.25, 1, 'done', '/old.m4a', 1, 'local'),
+                        ('New', NULL, 0, 0, 'pending', '/new.m4a', 2, 'local');
+                 INSERT INTO hot_cues VALUES (1, 0, 9.5);
+                 COMMIT;"
+            ))
+            .unwrap();
+        }
+        let lib = Library::open(&db).unwrap();
+        let v: i32 = lib
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 5);
+        let old = lib.get_track(1).unwrap().unwrap();
+        // Still analysed (not re-queued), grid intact, start unknown until the next load.
+        assert_eq!(old.analysis_status, AnalysisStatus::Done);
+        assert_eq!(
+            old.analysis,
+            Some(TrackAnalysis {
+                bpm: Some(128.0),
+                beat_offset_s: 0.25,
+                key: None,
+                start_offset_s: None,
+            })
+        );
+        assert_eq!(lib.hot_cues(1).unwrap()[0], Some(9.5));
+        assert_eq!(lib.next_pending_analysis().unwrap().map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn start_offset_backfill_only_fills_a_missing_value_for_the_same_grid() {
+        let lib = Library::open_in_memory().unwrap();
+        let id = lib.add_track(&nt("A", "", "/a")).unwrap();
+        let start = |lib: &Library| {
+            lib.get_track(id)
+                .unwrap()
+                .unwrap()
+                .analysis
+                .and_then(|a| a.start_offset_s)
+        };
+        let legacy = TrackAnalysis {
+            bpm: Some(120.0),
+            beat_offset_s: 0.1,
+            key: None,
+            start_offset_s: None,
+        };
+        let computed = TrackAnalysis {
+            start_offset_s: Some(2.1),
+            ..legacy
+        };
+        // Not analysed yet: nothing to fill (the load path stores a full analysis instead).
+        assert!(!lib.fill_start_offset(id, &computed).unwrap());
+        lib.update_analysis(id, &legacy).unwrap();
+        assert_eq!(start(&lib), None);
+        assert!(lib.fill_start_offset(id, &computed).unwrap());
+        assert_eq!(start(&lib), Some(2.1));
+        // Never overwrites a known start.
+        let other = TrackAnalysis {
+            start_offset_s: Some(5.0),
+            ..legacy
+        };
+        assert!(!lib.fill_start_offset(id, &other).unwrap());
+        assert_eq!(start(&lib), Some(2.1));
+        // A grid edit clears the start; a start computed from the old grid is then refused.
+        let edited = TrackAnalysis {
+            beat_offset_s: 0.3,
+            ..legacy
+        };
+        lib.update_analysis(id, &edited).unwrap();
+        assert_eq!(start(&lib), None);
+        assert!(!lib.fill_start_offset(id, &computed).unwrap());
+        assert_eq!(start(&lib), None);
+        for bad in [None, Some(-1.0), Some(f64::NAN)] {
+            let a = TrackAnalysis {
+                start_offset_s: bad,
+                ..edited
+            };
+            assert!(matches!(
+                lib.fill_start_offset(id, &a),
+                Err(LibraryError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            lib.update_analysis(
+                id,
+                &TrackAnalysis {
+                    start_offset_s: Some(f64::INFINITY),
+                    ..edited
+                }
+            ),
+            Err(LibraryError::Invalid(_))
+        ));
     }
 }

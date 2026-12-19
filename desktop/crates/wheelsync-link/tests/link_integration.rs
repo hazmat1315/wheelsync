@@ -1120,6 +1120,7 @@ async fn hot_cues_grid_and_key_are_stored_and_reloaded() {
         bpm: Some(93.0),
         beat_offset_s: 0.456,
         key: MusicalKey::parse_camelot("2A"),
+        start_offset_s: Some(0.0),
     };
     let id = h.chord_id as i64;
     h.library
