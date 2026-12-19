@@ -1,0 +1,208 @@
+name: Desktop release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'reports/**'
+      - '.gitignore'
+      - 'ipad/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Only the release job gets write access.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+# The Rust version comes from rust-toolchain.toml.
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Run tests
+        working-directory: desktop
+        run: cargo test --workspace --locked
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: macos-26
+            target: aarch64-apple-darwin
+            asset: Wheelsync-macos.zip
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: Wheelsync-linux.tar.gz
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: Wheelsync-windows.zip
+            # Link the C runtime in, so the .exe doesn't need the Visual C++ Redistributable.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Build
+        working-directory: desktop
+        run: cargo build --release --locked -p wheelsync --bin wheelsync --target "$TARGET"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          app=dist/Wheelsync.app
+          version=$(cargo metadata --manifest-path desktop/Cargo.toml --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "wheelsync") | .version')
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "desktop/target/$TARGET/release/wheelsync" "$app/Contents/MacOS/wheelsync"
+
+          # Apps opened from Finder don't get the shell's PATH, so LSEnvironment adds the Homebrew
+          # directories where yt-dlp and ffmpeg live.
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Wheelsync</string>
+            <key>CFBundleDisplayName</key><string>Wheelsync</string>
+            <key>CFBundleIdentifier</key><string>au.henry.wheelsync</string>
+            <key>CFBundleExecutable</key><string>wheelsync</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER}</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSLocalNetworkUsageDescription</key><string>Wheelsync uses the local network to connect to your iPad.</string>
+            <key>NSBonjourServices</key><array><string>_wheelsync._tcp</string></array>
+            <key>LSEnvironment</key>
+            <dict>
+              <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          icon=ipad/Wheelsync/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          if [ -f "$icon" ]; then
+            iconset="$RUNNER_TEMP/Wheelsync.iconset"
+            mkdir -p "$iconset"
+            for size in 16 32 128 256 512; do
+              sips -z "$size" "$size" "$icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+              sips -z "$((size * 2))" "$((size * 2))" "$icon" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$iconset" -o "$app/Contents/Resources/Wheelsync.icns"
+            plutil -insert CFBundleIconFile -string Wheelsync "$app/Contents/Info.plist"
+          else
+            echo "::warning::$icon not found, building the app without an icon"
+          fi
+
+          plutil -lint "$app/Contents/Info.plist"
+          "$app/Contents/MacOS/wheelsync" --version
+          ditto -c -k --keepParent "$app" "dist/$ASSET"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist/wheelsync
+          cp "desktop/target/$TARGET/release/wheelsync" LICENSE dist/wheelsync/
+          icon=ipad/Wheelsync/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          if [ -f "$icon" ]; then cp "$icon" dist/wheelsync/wheelsync.png; fi
+          cat > dist/wheelsync/wheelsync.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Wheelsync
+          Comment=Two-deck DJ app controlled from an iPad
+          Exec=wheelsync
+          Icon=wheelsync
+          Terminal=false
+          Categories=AudioVideo;Audio;
+          DESKTOP
+          dist/wheelsync/wheelsync --version
+          tar -C dist -czf "dist/$ASSET" wheelsync
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "desktop/target/$TARGET/release/wheelsync.exe" dist/Wheelsync.exe
+          dist/Wheelsync.exe --version
+          (cd dist && 7z a -tzip "$ASSET" Wheelsync.exe)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Create prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="desktop-${GITHUB_SHA::7}"
+          # matching-refs returns an empty list, not an error, when the tag doesn't exist.
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -qx "refs/tags/$tag" <<<"$existing"; then
+            echo "::notice::$tag already exists, nothing to do"
+            exit 0
+          fi
+          gh release create "$tag" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Wheelsync desktop ${GITHUB_SHA::7}" \
+            --notes "Automated desktop build for macOS (Apple silicon), Linux (x86_64) and Windows (x64). The apps are not signed: see [Install](https://github.com/$GH_REPO#install) for how to open them the first time." \
+            assets/Wheelsync-macos.zip \
+            assets/Wheelsync-linux.tar.gz \
+            assets/Wheelsync-windows.zip

@@ -49,6 +49,61 @@ The desktop always produces the audio. The iPad is a remote control and a headph
 | `wheelsync-ui` | egui shell: library list and search, YouTube search and download with progress, two deck panels (overview waveform, transport, pitch, hot cues, loops, FX), mixer, and Link status with the pairing PIN. |
 | `wheelsync` | Binary: CLI, data directory, audio device selection with null fallback, Link server, UI or `--headless`. |
 
+## Install
+
+Every change to the desktop app is built automatically, so you don't need to compile anything. Open the **[Releases page](https://github.com/hazmat1315/wheelsync/releases)**, find the newest release called **"Wheelsync desktop …"**, and download the file for your computer from its **Assets** list. (Releases called "Wheelsync IPA …" are the iPad app.)
+
+| Computer | File |
+|---|---|
+| Mac with Apple silicon (M1 or newer) | `Wheelsync-macos.zip` |
+| Windows 10 or 11, 64-bit | `Wheelsync-windows.zip` |
+| Linux, 64-bit Intel/AMD | `Wheelsync-linux.tar.gz` |
+
+Searching and downloading from YouTube also needs `yt-dlp` and `ffmpeg`. The install command for each system is in the table under [Build and run](#build-and-run). Everything else works without them.
+
+### macOS
+
+1. Double-click `Wheelsync-macos.zip` if your browser hasn't already unzipped it. You get an app called **Wheelsync**.
+2. Drag **Wheelsync** into your **Applications** folder.
+3. The app isn't signed with an Apple developer certificate, so macOS blocks it the first time. It may say that Wheelsync "is damaged" or "can't be opened". The download is fine. To allow it:
+   1. Open the **Terminal** app (press Cmd-Space, type `Terminal`, press Return).
+   2. Copy this line, paste it into the Terminal window and press Return. It prints nothing when it works.
+
+      ```sh
+      xattr -dr com.apple.quarantine /Applications/Wheelsync.app
+      ```
+   3. Open Wheelsync from Applications as usual.
+4. If macOS asks whether Wheelsync may find devices on your local network, click **Allow**. The iPad can't connect without it.
+
+Without Terminal, you can try right-clicking the app and choosing **Open**. On macOS 15 and newer, try to open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. If macOS says the app "is damaged", only the Terminal line works.
+
+Repeat step 3 each time you install a new version.
+
+### Windows
+
+1. Right-click `Wheelsync-windows.zip`, choose **Extract All**, and open the extracted folder.
+2. Double-click **Wheelsync.exe**. If a blue "Windows protected your PC" box appears, click **More info**, then **Run anyway**.
+3. If Windows Firewall asks, allow access on **private networks** so the iPad can connect.
+
+A black console window opens next to the app. Leave it open: closing it also closes Wheelsync.
+
+### Linux
+
+The build needs glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, or any current Arch) and ALSA, which desktop systems normally already have. Unpack it and run it:
+
+```sh
+tar -xzf Wheelsync-linux.tar.gz
+./wheelsync/wheelsync
+```
+
+To add it to your app menu (`~/.local/bin` must be on your `PATH`):
+
+```sh
+install -Dm755 wheelsync/wheelsync ~/.local/bin/wheelsync
+install -Dm644 wheelsync/wheelsync.desktop ~/.local/share/applications/wheelsync.desktop
+install -Dm644 wheelsync/wheelsync.png ~/.local/share/icons/hicolor/1024x1024/apps/wheelsync.png
+```
+
 ## Build and run
 
 Requirements on every platform:
@@ -128,7 +183,7 @@ The tests cover:
 5. Better analysis: spectral-flux onsets, octave-error handling, and variable-tempo grids.
 6. Library: drag-and-drop or folder import, tags and metadata editing, crate management in the UI.
 7. Desktop UX: scrolling zoomed waveforms, keyboard and MIDI mapping, recording the master to file.
-8. Packaging: signed and notarised macOS `.app`, Windows installer, Linux AppImage or Flatpak. CI is gated on the owner.
+8. Packaging: signed and notarised macOS `.app`, Windows installer, Linux AppImage or Flatpak. CI already publishes unsigned builds for all three (see [Install](#install)).
 
 ## Open questions (for the owner)
 
