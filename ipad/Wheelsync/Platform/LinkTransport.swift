@@ -44,8 +44,22 @@ final class WebSocketTransport: LinkTransport {
         case .bonjour(let name, let type, let domain):
             return .service(name: name, type: type, domain: domain, interface: nil)
         case .hostPort(let host, let port):
+            // The WebSocket handshake needs a URL endpoint: with a plain host/port endpoint
+            // Network.framework aborts the connection.
+            if let url = webSocketURL(for: address) {
+                return .url(url)
+            }
             return .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port))
         }
+    }
+
+    static func webSocketURL(for address: DesktopAddress) -> URL? {
+        guard case .hostPort = address else {
+            return nil
+        }
+        // `display` brackets IPv6 addresses. A zone id ("fe80::1%en0") must be escaped in a URL.
+        let authority = address.display.replacingOccurrences(of: "%", with: "%25")
+        return URL(string: "ws://\(authority)/")
     }
 
     func open() {

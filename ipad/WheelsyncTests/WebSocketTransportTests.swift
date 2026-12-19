@@ -93,7 +93,6 @@ private final class LoopbackDesktop {
 
 /// The real transport against a real WebSocket server on this machine.
 @MainActor
-@Suite(.serialized)
 struct WebSocketTransportTests {
     private func wait(
         upTo seconds: Double = 15, until condition: @MainActor () -> Bool
@@ -111,6 +110,7 @@ struct WebSocketTransportTests {
     private func exchange(with address: DesktopAddress, desktop: LoopbackDesktop) async {
         let transport = WebSocketTransport(address: address)
         var opened = false
+        var closed = false
         var messages: [LinkMessage] = []
         transport.onEvent = { event in
             switch event {
@@ -127,12 +127,16 @@ struct WebSocketTransportTests {
                     messages.append(frame.message)
                 }
             case .closed(let reason):
+                closed = true
                 Issue.record("closed: \(reason)")
             }
         }
         transport.open()
-        let reached1 = await wait { messages.count == 2 }
+        let reached1 = await wait { messages.count == 2 || closed }
         #expect(reached1)
+        guard !closed else {
+            return
+        }
         #expect(opened)
         #expect(messages.first == Rig.ack(.accepted))
         if case .waveformData(let waveform)? = messages.last {
@@ -150,7 +154,21 @@ struct WebSocketTransportTests {
         #expect(reached2)
     }
 
-    @Test func exchangesFramesOverARealSocket() async throws {
+    @Test func buildsWebSocketURLs() {
+        let expected = [
+            "192.168.1.20": "ws://192.168.1.20:47290/",
+            "studio.local:81": "ws://studio.local:81/",
+            "[fe80::1%en0]:81": "ws://[fe80::1%25en0]:81/",
+        ]
+        for (typed, url) in expected {
+            let address = DesktopAddress.parse(typed)
+            let built = address.flatMap { WebSocketTransport.webSocketURL(for: $0) }
+            #expect(built?.absoluteString == url)
+        }
+    }
+
+    @Test(arguments: ["127.0.0.1", "::1", "localhost"])
+    func exchangesFramesOverARealSocket(host: String) async throws {
         let desktop = try LoopbackDesktop(serviceName: nil)
         defer {
             desktop.stop()
@@ -159,7 +177,7 @@ struct WebSocketTransportTests {
         #expect(reached3)
         let port = try #require(desktop.listener.port)
         await exchange(
-            with: .hostPort(host: "127.0.0.1", port: port.rawValue), desktop: desktop)
+            with: .hostPort(host: host, port: port.rawValue), desktop: desktop)
     }
 
     @Test func exchangesFramesWithABonjourService() async throws {
