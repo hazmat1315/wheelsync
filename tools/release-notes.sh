@@ -6,7 +6,7 @@
 # "## Changes" lists the commit subjects since the previous tag of the same kind (ipa-* or
 # desktop-*) that is an ancestor of <commit>. Only commits that touch that kind's app are listed
 # (ipad/ for ipa, desktop/ for desktop, plus the kind's release workflow). Subjects are cleaned up:
-# "[skip ci]" and "Session X: " prefixes are removed, CI:/Tests: commits are left out, duplicates are
+# "[skip ci]" and "Session X: " / "Bug session X: " prefixes are removed, CI:/Tests: commits are left out, duplicates are
 # dropped, and the list stops at 10 with "+N more". A fixed footer follows: install links, signing
 # notes and the automated pre-release line.
 #
@@ -51,7 +51,7 @@ range=$sha
 # Plain strings rather than arrays: macOS ships bash 3.2 (no mapfile, set -u trips on empty arrays).
 subjects=$(
   git log --no-merges --format=%s "$range" -- "${paths[@]}" |
-    sed -E 's/[[:space:]]*\[skip ci\]//g; s/^Session [A-Z0-9]+: *//; s/[[:space:]]+$//' |
+    sed -E 's/[[:space:]]*\[skip ci\]//g; s/^([A-Za-z]+ )?[Ss]ession [A-Z0-9]+: *//; s/[[:space:]]+$//' |
     { grep -Ev '^(CI|Tests?):|^$' || true; } |
     awk '/^[a-z][^A-Z]/ { $0 = toupper(substr($0, 1, 1)) substr($0, 2) } !seen[$0]++'
 )
