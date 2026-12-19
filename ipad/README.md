@@ -32,10 +32,21 @@ The shipped app is iPad only. Debug builds also run on iPhone, because CI hosts 
 | `Wheelsync/App` | `LinkController`, the one observable object the views use. |
 | `Wheelsync/Rendering` | Metal pipelines, waveform geometry, jog wheel. |
 | `Wheelsync/Views` | SwiftUI screens and controls. |
+| `Wheelsync/Assets.xcassets` | App icon. Generated: edit and run `python3 Assets/generator/generate_icons.py` (standard library only) instead of changing the PNGs. |
 | `WheelsyncTests` | Swift Testing suites. |
 
 `GoldenFrames.swift` holds frames produced by the desktop's Rust codec. The Swift codec has to encode and decode them byte for byte, so if the protocol changes, regenerate them from `wheelsync-core`.
 
+## Browsing while playing
+
+The library is a sheet over the waveforms. It never covers the decks or the mixer: `SurfaceLayout` divides the height, and on smaller screens the decks hide their loop and FX rows while the sheet is open. Close it with the grab handle or the Library button.
+
+Loading onto a playing deck needs a second tap on the same button within 4 seconds. The desktop then stops that deck and cues the new track at its start.
+
+## Device name
+
+The desktop lists this iPad as `<device name> (<model>, iOS <version>) #<id>`, and the connection screen shows the same text. iOS only reveals the user's own device name to apps with a special entitlement, so the first part is usually just "iPad". The id is the start of the per-install client id.
+
 ## Headphone cue
 
-The app asks for the PCM fallback. Current desktops refuse every stream request, and the app then greys out the monitor button. To add a codec, write a `CueDecoder` and add its case to `CueDecoderFactory`.
+The app asks for the PCM fallback. Current desktops refuse every stream request, and the app then greys out the monitor button. To add a codec, write a `CueDecoder` and add its row to `CueCodecTable`; the first row is the one requested. Codec numbers the app doesn't know are turned down politely.

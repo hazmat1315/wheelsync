@@ -49,6 +49,9 @@ struct FrameCodecTests {
                 .downloadProgress(
                     requestID: 1, stage: stage, percent: 5, trackID: nil, message: ""))
         }
+        var newCodec = GoldenFrames.cueConfig
+        newCodec.codec = CueCodec(rawValue: 200)
+        messages.append(.cueStreamConfig(newCodec))
         for message in messages {
             let decoded = try FrameCodec.decode(FrameCodec.encode(message, seq: 9))
             #expect(decoded == LinkFrame(seq: 9, message: message))

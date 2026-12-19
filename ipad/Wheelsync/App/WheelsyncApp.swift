@@ -48,11 +48,17 @@ struct WheelsyncApp: App {
     private static func makeController() -> LinkController {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "0"
+        let store = SystemPairingStore()
+        let device = UIDevice.current
+        let deviceName = DeviceName.compose(
+            name: device.name,
+            model: DeviceName.model(forIdentifier: DeviceName.hardwareIdentifier),
+            systemVersion: device.systemVersion, clientID: store.clientID)
         return LinkController(
-            store: SystemPairingStore(),
+            store: store,
             browser: DesktopBrowser(),
             cueOutput: CuePlayer(),
-            deviceName: UIDevice.current.name,
+            deviceName: deviceName,
             appVersion: version,
             makeTransport: { address in
                 WebSocketTransport(address: address)

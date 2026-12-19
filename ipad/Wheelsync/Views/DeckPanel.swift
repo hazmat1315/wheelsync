@@ -3,6 +3,8 @@ import SwiftUI
 /// One deck: header, overview, jog wheel, pitch, transport, hot cues, loops and FX.
 struct DeckPanel: View {
     let deck: DeckID
+    /// Leaves out loops and FX to make room for the library sheet.
+    var isCompact = false
 
     @EnvironmentObject private var link: LinkController
 
@@ -25,10 +27,12 @@ struct DeckPanel: View {
                 .frame(height: 48)
             HotCueRow(deck: deck)
                 .frame(height: 42)
-            LoopRow(deck: deck)
-                .frame(height: 36)
-            FXRow(deck: deck)
-                .frame(height: 54)
+            if !isCompact {
+                LoopRow(deck: deck)
+                    .frame(height: 36)
+                FXRow(deck: deck)
+                    .frame(height: 54)
+            }
         }
         .padding(8)
         .background(Theme.panel)

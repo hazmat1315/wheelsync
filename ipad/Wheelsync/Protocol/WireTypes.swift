@@ -123,9 +123,14 @@ enum DownloadStage: UInt8, CaseIterable {
     case failed = 4
 }
 
-enum CueCodec: UInt8, CaseIterable {
-    case aacLC = 0
-    case pcmS16 = 1
+/// Codec number of the headphone stream (§10). Open-ended, unlike the enums above: a number this
+/// version doesn't know still decodes, so the desktop's answer is read and can be turned down instead
+/// of being dropped as malformed. `CueCodecTable` says what can be played.
+struct CueCodec: RawRepresentable, Hashable {
+    let rawValue: UInt8
+
+    static let aacLC = CueCodec(rawValue: 0)
+    static let pcmS16 = CueCodec(rawValue: 1)
 }
 
 enum NoticeLevel: UInt8, CaseIterable {

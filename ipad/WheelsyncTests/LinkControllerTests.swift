@@ -280,10 +280,73 @@ struct LinkControllerTests {
         rig.transport.clearSent()
         rig.link.load(page(2...2)[0], on: .a)
         #expect(rig.transport.messages.isEmpty)
-        #expect(rig.link.toasts.count == 1)
+        #expect(rig.link.loading[.a] == nil)
         rig.link.load(page(2...2)[0], on: .b)
         #expect(rig.transport.messages == [.loadTrack(.b, trackID: 2)])
         #expect(rig.link.loading[.b]?.id == 2)
+    }
+
+    @Test func aSecondTapReplacesThePlayingDeck() {
+        let rig = Rig()
+        rig.goLive()
+        rig.loadTrack(1, on: .a, playing: true)
+        rig.transport.clearSent()
+        let track = page(2...2)[0]
+        rig.link.load(track, on: .a)
+        #expect(rig.link.isConfirmingReplace(track, on: .a))
+        #expect(!rig.link.isConfirmingReplace(track, on: .b))
+        rig.link.load(track, on: .a)
+        #expect(rig.transport.messages == [.loadTrack(.a, trackID: 2)])
+        #expect(rig.link.loading[.a]?.id == 2)
+        #expect(rig.link.replaceRequest == nil)
+    }
+
+    @Test func confirmingADifferentTrackAsksAgain() {
+        let rig = Rig()
+        rig.goLive()
+        rig.loadTrack(1, on: .a, playing: true)
+        rig.transport.clearSent()
+        let tracks = page(2...3)
+        rig.link.load(tracks[0], on: .a)
+        rig.link.load(tracks[1], on: .a)
+        #expect(rig.transport.messages.isEmpty)
+        #expect(!rig.link.isConfirmingReplace(tracks[0], on: .a))
+        #expect(rig.link.isConfirmingReplace(tracks[1], on: .a))
+    }
+
+    @Test func theReplaceQuestionExpires() {
+        let rig = Rig()
+        rig.goLive()
+        rig.loadTrack(1, on: .a, playing: true)
+        let track = page(2...2)[0]
+        rig.link.load(track, on: .a)
+        rig.advance(ReplaceRequest.window / 2)
+        // Without an answer to the heartbeat the link would drop, which also ends the question.
+        rig.transport.serverSends(
+            .pong(clientTimeUs: LinkSession.micros(rig.time), serverTimeUs: 1))
+        #expect(rig.link.isConfirmingReplace(track, on: .a))
+        rig.advance(ReplaceRequest.window / 2 + 0.1)
+        #expect(rig.link.isLive)
+        #expect(rig.link.replaceRequest == nil)
+        rig.link.load(track, on: .a)
+        let loads = rig.transport.messages.contains(.loadTrack(.a, trackID: 2))
+        #expect(!loads)
+        #expect(rig.link.isConfirmingReplace(track, on: .a))
+    }
+
+    @Test func theReplaceQuestionEndsWhenTheDeckStopsOrTheLinkDrops() {
+        let rig = Rig()
+        rig.goLive()
+        rig.loadTrack(1, on: .a, playing: true)
+        let track = page(2...2)[0]
+        rig.link.load(track, on: .a)
+        rig.loadTrack(1, on: .a, playing: false)
+        #expect(rig.link.replaceRequest == nil)
+
+        rig.loadTrack(1, on: .a, playing: true)
+        rig.link.load(track, on: .a)
+        rig.transport.serverCloses()
+        #expect(rig.link.replaceRequest == nil)
     }
 
     @Test func loadErrorsAreMatchedBySequenceNumber() throws {
@@ -359,6 +422,20 @@ struct LinkControllerTests {
         rig.transport.serverSends(.cueStreamConfig(config))
         #expect(rig.link.cueMonitor == .unavailable("not yet"))
         #expect(rig.cueOutput.buffer == nil)
+    }
+
+    @Test func aCodecThisVersionDoesNotKnowIsTurnedDown() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        var config = GoldenFrames.cueConfig
+        config.accepted = true
+        config.codec = CueCodec(rawValue: 200)
+        rig.transport.serverSends(.cueStreamConfig(config))
+        #expect(rig.transport.messages.last == .cueStreamRequest(.stop))
+        #expect(
+            rig.link.cueMonitor
+                == .unavailable("This iPad can't play the stream the desktop offered."))
     }
 
     @Test func acceptedCueStreamReachesTheOutputAndStops() throws {

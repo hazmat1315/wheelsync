@@ -39,6 +39,10 @@ struct ConnectView: View {
                         .font(.system(size: 40, weight: .black))
                     Text("Open Wheelsync on your computer, on the same Wi-Fi.")
                         .foregroundStyle(Theme.dimText)
+                    Text("This iPad shows up there as \(link.deviceName)")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.dimText)
+                        .multilineTextAlignment(.center)
                 }
                 if let message = stopMessage {
                     Text(message)

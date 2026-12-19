@@ -7,10 +7,37 @@ enum CueDecoderError: Error, Equatable {
 }
 
 /// Turns `CueAudio` payloads into samples. A compressed codec (Opus, AAC) slots in by adding a
-/// conforming type and one case in `CueDecoderFactory`; nothing downstream changes.
+/// conforming type and one row in `CueCodecTable`; nothing downstream changes.
 protocol CueDecoder {
     /// Interleaved stereo float samples in −1…1. Mono sources are duplicated to both sides.
     mutating func decode(_ payload: [UInt8]) throws -> [Float]
+}
+
+/// Every codec this app can play, best first. Negotiation and decoding both read this table, and
+/// nothing else in the app depends on a particular codec.
+enum CueCodecTable {
+    struct Entry {
+        let codec: CueCodec
+        /// What to ask the desktop for.
+        let request: CueStreamRequest
+        let makeDecoder: (CueStreamConfig) throws -> any CueDecoder
+    }
+
+    static let entries: [Entry] = [
+        Entry(
+            codec: .pcmS16, request: .pcmFallback,
+            makeDecoder: { config in
+                return try PCM16Decoder(channels: Int(config.channels))
+            })
+    ]
+
+    static var request: CueStreamRequest {
+        return entries[0].request
+    }
+
+    static func entry(for codec: CueCodec) -> Entry? {
+        return entries.first { $0.codec == codec }
+    }
 }
 
 enum CueDecoderFactory {
@@ -18,12 +45,11 @@ enum CueDecoderFactory {
         guard (8_000...192_000).contains(config.sampleRate) else {
             throw CueDecoderError.unsupportedFormat("\(config.sampleRate) Hz")
         }
-        switch config.codec {
-        case .pcmS16:
-            return try PCM16Decoder(channels: Int(config.channels))
-        case .aacLC:
+        // The desktop may pick another codec than the one requested.
+        guard let entry = CueCodecTable.entry(for: config.codec) else {
             throw CueDecoderError.unsupportedCodec(config.codec)
         }
+        return try entry.makeDecoder(config)
     }
 }
 

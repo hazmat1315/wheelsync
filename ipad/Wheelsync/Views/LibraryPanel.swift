@@ -1,50 +1,93 @@
 import SwiftUI
 
-/// Remote library browser and YouTube import, shown over the lower part of the decks.
-struct LibraryPanel: View {
-    private enum Source: String, CaseIterable, Identifiable {
-        case library = "Library"
-        case youTube = "YouTube"
+private enum LibrarySource: String, CaseIterable, Identifiable {
+    case library = "Library"
+    case youTube = "YouTube"
 
-        var id: String {
-            return rawValue
-        }
+    var id: String {
+        return rawValue
     }
+}
 
+/// Remote library browser and YouTube import: a sheet that covers the waveforms. Drag its grab handle
+/// down, or tap it, to put it away.
+struct LibraryPanel: View {
+    let height: CGFloat
     let onClose: @MainActor () -> Void
 
-    @State private var source = Source.library
+    @State private var source = LibrarySource.library
+    /// How far the handle is pulled down. Springs back by itself, even if the system takes the touch.
+    @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.2)))
+    private var pull: CGFloat = 0
 
     var body: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Picker("Source", selection: $source) {
-                    ForEach(Source.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 280)
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 16, weight: .bold))
-                        .frame(width: 44, height: 36)
-                }
-                .accessibilityLabel("Close library")
-            }
+        VStack(spacing: 6) {
+            handle
             switch source {
             case .library:
-                LibraryList()
+                LibraryList(source: $source)
             case .youTube:
-                YouTubeList()
+                YouTubeList(source: $source)
             }
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+        .frame(height: height, alignment: .top)
         .background(Theme.panel)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 12).strokeBorder(Color(white: 0.25), lineWidth: 1))
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Color(white: 0.25), lineWidth: 1)
+        )
+        .offset(y: pull)
+    }
+
+    private var handle: some View {
+        return Capsule()
+            .fill(Theme.dimText)
+            .frame(width: 48, height: 5)
+            .frame(maxWidth: .infinity, minHeight: 28)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onClose()
+            }
+            .gesture(dismissDrag)
+            .accessibilityElement()
+            .accessibilityLabel("Close library")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                onClose()
+            }
+    }
+
+    private var dismissDrag: some Gesture {
+        // Global coordinates: the handle itself moves with the finger.
+        return DragGesture(minimumDistance: 5, coordinateSpace: .global)
+            .updating($pull) { gesture, state, _ in
+                state = max(0, gesture.translation.height)
+            }
+            .onEnded { gesture in
+                if SurfaceLayout.shouldDismiss(
+                    dragged: gesture.translation.height,
+                    predicted: gesture.predictedEndTranslation.height, sheetHeight: height)
+                {
+                    onClose()
+                }
+            }
+    }
+}
+
+/// Shares a row with the search field, to leave the height to the list.
+private struct SourcePicker: View {
+    @Binding var source: LibrarySource
+
+    var body: some View {
+        Picker("Source", selection: $source) {
+            ForEach(LibrarySource.allCases) { item in
+                Text(item.rawValue).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 180)
     }
 }
 
@@ -82,12 +125,15 @@ private struct SearchField: View {
 }
 
 private struct LibraryList: View {
+    @Binding var source: LibrarySource
+
     @EnvironmentObject private var link: LinkController
     @State private var query = ""
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
+                SourcePicker(source: $source)
                 SearchField(prompt: "Search title or artist", text: $query)
                 playlistMenu
             }
@@ -182,6 +228,7 @@ private struct LibraryList: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.immediately)
     }
 }
 
@@ -213,6 +260,7 @@ private struct TrackRow: View {
     }
 }
 
+/// Loads on deck A or B. A playing deck first asks "Replace playing deck?"; tapping again does it.
 private struct LoadButtons: View {
     let track: TrackSummary
 
@@ -220,12 +268,23 @@ private struct LoadButtons: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            if isConfirming(.a) || isConfirming(.b) {
+                Text("Replace playing deck?")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Theme.warning)
+                    .fixedSize()
+            }
             button(.a)
             button(.b)
         }
     }
 
+    private func isConfirming(_ deck: DeckID) -> Bool {
+        return link.isConfirmingReplace(track, on: deck)
+    }
+
     private func button(_ deck: DeckID) -> some View {
+        let confirming = isConfirming(deck)
         return Button {
             link.load(track, on: deck)
         } label: {
@@ -233,22 +292,28 @@ private struct LoadButtons: View {
                 .font(.system(size: 15, weight: .black))
                 .foregroundStyle(Color.black)
                 .frame(width: 44, height: 36)
-                .background(Theme.accent(deck))
+                .background(confirming ? Theme.warning : Theme.accent(deck))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
-        .opacity(link.canLoad(deck) ? 1 : 0.35)
-        .accessibilityLabel("Load on deck \(deck.label)")
+        .opacity(link.canLoad(deck) || confirming ? 1 : 0.35)
+        .accessibilityLabel(
+            confirming
+                ? "Replace playing deck \(deck.label)? Tap again to confirm"
+                : "Load on deck \(deck.label)")
     }
 }
 
 private struct YouTubeList: View {
+    @Binding var source: LibrarySource
+
     @EnvironmentObject private var link: LinkController
     @State private var query = ""
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
+                SourcePicker(source: $source)
                 SearchField(prompt: "Search YouTube", text: $query, onSubmit: search)
                 Button("Search", action: search)
                     .buttonStyle(.borderedProminent)
@@ -272,6 +337,7 @@ private struct YouTubeList: View {
                     otherDownloads
                 }
             }
+            .scrollDismissesKeyboard(.immediately)
         }
         .onAppear {
             query = link.youTube.query

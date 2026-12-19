@@ -33,7 +33,7 @@ struct RootView: View {
 }
 
 /// The DJ layout: waveforms on top, decks either side of the mixer (landscape) or above it
-/// (portrait).
+/// (portrait). The library slides up over the waveforms and never covers the decks or the mixer.
 struct SurfaceView: View {
     @EnvironmentObject private var link: LinkController
     @State private var showsLibrary = false
@@ -43,32 +43,46 @@ struct SurfaceView: View {
         GeometryReader { geometry in
             content(geometry.size)
         }
-        // The keyboard only belongs to the library panel's search field at the top of the panel.
+        // The keyboard only belongs to the library's search field, which sits above it.
         .ignoresSafeArea(.keyboard)
     }
 
     private func content(_ size: CGSize) -> some View {
-        let isLandscape = size.width > size.height
-        return VStack(spacing: 6) {
+        let layout = SurfaceLayout(
+            size: size, isBrowsing: showsLibrary, showsBanner: !link.isLive)
+        return VStack(spacing: SurfaceLayout.spacing) {
             TopBar(showsLibrary: $showsLibrary, zoomSeconds: $zoomSeconds)
-                .frame(height: 38)
+                .frame(height: SurfaceLayout.topBarHeight)
             if !link.isLive {
                 ReconnectBanner()
             }
+            browser(layout)
+            SurfaceControls(
+                isLandscape: size.width > size.height, isCompact: layout.isCompact
+            )
+            .frame(maxHeight: .infinity)
+            .disabled(!link.isLive)
+            .opacity(link.isLive ? 1 : 0.45)
+        }
+        .padding(SurfaceLayout.padding)
+        .animation(.easeOut(duration: 0.25), value: showsLibrary)
+    }
+
+    /// The waveforms, and the library sheet that slides up over them.
+    private func browser(_ layout: SurfaceLayout) -> some View {
+        return ZStack(alignment: .top) {
             waveforms
-                .frame(height: min(max(size.height * 0.16, 100), 190))
-            ZStack {
-                controls(isLandscape: isLandscape)
-                    .disabled(!link.isLive)
-                    .opacity(link.isLive ? 1 : 0.45)
-                if showsLibrary {
-                    LibraryPanel {
-                        showsLibrary = false
-                    }
+                .frame(height: layout.waveformHeight)
+                .accessibilityHidden(showsLibrary)
+            if showsLibrary {
+                LibraryPanel(height: layout.topHeight) {
+                    showsLibrary = false
                 }
+                .transition(.move(edge: .bottom))
             }
         }
-        .padding(6)
+        .frame(height: layout.topHeight, alignment: .top)
+        .clipped()
     }
 
     private var waveforms: some View {
@@ -88,24 +102,30 @@ struct SurfaceView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
+}
 
-    @ViewBuilder
-    private func controls(isLandscape: Bool) -> some View {
+/// Both decks and the mixer.
+struct SurfaceControls: View {
+    let isLandscape: Bool
+    let isCompact: Bool
+
+    var body: some View {
         if isLandscape {
-            HStack(spacing: 6) {
-                DeckPanel(deck: .a)
-                MixerPanel(isWide: false)
-                    .frame(width: 270)
-                DeckPanel(deck: .b)
+            HStack(spacing: SurfaceLayout.spacing) {
+                DeckPanel(deck: .a, isCompact: isCompact)
+                MixerPanel(isWide: false, isCompact: isCompact)
+                    // The compact mixer needs the extra width for its side-by-side strips.
+                    .frame(width: isCompact ? 300 : 270)
+                DeckPanel(deck: .b, isCompact: isCompact)
             }
         } else {
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    DeckPanel(deck: .a)
-                    DeckPanel(deck: .b)
+            VStack(spacing: SurfaceLayout.spacing) {
+                HStack(spacing: SurfaceLayout.spacing) {
+                    DeckPanel(deck: .a, isCompact: isCompact)
+                    DeckPanel(deck: .b, isCompact: isCompact)
                 }
                 MixerPanel(isWide: true)
-                    .frame(height: 290)
+                    .frame(height: SurfaceLayout.portraitMixerHeight)
             }
         }
     }
@@ -196,7 +216,7 @@ struct ReconnectBanner: View {
         .foregroundStyle(Color.black)
         .tint(Color.black)
         .padding(.horizontal, 14)
-        .frame(height: 40)
+        .frame(height: SurfaceLayout.bannerHeight)
         .background(Theme.warning)
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }

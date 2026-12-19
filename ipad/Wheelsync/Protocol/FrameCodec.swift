@@ -620,7 +620,7 @@ enum FrameCodec {
                     bins: bins))
         case .cueStreamRequest:
             let enable = try r.bool()
-            let codec = try r.wireEnum(CueCodec.self, "codec")
+            let codec = CueCodec(rawValue: try r.u8())
             let sampleRate = try r.u32()
             let channels = try r.u8()
             let bitrate = try r.u16()
@@ -631,7 +631,7 @@ enum FrameCodec {
         case .cueStreamConfig:
             let accepted = try r.bool()
             let streamID = try r.u32()
-            let codec = try r.wireEnum(CueCodec.self, "codec")
+            let codec = CueCodec(rawValue: try r.u8())
             let sampleRate = try r.u32()
             let channels = try r.u8()
             let bitrate = try r.u16()

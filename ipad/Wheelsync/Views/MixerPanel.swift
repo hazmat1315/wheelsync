@@ -4,16 +4,18 @@ import SwiftUI
 struct MixerPanel: View {
     /// Portrait lays the strips out sideways to save height.
     let isWide: Bool
+    /// Puts the volume faders beside the knobs to make room for the library sheet (landscape only).
+    var isCompact = false
 
     @EnvironmentObject private var link: LinkController
 
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                ChannelStrip(deck: .a, isWide: isWide)
+                ChannelStrip(deck: .a, isWide: isWide, isCompact: isCompact)
                 MasterSection()
                     .frame(width: 74)
-                ChannelStrip(deck: .b, isWide: isWide)
+                ChannelStrip(deck: .b, isWide: isWide, isCompact: isCompact)
             }
             HStack(spacing: 8) {
                 CrossfaderView()
@@ -53,6 +55,7 @@ struct MixerPanel: View {
 struct ChannelStrip: View {
     let deck: DeckID
     let isWide: Bool
+    let isCompact: Bool
 
     @EnvironmentObject private var link: LinkController
 
@@ -86,6 +89,20 @@ struct ChannelStrip: View {
                     }
                 }
                 volume
+            }
+        } else if isCompact {
+            HStack(spacing: 4) {
+                VStack(spacing: 4) {
+                    trim
+                    high
+                    mid
+                    low
+                    filter
+                }
+                VStack(spacing: 6) {
+                    cueButton.frame(height: 36)
+                    volume
+                }
             }
         } else {
             VStack(spacing: 6) {

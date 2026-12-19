@@ -81,6 +81,16 @@ struct DownloadItem: Equatable, Identifiable {
     }
 }
 
+/// A first tap on "load" for a playing deck. A second tap for the same track confirms it.
+struct ReplaceRequest: Equatable {
+    /// How long the question stays open.
+    static let window = 4.0
+
+    var deck: DeckID
+    var trackID: UInt64
+    var expires: Double
+}
+
 struct Toast: Equatable, Identifiable {
     var id: Int
     var text: String

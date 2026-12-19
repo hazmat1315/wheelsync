@@ -66,6 +66,16 @@ struct CueAudioTests {
         }
     }
 
+    @Test func everyCodecInTheTableCanBeRequestedAndDecoded() throws {
+        #expect(CueCodecTable.request == .pcmFallback)
+        #expect(Set(CueCodecTable.entries.map { $0.codec }).count == CueCodecTable.entries.count)
+        for entry in CueCodecTable.entries {
+            #expect(entry.request.codec == entry.codec)
+            #expect(entry.request.enable)
+            _ = try CueDecoderFactory.make(for: config(codec: entry.codec))
+        }
+    }
+
     @Test func playbackWaitsForTheJitterCushion() {
         let buffer = CueJitterBuffer(sampleRate: 1000, targetMs: 50, maximumMs: 120)
         buffer.push([Float](repeating: 0.5, count: 2 * 49))

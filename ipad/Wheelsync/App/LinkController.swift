@@ -22,6 +22,9 @@ final class LinkController: ObservableObject {
     @Published private(set) var tracks: [TrackSummary?] = [nil, nil]
     @Published private(set) var loading: [DeckID: TrackSummary] = [:]
 
+    /// The open "Replace playing deck?" question, if any.
+    @Published private(set) var replaceRequest: ReplaceRequest?
+
     @Published private(set) var library = LibraryState()
     @Published private(set) var youTube = YouTubeState()
     @Published private(set) var downloads: [DownloadItem] = []
@@ -37,6 +40,9 @@ final class LinkController: ObservableObject {
     private(set) var deckMeters: [MeterBallistics] = [MeterBallistics(), MeterBallistics()]
     private(set) var masterMeters: [MeterBallistics] = [MeterBallistics(), MeterBallistics()]
     private(set) var waveforms = WaveformStore()
+
+    /// What the desktop shows for this iPad.
+    let deviceName: String
 
     // MARK: Dependencies
 
@@ -96,6 +102,7 @@ final class LinkController: ObservableObject {
         self.store = store
         self.browser = browser
         self.cueOutput = cueOutput
+        self.deviceName = deviceName
         self.clock = clock
         self.makeTransport = makeTransport
         let identity = LinkSession.Identity(
@@ -248,6 +255,7 @@ final class LinkController: ObservableObject {
         mixer = MixerState()
         tracks = [nil, nil]
         loading = [:]
+        replaceRequest = nil
         library = LibraryState()
         youTube = YouTubeState()
         downloads = []
@@ -398,6 +406,7 @@ final class LinkController: ObservableObject {
         echo.reset()
         pending.removeAll()
         loading = [:]
+        replaceRequest = nil
         roundTripMs = nil
         library.requestID = nil
         youTube.requestID = nil
@@ -433,6 +442,9 @@ final class LinkController: ObservableObject {
         }
         if toasts.contains(where: { $0.expires <= time }) {
             toasts.removeAll { $0.expires <= time }
+        }
+        if let request = replaceRequest, request.expires <= time {
+            replaceRequest = nil
         }
         guard isLive else {
             return
@@ -546,6 +558,12 @@ final class LinkController: ObservableObject {
         let previous = decks[index]
         if previous != state {
             decks[index] = state
+        }
+        if replaceRequest?.deck == state.deck,
+            !state.playing || previous.trackID != state.trackID
+        {
+            // The question was about a deck that has since stopped or changed.
+            replaceRequest = nil
         }
         playheads[index].durationS = state.durationS
         playheads[index].isHeld = state.jogTouched || platterHeld.contains(state.deck)
@@ -843,22 +861,35 @@ final class LinkController: ObservableObject {
         _ = send(.playlistsRequest(requestID: nextRequestID()), expecting: .playlists)
     }
 
-    /// A playing deck is protected: loading would stop it dead.
+    /// A playing deck is protected: loading would stop it dead. `load` asks for a second tap there.
     func canLoad(_ deck: DeckID) -> Bool {
         return isLive && !decks[deck.index].playing
     }
 
     func load(_ track: TrackSummary, on deck: DeckID) {
-        guard canLoad(deck) else {
-            showToast("Deck \(deck.label) is playing. Pause it before loading.", true)
+        guard isLive else {
             return
         }
+        guard canLoad(deck) || isConfirmingReplace(track, on: deck) else {
+            replaceRequest = ReplaceRequest(
+                deck: deck, trackID: track.id, expires: now + ReplaceRequest.window)
+            return
+        }
+        replaceRequest = nil
         let isReload = decks[deck.index].trackID == track.id
         if send(.loadTrack(deck, trackID: track.id), expecting: .load(deck)), !isReload {
             // Reloading the same track sends no new TrackInfo, so there is nothing to wait for.
             loading[deck] = track
             loadRequestedAt[deck] = now
         }
+    }
+
+    /// True while a tap would replace what `deck` is playing with `track`.
+    func isConfirmingReplace(_ track: TrackSummary, on deck: DeckID) -> Bool {
+        guard let request = replaceRequest else {
+            return false
+        }
+        return request.deck == deck && request.trackID == track.id && request.expires > now
     }
 
     // MARK: - YouTube
@@ -908,7 +939,7 @@ final class LinkController: ObservableObject {
     func toggleCueMonitor() {
         switch cueMonitor {
         case .off:
-            if send(.cueStreamRequest(.pcmFallback), expecting: .cueStream) {
+            if send(.cueStreamRequest(CueCodecTable.request), expecting: .cueStream) {
                 cueMonitor = .requesting
             }
         case .requesting, .playing:
