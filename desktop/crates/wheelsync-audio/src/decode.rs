@@ -131,6 +131,11 @@ pub fn decode_file(path: &Path) -> Result<AudioBuffer, DecodeError> {
 
 /// Write a 16-bit PCM WAV (used by tests and fixtures; avoids a dev-dependency).
 pub fn write_wav_pcm16(path: &Path, buf: &AudioBuffer) -> std::io::Result<()> {
+    std::fs::write(path, wav_pcm16_bytes(buf))
+}
+
+/// The bytes of a 16-bit PCM stereo WAV holding `buf`.
+pub fn wav_pcm16_bytes(buf: &AudioBuffer) -> Vec<u8> {
     let data_len = (buf.samples.len() * 2) as u32;
     let mut v = Vec::with_capacity(44 + data_len as usize);
     v.extend_from_slice(b"RIFF");
@@ -148,7 +153,7 @@ pub fn write_wav_pcm16(path: &Path, buf: &AudioBuffer) -> std::io::Result<()> {
     for s in &buf.samples {
         v.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
     }
-    std::fs::write(path, v)
+    v
 }
 
 #[cfg(test)]

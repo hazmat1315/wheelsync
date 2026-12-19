@@ -8,6 +8,7 @@
 //! * [`deck`] — sample-accurate player: play/pause/CDJ cue/seek/loops/hot cues/jog.
 //! * [`engine`] — two decks + mixer; lock-free command queue in, snapshot out.
 //! * [`cue_tap`] — lock-free feed of the headphone cue mix to other threads.
+//! * [`stream`] — play a remote file while it downloads (incremental decode, reconnect, seek).
 //! * [`output`] — sinks: in-memory, paced null output, and cpal (feature `cpal`).
 //!
 //! Real-time rules for code on the render path: no allocation, no blocking locks, no I/O.
@@ -21,9 +22,15 @@ pub mod engine;
 pub mod fx;
 pub mod key;
 pub mod output;
+pub mod stream;
 
+pub use deck::{DeckAudio, DeckTrack};
 pub use cue_tap::{CueBlock, CueTap, TapClosed};
 pub use decode::{AudioBuffer, DecodeError, decode_file};
+pub use stream::{
+    DEFAULT_BUFFER_TARGET_S, FetchResponse, RangeFetcher, StreamBuffer, StreamError, StreamHandle,
+    StreamOptions, StreamState, StreamStatus, start_stream, start_stream_with_status,
+};
 pub use engine::{
     AnalysisSource, Engine, EngineHandle, EngineSnapshot, HotCueChange, PreparedTrack, TrackMeta,
     analyse_file, prepare_track,

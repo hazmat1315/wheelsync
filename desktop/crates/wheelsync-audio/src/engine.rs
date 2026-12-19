@@ -13,7 +13,7 @@
 
 use crate::analysis::{self, Waveform};
 use crate::cue_tap::{CueSender, CueTap, cue_tap};
-use crate::deck::{Deck, DeckTrack};
+use crate::deck::{Deck, DeckAudio, DeckTrack};
 use crate::decode::{AudioBuffer, DecodeError, decode_file};
 use crate::dsp::{
     DjFilter, Smoothed, ThreeBandEq, crossfader_gains, db_to_gain, fader_gain, soft_clip,
@@ -163,7 +163,16 @@ pub fn prepare_buffer(
 
 pub enum EngineCommand {
     Control(ControlEvent),
-    Load { deck: DeckId, track: DeckTrack },
+    Load {
+        deck: DeckId,
+        track: DeckTrack,
+    },
+    /// Swap the audio of the track playing on `deck` (same track id) without moving the
+    /// playhead: see [`Deck::replace_audio`]. Ignored if the deck holds another track.
+    Replace {
+        deck: DeckId,
+        track: DeckTrack,
+    },
     Unload(DeckId),
     AddCueTap(CueSender),
 }
@@ -172,6 +181,7 @@ pub enum EngineCommand {
 #[allow(dead_code)] // the payloads exist only to be dropped
 enum Garbage {
     Track(DeckTrack),
+    Audio(DeckAudio),
     Tap(CueSender),
 }
 
@@ -183,6 +193,8 @@ pub struct EngineSnapshot {
     pub mixer: MixerState,
     pub meters: Meters,
     pub frames_rendered: u64,
+    /// The deck is playing a stream and waiting for data at the playhead.
+    pub stalled: [bool; NUM_DECKS],
 }
 
 struct Shared {
@@ -221,7 +233,7 @@ impl EngineHandle {
         self.collect_garbage();
         let m = &track.meta;
         let deck_track = DeckTrack {
-            audio: track.audio.clone(),
+            audio: DeckAudio::Full(track.audio.clone()),
             track_id: m.track_id,
             bpm: m.bpm,
             beat_offset_s: m.beat_offset_s,
@@ -232,6 +244,58 @@ impl EngineHandle {
         self.send(EngineCommand::Load {
             deck,
             track: deck_track,
+        })
+    }
+
+    /// Load a stream that is still arriving (see [`crate::stream`]). `meta` has no
+    /// waveform or grid yet; they come with [`EngineHandle::replace`] once the file is in.
+    pub fn load_stream(
+        &self,
+        deck: DeckId,
+        meta: TrackMeta,
+        stream: Arc<crate::stream::StreamBuffer>,
+    ) -> bool {
+        self.collect_garbage();
+        let deck_track = DeckTrack {
+            audio: DeckAudio::Stream(stream),
+            track_id: meta.track_id,
+            bpm: meta.bpm,
+            beat_offset_s: meta.beat_offset_s,
+            key: meta.key,
+            hot_cues: [None; NUM_HOT_CUES],
+        };
+        self.shared.loaded.lock().unwrap()[deck.index()] = Some(Arc::new(meta));
+        self.send(EngineCommand::Load {
+            deck,
+            track: deck_track,
+        })
+    }
+
+    /// Replace the audio of the track on `deck` with `track` (same id), keeping the playhead,
+    /// cues and loop where they are in time — e.g. switch a stream to its downloaded file.
+    /// The waveform and grid shown for the deck become `track`'s. Returns false (and does
+    /// nothing) if `deck` holds a different track.
+    pub fn replace(&self, deck: DeckId, track: PreparedTrack) -> bool {
+        self.collect_garbage();
+        let m = &track.meta;
+        {
+            let mut loaded = self.shared.loaded.lock().unwrap();
+            let slot = &mut loaded[deck.index()];
+            if slot.as_ref().map(|l| l.track_id) != Some(m.track_id) {
+                return false;
+            }
+            *slot = Some(track.meta.clone());
+        }
+        self.send(EngineCommand::Replace {
+            deck,
+            track: DeckTrack {
+                audio: DeckAudio::Full(track.audio.clone()),
+                track_id: m.track_id,
+                bpm: m.bpm,
+                beat_offset_s: m.beat_offset_s,
+                key: m.key,
+                hot_cues: track.hot_cues,
+            },
         })
     }
 
@@ -318,6 +382,7 @@ impl Engine {
             mixer,
             meters: Meters::default(),
             frames_rendered: 0,
+            stalled: [false; NUM_DECKS],
         };
         let shared = Arc::new(Shared {
             snapshot: Mutex::new(snapshot),
@@ -364,6 +429,7 @@ impl Engine {
             mixer: self.mixer,
             meters: self.meters,
             frames_rendered: self.frames_rendered,
+            stalled: [self.decks[0].is_stalled(), self.decks[1].is_stalled()],
         }
     }
 
@@ -377,6 +443,11 @@ impl Engine {
                     d.sync_enabled = false;
                     if let Some(old) = d.load(track) {
                         let _ = self.garbage_tx.try_send(Garbage::Track(old));
+                    }
+                }
+                EngineCommand::Replace { deck, track } => {
+                    if let Err(unused) = self.decks[deck.index()].replace_audio(track) {
+                        let _ = self.garbage_tx.try_send(Garbage::Track(*unused));
                     }
                 }
                 EngineCommand::Unload(deck) => {
@@ -534,6 +605,9 @@ impl Engine {
             let buf = &mut self.deck_buf[i][..n * 2];
             let deck = &mut self.decks[i];
             deck.render(buf);
+            if let Some(old) = deck.take_retired() {
+                let _ = self.garbage_tx.try_send(Garbage::Audio(old));
+            }
             let fx_slots = deck.state().fx;
             let bpm = deck.effective_bpm();
             let strip = &mut self.strips[i];
@@ -1002,5 +1076,216 @@ mod tests {
         assert_eq!(m.crossfader, 0.0);
         assert_eq!(m.channels[0].fader, 1.0);
         assert_eq!(m.channels[0].eq_db[1], -26.0);
+    }
+
+    // ------------------------------------------------------------ streaming / instant play
+
+    use crate::stream::testing::{FakeFetcher, ramp_wav};
+    use crate::stream::{StreamHandle, StreamOptions, start_stream};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    fn stream_meta(seconds: f64) -> TrackMeta {
+        let mut m = (*const_track(0.0, 0.0, None).meta).clone();
+        m.track_id = 7;
+        m.duration_s = seconds;
+        m
+    }
+
+    fn open_stream(f: Arc<FakeFetcher>, seconds: f64) -> StreamHandle {
+        start_stream(
+            f,
+            &StreamOptions {
+                extension: Some("wav".into()),
+                expected_duration_s: Some(seconds),
+                backoff_scale: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// Deck A alone on the master at unity gain, so the output is the deck's audio.
+    fn solo_a(h: &EngineHandle) {
+        for ev in [
+            ControlEvent::MasterVolume { value: 1.0 },
+            ControlEvent::ChannelFader {
+                deck: DeckId::A,
+                value: 1.0,
+            },
+            ControlEvent::Crossfader { position: -1.0 },
+        ] {
+            h.control(ev);
+        }
+    }
+
+    /// Left channel of `out` should continue the ramp from frame `from` (one sample per
+    /// output frame: stream and engine share a sample rate). Values above the master soft
+    /// clipper's knee are skipped.
+    fn assert_ramp(out: &[f32], from: u64) {
+        for (j, fr) in out.as_chunks::<2>().0.iter().enumerate() {
+            let expect = ((from + j as u64) % 1000) as f32 / 1000.0;
+            if expect > 0.89 {
+                continue;
+            }
+            assert!(
+                (fr[0] - expect).abs() < 2e-3,
+                "frame {} = {} expected {expect}",
+                from + j as u64,
+                fr[0]
+            );
+        }
+    }
+
+    #[test]
+    fn stream_buffers_then_plays_sample_exact() {
+        let (wav, _) = ramp_wav(SR, SR as usize * 6);
+        let f = Arc::new(FakeFetcher::new(wav));
+        let gate = f.available.clone();
+        gate.store(44 + 4 * SR as u64 / 2, Ordering::Release); // 0.5 s arrived
+        let s = open_stream(f, 6.0);
+        assert!(s.wait_buffered(1.5, Duration::from_millis(50)).is_err());
+        gate.store(u64::MAX, Ordering::Release);
+        s.wait_buffered(1.5, Duration::from_secs(5)).unwrap();
+
+        let (mut e, h) = Engine::new(SR);
+        solo_a(&h);
+        assert!(h.load_stream(DeckId::A, stream_meta(6.0), s.buffer.clone()));
+        play(&h, DeckId::A);
+        render(&mut e, 2048); // gains ramp in
+        let out = render(&mut e, 4800);
+        assert_ramp(&out, 2048);
+        let snap = e.snapshot();
+        assert!(!snap.stalled[0]);
+        assert!((snap.decks[0].duration_s - 6.0).abs() < 1e-6);
+        assert_eq!(h.track_meta(DeckId::A).unwrap().track_id, 7);
+    }
+
+    #[test]
+    fn underrun_stalls_in_place_then_resumes_after_reconnect() {
+        let (wav, _) = ramp_wav(SR, SR as usize * 4);
+        let f = FakeFetcher::new(wav);
+        let gate = f.available.clone();
+        // One second arrives, then the connection drops at 1.5 s worth of bytes.
+        gate.store(44 + 4 * SR as u64, Ordering::Release);
+        *f.drop_at.lock().unwrap() = Some(44 + 6 * SR as u64);
+        let f = Arc::new(f);
+        let s = open_stream(f.clone(), 4.0);
+        s.wait_buffered(0.9, Duration::from_secs(5)).unwrap();
+        let t = Instant::now();
+        while s.buffer.window().1 < SR as u64 * 9 / 10 {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (mut e, h) = Engine::new(SR);
+        solo_a(&h);
+        h.load_stream(DeckId::A, stream_meta(4.0), s.buffer.clone());
+        play(&h, DeckId::A);
+        // Play past what has arrived: the deck holds just before the end of the data.
+        render(&mut e, SR as usize + 4800);
+        let snap = e.snapshot();
+        assert!(snap.stalled[0], "should be waiting for data");
+        let held = snap.decks[0].position_s;
+        assert!(held > 0.85 && held <= 1.0, "{held}");
+        let silent = render(&mut e, 960);
+        assert!(silent.iter().all(|x| *x == 0.0), "stall is silent");
+        assert_eq!(e.snapshot().decks[0].position_s, held, "position held");
+
+        // The rest arrives; the connection drops on the way and is re-established.
+        gate.store(u64::MAX, Ordering::Release);
+        let t = Instant::now();
+        while s.buffer.buffered_ahead_s((held * SR as f64) as u64) < 1.0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", s.buffer);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let from = (held * SR as f64).round() as u64;
+        let out = render(&mut e, 4800);
+        assert_ramp(&out, from);
+        assert!(!e.snapshot().stalled[0]);
+        assert!(s.status().reconnects() >= 1);
+        assert!(f.opens.lock().unwrap().iter().any(|&o| o > 0), "Range reopen");
+    }
+
+    #[test]
+    fn switch_to_local_file_keeps_position_sample_accurate() {
+        let frames = SR as usize * 4;
+        let (wav, full) = ramp_wav(SR, frames);
+        let s = open_stream(Arc::new(FakeFetcher::new(wav)), 4.0);
+        s.wait_buffered(1.0, Duration::from_secs(5)).unwrap();
+
+        let (mut e, h) = Engine::new(SR);
+        solo_a(&h);
+        h.load_stream(DeckId::A, stream_meta(4.0), s.buffer.clone());
+        play(&h, DeckId::A);
+        h.control(ControlEvent::HotCue {
+            deck: DeckId::A,
+            index: 0,
+            action: HotCueAction::Set,
+        });
+        render(&mut e, 10_000);
+
+        // The "downloaded file": same audio, analysed (BPM known), from disk.
+        let mut local = prepare_buffer(
+            AudioBuffer {
+                sample_rate: SR,
+                samples: full.samples.clone(),
+            },
+            7,
+            "t",
+            "a",
+            AnalysisSource::Stored(TrackAnalysis {
+                bpm: Some(124.0),
+                beat_offset_s: 0.1,
+                key: None,
+            }),
+        );
+        local.hot_cues = [None; NUM_HOT_CUES];
+        assert!(h.replace(DeckId::A, local.clone()));
+        let out = render(&mut e, 4800);
+        // Continuous: no skipped or repeated frame across the switch.
+        assert_ramp(&out, 10_000);
+        let snap = e.snapshot();
+        let d = &snap.decks[0];
+        assert!(d.playing);
+        assert_eq!(d.original_bpm, Some(124.0), "grid of the analysed file");
+        assert!((d.duration_s - 4.0).abs() < 1e-9);
+        assert_eq!(d.hot_cues[0], Some(0.0), "cue set while streaming survives");
+        assert_eq!(h.track_meta(DeckId::A).unwrap().bpm, Some(124.0));
+        // The stream buffer is released by the engine (garbage) once the fade is over.
+        render(&mut e, 64);
+        h.collect_garbage();
+        drop(local);
+
+        // A replace for a track that is not on the deck is refused.
+        let mut other = const_track(0.0, 1.0, None);
+        Arc::make_mut(&mut other.meta).track_id = 99;
+        assert!(!h.replace(DeckId::A, other));
+    }
+
+    #[test]
+    fn switch_rescales_position_across_sample_rates() {
+        let (wav, _) = ramp_wav(24_000, 24_000 * 2);
+        let s = open_stream(Arc::new(FakeFetcher::new(wav)), 2.0);
+        s.wait_buffered(1.0, Duration::from_secs(5)).unwrap();
+        let (mut e, h) = Engine::new(SR);
+        h.load_stream(DeckId::A, stream_meta(2.0), s.buffer.clone());
+        play(&h, DeckId::A);
+        render(&mut e, SR as usize / 2); // 0.5 s
+        let before = e.snapshot().decks[0].position_s;
+        let local = prepare_buffer(
+            AudioBuffer {
+                sample_rate: SR,
+                samples: vec![0.0; SR as usize * 4],
+            },
+            7,
+            "t",
+            "a",
+            AnalysisSource::Stored(TrackAnalysis::default()),
+        );
+        assert!(h.replace(DeckId::A, local));
+        render(&mut e, 1);
+        let after = e.snapshot().decks[0].position_s;
+        assert!((after - before).abs() < 2.0 / SR as f64, "{before} → {after}");
     }
 }
