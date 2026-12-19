@@ -23,6 +23,8 @@ futures-util.workspace = true
 # mdns-sd: pure-Rust mDNS/DNS-SD responder, no Avahi/Bonjour system dependency.
 mdns-sd.workspace = true
 opus.workspace = true
+ureq.workspace = true
+rustls.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
