@@ -17,3 +17,16 @@ tracing.workspace = true
 # eframe/egui: immediate-mode, cross-platform (macOS/Windows/Linux) with a small
 # dependency surface. Only the glow (OpenGL) renderer + X11/Wayland backends are enabled.
 eframe.workspace = true
+
+[features]
+# Offline demo scene (synthetic tracks, fake YouTube, pretend iPad) for the screenshot
+# example: `cargo run -p wheelsync-ui --example screenshots --features demo -- reports/ui`.
+demo = []
+
+[dev-dependencies]
+tempfile.workspace = true
+png = "0.18"
+
+[[example]]
+name = "screenshots"
+required-features = ["demo"]

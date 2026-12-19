@@ -1,17 +1,54 @@
-use crate::widgets::{format_time, meter, overview};
-use eframe::egui::{self, Color32, RichText, Ui};
+use crate::icons::{self, Icon};
+use crate::library::{DownloadRow, DownloadState, Row, Sort, SortKey, sort_rows};
+use crate::settings_view::{DeviceLister, SettingsView};
+use crate::theme::{Theme, mix, radius, space};
+use crate::waveform::Ballistics;
+use crate::widgets::{
+    self, Knob, Markers, Pad, VFader, caption, format_duration_ms, format_time, hfader,
+    icon_button, progress_bar, segmented,
+};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect,
+    RichText, Sense, Stroke, Ui, pos2, text::LayoutJob, vec2,
+};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wheelsync_audio::{EngineHandle, EngineSnapshot};
 use wheelsync_core::*;
+use wheelsync_library::tools::Resolution;
 use wheelsync_library::{
-    AnalysisStatus, DownloadEvent, Library, Track, YouTubeBackend, YtSearchResult,
-    fetch_youtube_track,
+    AnalysisStatus, DownloadEvent, FetchError, Library, YouTubeBackend, YtError, YtSearchResult,
+    fetch_youtube_track_cancellable,
 };
-use wheelsync_link::LinkStatusHandle;
 use wheelsync_link::services::load_library_track;
+use wheelsync_link::{LinkStatus, LinkStatusHandle};
+
+/// Audio output as started by the binary.
+#[derive(Debug, Clone)]
+pub struct AudioInfo {
+    /// e.g. "MacBook Pro Speakers, 48000 Hz, 2 ch" or "silent output (no audio device)…".
+    pub status: String,
+    /// Device name, `None` for the silent fallback.
+    pub device: Option<String>,
+    pub sample_rate: u32,
+    /// Buffer the device accepted, `None` = device default.
+    pub buffer_frames: Option<u32>,
+}
+
+impl AudioInfo {
+    /// Silent output (tests, screenshots).
+    pub fn silent(sample_rate: u32) -> Self {
+        AudioInfo {
+            status: format!("silent null output, {sample_rate} Hz"),
+            device: None,
+            sample_rate,
+            buffer_frames: None,
+        }
+    }
+}
 
 /// Everything the UI needs from the rest of the app.
 #[derive(Clone)]
@@ -21,11 +58,15 @@ pub struct UiDeps {
     pub youtube: Arc<dyn YouTubeBackend>,
     pub music_dir: PathBuf,
     pub link: Option<LinkStatusHandle>,
-    /// e.g. "CoreAudio 48000 Hz" or "null output (no audio device)".
-    pub audio_status: String,
+    pub audio: AudioInfo,
     /// Why YouTube search/download can't work (missing programs and where they were
     /// looked for), shown in the YouTube panel.
     pub tools_notice: Option<String>,
+    /// Where yt-dlp/ffmpeg/ffprobe were found at startup (Settings "detected" badges).
+    pub tools: Vec<Resolution>,
+    /// The settings file (`tools.conf` in the data directory).
+    pub settings_file: PathBuf,
+    pub list_audio_devices: DeviceLister,
 }
 
 enum UiEvent {
@@ -41,50 +82,65 @@ enum UiEvent {
 }
 
 enum DownloadUpdate {
-    Progress(f32),
+    Progress { percent: f32, bytes: Option<u64> },
     Converting,
     Done(String),
     Failed(String),
+    Cancelled,
 }
 
-struct DownloadRow {
-    id: u32,
-    label: String,
-    percent: f32,
-    status: String,
-    finished: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Library,
+    YouTube,
 }
 
 /// How often the track list is read again while listed tracks are being analysed.
 const ANALYSIS_REFRESH: Duration = Duration::from_secs(1);
+const TOAST_TTL: Duration = Duration::from_secs(6);
+const MIXER_WIDTH: f32 = 300.0;
+const TOP_BAR_HEIGHT: f32 = 52.0;
+const ROW_HEIGHT: f32 = 32.0;
 
-/// BPM or key column: the value, or why there is none.
-fn analysed_label(value: Option<String>, status: AnalysisStatus) -> String {
-    value.unwrap_or_else(|| {
-        match status {
-            AnalysisStatus::Pending => "analysing…",
-            AnalysisStatus::Done | AnalysisStatus::Failed => "–",
-        }
-        .into()
-    })
+/// Minimum window size: below this the deck controls would overlap.
+pub const MIN_WINDOW: [f32; 2] = [1180.0, 760.0];
+pub const DEFAULT_WINDOW: [f32; 2] = [1440.0, 900.0];
+
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
 }
 
 pub struct WheelsyncApp {
     deps: UiDeps,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
+    theme: Theme,
+    applied_accents: Option<crate::theme::Accents>,
+    settings: SettingsView,
+
+    tab: Tab,
     search: String,
     last_search: Option<String>,
     library_read_at: Instant,
-    tracks: Vec<Track>,
+    rows: Vec<Row>,
     total_tracks: u32,
+    sort: Sort,
+    selected: Option<i64>,
+    focus_youtube: bool,
+
     yt_query: String,
     yt_busy: bool,
+    yt_searched: bool,
     yt_results: Vec<YtSearchResult>,
     yt_error: Option<String>,
     downloads: Vec<DownloadRow>,
     next_download: u32,
-    status_line: String,
+
+    toast: Option<Toast>,
+    loading: [Option<String>; NUM_DECKS],
+
     /// Local copies edited by widgets; refreshed from the engine when not dragging.
     mixer: MixerState,
     pitch: [f32; NUM_DECKS],
@@ -92,35 +148,117 @@ pub struct WheelsyncApp {
     fx_amount: [f32; NUM_DECKS],
     fx_beats: [f32; NUM_DECKS],
     cue_held: [bool; NUM_DECKS],
+    jog_touched: [bool; NUM_DECKS],
+
+    /// Reused every frame (no per-frame waveform allocations).
+    overview_cols: [Vec<WaveBin>; NUM_DECKS],
+    zoom_cols: [Vec<WaveBin>; NUM_DECKS],
+    deck_meters: [Ballistics; NUM_DECKS],
+    master_meters: [Ballistics; 2],
+    last_frame: Option<Instant>,
+
+    last_controller: Option<String>,
+    pin_hidden: Option<String>,
+    link_preview: Option<LinkStatus>,
 }
 
 impl WheelsyncApp {
     pub fn new(cc: &eframe::CreationContext<'_>, deps: UiDeps) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        Self::with_context(&cc.egui_ctx, deps)
+    }
+
+    /// Build the app against any egui context (the window's, or an offscreen one).
+    pub fn with_context(ctx: &egui::Context, deps: UiDeps) -> Self {
         let (tx, rx) = channel();
         let snap = deps.engine.snapshot();
-        WheelsyncApp {
-            deps,
+        let settings = SettingsView::new(deps.settings_file.clone());
+        let mut app = WheelsyncApp {
             tx,
             rx,
+            theme: Theme::default(),
+            applied_accents: None,
+            settings,
+            tab: Tab::Library,
             search: String::new(),
             last_search: None,
             library_read_at: Instant::now(),
-            tracks: vec![],
+            rows: vec![],
             total_tracks: 0,
+            sort: Sort::default(),
+            selected: None,
+            focus_youtube: false,
             yt_query: String::new(),
             yt_busy: false,
+            yt_searched: false,
             yt_results: vec![],
             yt_error: None,
             downloads: vec![],
             next_download: 1,
-            status_line: String::new(),
+            toast: None,
+            loading: [None, None],
             mixer: snap.mixer,
             pitch: [0.0; NUM_DECKS],
             pitch_range: [8; NUM_DECKS],
             fx_amount: [0.5; NUM_DECKS],
             fx_beats: [1.0; NUM_DECKS],
             cue_held: [false; NUM_DECKS],
+            jog_touched: [false; NUM_DECKS],
+            overview_cols: [Vec::new(), Vec::new()],
+            zoom_cols: [Vec::new(), Vec::new()],
+            deck_meters: [Ballistics::default(); NUM_DECKS],
+            master_meters: [Ballistics::default(); 2],
+            last_frame: None,
+            last_controller: None,
+            pin_hidden: None,
+            link_preview: None,
+            deps,
+        };
+        app.apply_theme(ctx);
+        app
+    }
+
+    /// Show a fixed Link status instead of the live one (screenshots and previews).
+    #[doc(hidden)]
+    pub fn preview_link_status(&mut self, status: LinkStatus) {
+        self.link_preview = Some(status);
+    }
+
+    /// Preview helpers for screenshots: put text in the search boxes / open a screen.
+    #[doc(hidden)]
+    pub fn preview_youtube(&mut self, query: &str, results: Vec<YtSearchResult>) {
+        self.tab = Tab::YouTube;
+        self.yt_query = query.into();
+        self.yt_results = results;
+        self.yt_searched = true;
+    }
+
+    #[doc(hidden)]
+    pub fn preview_download(&mut self, label: &str, percent: f32, bytes_per_s: f64) {
+        let id = self.next_download;
+        self.next_download += 1;
+        let mut row = DownloadRow::new(id, label.into());
+        row.state = DownloadState::Downloading;
+        row.percent = percent;
+        row.speed_text = widgets::format_speed(bytes_per_s);
+        self.downloads.push(row);
+    }
+
+    #[doc(hidden)]
+    pub fn preview_settings(&mut self) {
+        self.settings.open();
+    }
+
+    #[doc(hidden)]
+    pub fn preview_select(&mut self, track_id: i64) {
+        self.selected = Some(track_id);
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let accents = self.settings.accents();
+        if self.applied_accents != Some(accents) {
+            self.theme = Theme::new(accents.0, accents.1);
+            self.theme.apply(ctx);
+            self.applied_accents = Some(accents);
         }
     }
 
@@ -128,46 +266,69 @@ impl WheelsyncApp {
         self.deps.engine.control(ev);
     }
 
+    fn notify(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn link_status(&self) -> Option<LinkStatus> {
+        if let Some(s) = &self.link_preview {
+            return Some(s.clone());
+        }
+        self.deps.link.as_ref().map(|l| l.status())
+    }
+
     fn refresh_library(&mut self, force: bool) {
         let analysed_since = self.library_read_at.elapsed() >= ANALYSIS_REFRESH
             && self
-                .tracks
+                .rows
                 .iter()
-                .any(|t| t.analysis_status == AnalysisStatus::Pending);
+                .any(|r| r.track.analysis_status == AnalysisStatus::Pending);
         if !force && !analysed_since && self.last_search.as_deref() == Some(self.search.as_str()) {
             return;
         }
-        match self
+        let result = self
             .deps
             .library
             .lock()
             .unwrap()
-            .search(&self.search, 0, 500)
-        {
+            .search(&self.search, 0, 500);
+        match result {
             Ok((tracks, total)) => {
-                self.tracks = tracks;
+                self.rows = tracks.into_iter().map(Row::new).collect();
+                sort_rows(&mut self.rows, self.sort);
                 self.total_tracks = total;
             }
-            Err(e) => self.status_line = format!("library error: {e}"),
+            Err(e) => self.notify(format!("Library error: {e}"), true),
         }
         self.last_search = Some(self.search.clone());
         self.library_read_at = Instant::now();
     }
 
-    fn load(&mut self, deck: DeckId, track: &Track) {
+    fn load(&mut self, deck: DeckId, track_id: i64, title: &str) {
         let (engine, library, tx) = (
             self.deps.engine.clone(),
             self.deps.library.clone(),
             self.tx.clone(),
         );
-        let id = track.id as u64;
-        self.status_line = format!("loading '{}' on deck {deck}…", track.title);
+        self.loading[deck.index()] = Some(title.to_owned());
         std::thread::spawn(move || {
-            let result = load_library_track(&engine, &library, deck, id)
+            let result = load_library_track(&engine, &library, deck, track_id as u64)
                 .map(|m| m.title.clone())
                 .map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::Loaded { deck, result });
         });
+    }
+
+    /// Deck for a double-clicked track: the first one that isn't playing (A first).
+    fn free_deck(snap: &EngineSnapshot) -> DeckId {
+        DeckId::ALL
+            .into_iter()
+            .find(|d| !snap.decks[d.index()].playing)
+            .unwrap_or(DeckId::A)
     }
 
     fn yt_search(&mut self, ctx: &egui::Context) {
@@ -178,6 +339,7 @@ impl WheelsyncApp {
             ctx.clone(),
         );
         self.yt_busy = true;
+        self.yt_searched = true;
         self.yt_error = None;
         std::thread::spawn(move || {
             let r = yt.search(&q, 15).map_err(|e| e.to_string());
@@ -189,13 +351,9 @@ impl WheelsyncApp {
     fn start_download(&mut self, url: String, label: String, ctx: &egui::Context) {
         let id = self.next_download;
         self.next_download += 1;
-        self.downloads.push(DownloadRow {
-            id,
-            label,
-            percent: 0.0,
-            status: "starting".into(),
-            finished: false,
-        });
+        let row = DownloadRow::new(id, label);
+        let cancel = row.cancel.clone();
+        self.downloads.push(row);
         let (yt, lib, dir, tx, ctx) = (
             self.deps.youtube.clone(),
             self.deps.library.clone(),
@@ -209,11 +367,31 @@ impl WheelsyncApp {
                 ctx.request_repaint();
             };
             let mut on_progress = |ev: DownloadEvent| match ev {
-                DownloadEvent::Progress { percent, .. } => send(DownloadUpdate::Progress(percent)),
+                DownloadEvent::Progress {
+                    percent,
+                    downloaded_bytes,
+                    ..
+                } => send(DownloadUpdate::Progress {
+                    percent,
+                    bytes: downloaded_bytes,
+                }),
                 DownloadEvent::Converting => send(DownloadUpdate::Converting),
             };
-            match fetch_youtube_track(yt.as_ref(), &lib, &url, &dir, &mut on_progress) {
-                Ok(t) => send(DownloadUpdate::Done(format!("{} – {}", t.artist, t.title))),
+            let r = fetch_youtube_track_cancellable(
+                yt.as_ref(),
+                &lib,
+                &url,
+                &dir,
+                &mut on_progress,
+                &cancel,
+            );
+            match r {
+                Ok(t) => send(DownloadUpdate::Done(if t.artist.is_empty() {
+                    t.title
+                } else {
+                    format!("{} – {}", t.artist, t.title)
+                })),
+                Err(FetchError::YouTube(YtError::Cancelled)) => send(DownloadUpdate::Cancelled),
                 Err(e) => send(DownloadUpdate::Failed(e.to_string())),
             }
         });
@@ -233,21 +411,25 @@ impl WheelsyncApp {
                     let mut refresh = false;
                     if let Some(row) = self.downloads.iter_mut().find(|d| d.id == id) {
                         match update {
-                            DownloadUpdate::Progress(p) => {
-                                row.percent = p;
-                                row.status = format!("{p:.0}%");
+                            DownloadUpdate::Progress { percent, bytes } => {
+                                row.state = DownloadState::Downloading;
+                                row.percent = percent;
+                                if let Some(b) = bytes {
+                                    row.speed.update(Instant::now(), b);
+                                    row.speed_text = row.speed.text();
+                                }
                             }
-                            DownloadUpdate::Converting => row.status = "extracting audio…".into(),
+                            DownloadUpdate::Converting => row.state = DownloadState::Converting,
                             DownloadUpdate::Done(t) => {
                                 row.percent = 100.0;
-                                row.status = format!("added: {t}");
-                                row.finished = true;
+                                row.state = DownloadState::Done(t);
                                 refresh = true;
                             }
-                            DownloadUpdate::Failed(e) => {
-                                row.status = format!("failed: {e}");
-                                row.finished = true;
-                            }
+                            DownloadUpdate::Failed(e) => row.state = DownloadState::Failed(e),
+                            DownloadUpdate::Cancelled => row.state = DownloadState::Cancelled,
+                        }
+                        if row.state.finished() {
+                            row.finished_at = Some(Instant::now());
                         }
                     }
                     if refresh {
@@ -255,10 +437,11 @@ impl WheelsyncApp {
                     }
                 }
                 UiEvent::Loaded { deck, result } => {
-                    self.status_line = match result {
-                        Ok(t) => format!("deck {deck}: loaded '{t}'"),
-                        Err(e) => format!("deck {deck}: {e}"),
-                    };
+                    self.loading[deck.index()] = None;
+                    match result {
+                        Ok(_) => {}
+                        Err(e) => self.notify(format!("Deck {deck}: {e}"), true),
+                    }
                     self.refresh_library(true); // BPM may have been analysed
                 }
             }
@@ -277,258 +460,654 @@ impl WheelsyncApp {
         }
     }
 
-    // ---------------------------------------------------------------- panels
+    fn update_meters(&mut self, snap: &EngineSnapshot) {
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map_or(0.033, |t| now.saturating_duration_since(t).as_secs_f32());
+        self.last_frame = Some(now);
+        for d in DeckId::ALL {
+            self.deck_meters[d.index()].update(snap.meters.deck[d.index()], dt);
+        }
+        self.master_meters[0].update(snap.meters.master_l, dt);
+        self.master_meters[1].update(snap.meters.master_r, dt);
+    }
 
-    fn status_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Wheelsync").strong());
-            ui.separator();
-            ui.label(format!("Audio: {}", self.deps.audio_status));
-            ui.separator();
-            match &self.deps.link {
-                None => {
-                    ui.label("Link: disabled");
+    // ================================================================ frame
+
+    /// Draw one frame into `ui` (the whole window).
+    pub fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+        self.drain_events();
+        let snap = self.deps.engine.snapshot();
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        self.sync_from_engine(&snap, dragging);
+        self.update_meters(&snap);
+        self.refresh_library(false);
+        let now = Instant::now();
+        self.downloads.retain(|d| d.visible(now));
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.at.elapsed() > TOAST_TTL * if t.error { 2 } else { 1 })
+        {
+            self.toast = None;
+        }
+        let theme = self.theme;
+        let p = theme.p;
+        let link = self.link_status();
+
+        egui::Panel::top("topbar")
+            .exact_size(TOP_BAR_HEIGHT)
+            .frame(
+                Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(Margin::symmetric(space::L as i8, 0))
+                    .stroke(Stroke::new(1.0, p.border)),
+            )
+            .show(ui, |ui| self.top_bar(ui, link.as_ref()));
+        egui::Panel::bottom("library")
+            .resizable(true)
+            .default_size(300.0)
+            .size_range(190.0..=640.0)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: space::M as i8,
+                right: space::M as i8,
+                top: 0,
+                bottom: space::M as i8,
+            }))
+            .show(ui, |ui| {
+                card(&theme).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.library_panel(ui, &ctx, &snap);
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(space::M))
+            .show(ui, |ui| self.decks_and_mixer(ui, &snap));
+
+        let out = self.settings.show(
+            &ctx,
+            &theme,
+            &self.deps.tools,
+            &self.deps.audio,
+            &self.deps.list_audio_devices,
+        );
+        if out.theme_changed {
+            self.apply_theme(&ctx);
+        }
+        self.pairing_dialog(&ctx, link.as_ref());
+        // Playheads, platters and meters move continuously while anything plays; idle, a
+        // slower tick still catches iPad-driven changes and download progress.
+        let busy = snap.decks.iter().any(|d| d.playing) || dragging;
+        ctx.request_repaint_after(Duration::from_millis(if busy { 16 } else { 50 }));
+    }
+
+    // ================================================================ top bar
+
+    fn top_bar(&mut self, ui: &mut Ui, link: Option<&LinkStatus>) {
+        let theme = self.theme;
+        let p = theme.p;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
+            // Wordmark: two deck-coloured bars and the name.
+            let (r, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
+            ui.painter().rect_filled(
+                Rect::from_min_size(r.min, vec2(5.0, 18.0)),
+                CornerRadius::same(2),
+                theme.deck_a,
+            );
+            ui.painter().rect_filled(
+                Rect::from_min_size(r.min + vec2(8.0, 4.0), vec2(5.0, 14.0)),
+                CornerRadius::same(2),
+                theme.deck_b,
+            );
+            ui.label(
+                RichText::new("WHEELSYNC")
+                    .font(Theme::strong(14.0))
+                    .color(p.text)
+                    .extra_letter_spacing(2.0),
+            );
+            divider(ui, &theme);
+            self.connection_status(ui, link);
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                if icon_button(ui, &theme, Icon::Settings, 32.0)
+                    .on_hover_text("Settings")
+                    .clicked()
+                {
+                    self.settings.open();
                 }
-                Some(link) => {
-                    let st = link.status();
-                    let addr = st.local_addr.map_or("-".into(), |a| a.to_string());
-                    ui.label(format!(
-                        "Link: ws://{addr}  mDNS {}",
-                        if st.mdns_active { "on" } else { "off" }
-                    ));
-                    let label = match st.active_device() {
-                        Some(name) => RichText::new(format!("● {name} in control"))
-                            .color(Color32::LIGHT_GREEN),
-                        None => RichText::new("no iPad in control").color(Color32::GRAY),
-                    };
-                    ui.label(label);
-                    let viewers = st.viewers();
-                    if !viewers.is_empty() {
-                        let text = format!("viewing: {}", viewers.join(", "));
-                        ui.label(RichText::new(text).color(Color32::GRAY));
-                    }
-                    if let Some(pin) = st.pin_to_display {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("Pairing PIN: {pin}"))
-                                .size(20.0)
-                                .strong()
-                                .color(Color32::YELLOW),
-                        );
-                    }
+                divider(ui, &theme);
+                let audio_ok = self.deps.audio.device.is_some();
+                let audio_text = self
+                    .deps
+                    .audio
+                    .device
+                    .clone()
+                    .unwrap_or_else(|| "No audio device (silent)".into());
+                ui.label(RichText::new(audio_text).size(12.0).color(if audio_ok {
+                    p.text_dim
+                } else {
+                    p.warning
+                }))
+                .on_hover_text(&self.deps.audio.status);
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                icons::paint(
+                    ui.painter(),
+                    r,
+                    Icon::Speaker,
+                    if audio_ok { p.text_dim } else { p.warning },
+                );
+                if self.settings.restart_pending() {
+                    divider(ui, &theme);
+                    ui.label(
+                        RichText::new("Restart to apply new settings")
+                            .size(12.0)
+                            .color(p.warning),
+                    );
                 }
-            }
-            if !self.status_line.is_empty() {
-                ui.separator();
-                ui.label(RichText::new(&self.status_line).italics());
-            }
+                if let Some(t) = &self.toast {
+                    divider(ui, &theme);
+                    let col = if t.error { p.danger } else { p.text_dim };
+                    let galley = ui.painter().layout(
+                        t.text.clone(),
+                        Theme::body(12.0),
+                        col,
+                        ui.available_width().min(420.0),
+                    );
+                    ui.add(egui::Label::new(galley).truncate());
+                }
+            });
         });
     }
 
-    fn library_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.heading("Library");
-        ui.horizontal(|ui| {
-            ui.label("Search");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("title or artist")
-                    .desired_width(f32::INFINITY),
-            );
-        });
-        self.refresh_library(false);
-        ui.label(RichText::new(format!("{} tracks", self.total_tracks)).small());
-        let mut to_load = None;
-        egui::ScrollArea::vertical()
-            .id_salt("library")
-            .max_height(ui.available_height() * 0.5)
-            .show(ui, |ui| {
-                egui::Grid::new("tracks")
-                    .striped(true)
-                    .num_columns(6)
-                    .show(ui, |ui| {
-                        ui.strong("Title");
-                        ui.strong("Artist");
-                        ui.strong("BPM");
-                        ui.strong("Key");
-                        ui.strong("Time");
-                        ui.strong("Load");
-                        ui.end_row();
-                        for t in &self.tracks {
-                            ui.label(&t.title);
-                            ui.label(&t.artist);
-                            let bpm = t.bpm.map(|b| format!("{b:.1}"));
-                            ui.label(analysed_label(bpm, t.analysis_status));
-                            let key = t.key.map(|k| k.camelot());
-                            ui.label(analysed_label(key, t.analysis_status));
-                            ui.label(format_time(t.duration_ms as f64 / 1000.0));
-                            ui.horizontal(|ui| {
-                                for d in DeckId::ALL {
-                                    if ui.small_button(d.to_string()).clicked() {
-                                        to_load = Some((d, t.clone()));
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-            });
-        if let Some((d, t)) = to_load {
-            self.load(d, &t);
+    fn connection_status(&mut self, ui: &mut Ui, link: Option<&LinkStatus>) {
+        let theme = self.theme;
+        let p = theme.p;
+        let Some(st) = link else {
+            status_dot(ui, p.text_faint);
+            ui.label(RichText::new("iPad link off").color(p.text_dim));
+            return;
+        };
+        let active = st.active_device().map(str::to_owned);
+        if let Some(name) = &active {
+            self.last_controller = Some(name.clone());
         }
-
-        ui.separator();
-        ui.heading("YouTube");
-        if let Some(n) = &self.deps.tools_notice {
-            ui.colored_label(Color32::LIGHT_RED, n);
-            ui.hyperlink_to(
-                "How to fix this (README: Troubleshooting)",
-                wheelsync_library::tools::TROUBLESHOOTING_URL,
-            );
-        }
-        let mut do_search = false;
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.yt_query)
-                    .hint_text("search or paste a URL")
-                    .desired_width(220.0),
-            );
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                do_search = true;
+        let addr = st.local_addr.map(|a| a.to_string()).unwrap_or_default();
+        match (&active, &st.pin_to_display, &self.last_controller) {
+            (Some(name), _, _) => {
+                status_dot(ui, p.success);
+                ui.label(RichText::new(name).font(Theme::strong(13.0)).color(p.text));
+                ui.label(RichText::new("in control").size(12.0).color(p.text_dim));
             }
-            if ui
-                .add_enabled(!self.yt_busy, egui::Button::new("Search"))
-                .clicked()
-            {
-                do_search = true;
+            (None, Some(pin), _) => {
+                status_dot(ui, p.warning);
+                if ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("Pairing — PIN {pin}"))
+                                .font(Theme::strong(13.0))
+                                .color(p.warning),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.pin_hidden = None;
+                }
             }
-            let is_url = wheelsync_library::youtube::parse_video_id(&self.yt_query).is_some();
-            if ui
-                .add_enabled(is_url, egui::Button::new("Download from YouTube"))
-                .clicked()
-            {
-                let url = self.yt_query.clone();
-                self.start_download(url.clone(), url, ctx);
+            (None, None, Some(last)) => {
+                status_dot(ui, p.warning);
+                ui.label(
+                    RichText::new(format!("Waiting for {last} to reconnect…")).color(p.text_dim),
+                );
             }
-        });
-        if do_search && !self.yt_query.trim().is_empty() {
-            self.yt_search(ctx);
-        }
-        if self.yt_busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("searching…");
-            });
-        }
-        if let Some(e) = &self.yt_error {
-            ui.colored_label(Color32::LIGHT_RED, e);
-            if e.contains(wheelsync_library::tools::TROUBLESHOOTING_URL) {
-                ui.hyperlink_to(
-                    "Open the troubleshooting guide",
-                    wheelsync_library::tools::TROUBLESHOOTING_URL,
+            (None, None, None) => {
+                status_dot(ui, p.text_faint);
+                ui.label(RichText::new("No iPad connected").color(p.text_dim));
+                ui.label(
+                    RichText::new("Open Wheelsync on the iPad, same Wi-Fi")
+                        .size(12.0)
+                        .color(p.text_faint),
                 );
             }
         }
-        let mut dl = None;
-        egui::ScrollArea::vertical()
-            .id_salt("yt")
-            .max_height(160.0)
-            .show(ui, |ui| {
-                for r in &self.yt_results {
-                    ui.horizontal(|ui| {
-                        if ui.small_button("⬇ Download").clicked() {
-                            dl = Some((r.url.clone(), r.title.clone()));
-                        }
-                        let dur = r
-                            .duration_s
-                            .map_or(String::new(), |d| format!(" ({})", format_time(d as f64)));
-                        ui.label(format!("{} — {}{dur}", r.title, r.uploader));
-                    });
-                }
-            });
-        if let Some((url, title)) = dl {
-            self.start_download(url, title, ctx);
+        let viewers = st.viewers();
+        if !viewers.is_empty() {
+            ui.label(
+                RichText::new(format!("+{} viewing", viewers.len()))
+                    .size(12.0)
+                    .color(p.text_faint),
+            )
+            .on_hover_text(viewers.join(", "));
         }
-        for d in self.downloads.iter().rev().take(6) {
-            ui.horizontal(|ui| {
-                if d.finished {
-                    ui.label(&d.status);
-                } else {
-                    ui.add(
-                        egui::ProgressBar::new(d.percent / 100.0)
-                            .desired_width(120.0)
-                            .text(&d.status),
+        let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        icons::paint(ui.painter(), r, Icon::Link, p.text_faint);
+        resp.on_hover_text(format!(
+            "Link server ws://{addr} · mDNS {}\nLatency isn't measured by the desktop yet.",
+            if st.mdns_active { "on" } else { "off" }
+        ));
+    }
+
+    fn pairing_dialog(&mut self, ctx: &egui::Context, link: Option<&LinkStatus>) {
+        let Some(pin) = link.and_then(|s| s.pin_to_display.clone()) else {
+            self.pin_hidden = None;
+            return;
+        };
+        if self.pin_hidden.as_deref() == Some(pin.as_str()) || self.settings.open {
+            return;
+        }
+        let theme = self.theme;
+        let p = theme.p;
+        let device = link
+            .and_then(|s| s.clients.iter().find(|c| !c.paired))
+            .map(|c| c.device_name.clone());
+        let frame = Frame::new()
+            .fill(p.raised)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(radius::LARGE))
+            .inner_margin(space::XL);
+        let resp = egui::Modal::new(Id::unique("pairing"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(150))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Pair your iPad")
+                            .font(Theme::strong(20.0))
+                            .color(p.text),
                     );
-                }
-                ui.label(RichText::new(&d.label).small());
+                    ui.add_space(space::XS);
+                    let who = device.as_deref().unwrap_or("The iPad");
+                    ui.label(
+                        RichText::new(format!("{who} wants to connect. Enter this PIN on it:"))
+                            .color(p.text_dim),
+                    );
+                    ui.add_space(space::L);
+                    let digits: Vec<char> = pin.chars().collect();
+                    let w = 52.0;
+                    let total = digits.len() as f32 * (w + space::S) - space::S;
+                    let (rect, _) = ui.allocate_exact_size(vec2(total, 64.0), Sense::hover());
+                    for (i, ch) in digits.iter().enumerate() {
+                        let r = Rect::from_min_size(
+                            pos2(rect.left() + i as f32 * (w + space::S), rect.top()),
+                            vec2(w, 64.0),
+                        );
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(radius::MEDIUM), p.well);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(radius::MEDIUM),
+                            Stroke::new(1.0, p.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            ch,
+                            Theme::mono(34.0),
+                            p.text,
+                        );
+                    }
+                    ui.add_space(space::L);
+                    ui.label(
+                        RichText::new("The PIN is only needed the first time.")
+                            .small()
+                            .color(p.text_faint),
+                    );
+                    ui.add_space(space::M);
+                    ui.add(Pad::new(&theme, "Hide").size(96.0, 32.0)).clicked()
+                })
+                .inner
             });
+        if resp.inner || resp.should_close() {
+            self.pin_hidden = Some(pin);
         }
     }
 
+    // ================================================================ decks + mixer
+
+    fn decks_and_mixer(&mut self, ui: &mut Ui, snap: &EngineSnapshot) {
+        let avail = ui.available_size();
+        let gap = space::M;
+        let deck_w = ((avail.x - MIXER_WIDTH - 2.0 * gap) / 2.0).max(360.0);
+        let h = avail.y;
+        let theme = self.theme;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (i, slot) in [Some(DeckId::A), None, Some(DeckId::B)]
+                .into_iter()
+                .enumerate()
+            {
+                let w = if slot.is_some() { deck_w } else { MIXER_WIDTH };
+                let _ = i;
+                ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+                    card(&theme).show(ui, |ui| {
+                        let inner =
+                            vec2(w, h) - vec2(2.0 * space::M, 2.0 * space::M) - vec2(2.0, 2.0);
+                        ui.set_min_size(inner);
+                        ui.set_max_size(inner);
+                        match slot {
+                            Some(d) => self.deck_panel(ui, d, &snap.decks[d.index()]),
+                            None => self.mixer_panel(ui),
+                        }
+                    });
+                });
+            }
+        });
+    }
+
     fn deck_panel(&mut self, ui: &mut Ui, deck: DeckId, s: &DeckState) {
+        let theme = self.theme;
+        let p = theme.p;
         let i = deck.index();
+        let accent = theme.deck(deck);
+        let loaded = s.track_id.is_some();
         let meta = self
             .deps
             .engine
             .track_meta(deck)
             .filter(|m| Some(m.track_id) == s.track_id);
+        ui.spacing_mut().item_spacing = vec2(space::S, space::S);
+
+        // ---- header
         ui.horizontal(|ui| {
-            ui.heading(format!("Deck {deck}"));
-            if let Some(m) = &meta {
-                ui.label(RichText::new(format!("{} — {}", m.artist, m.title)).strong());
-            } else {
-                ui.label(RichText::new("empty").color(Color32::GRAY));
-            }
+            let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(radius::MEDIUM), accent);
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                deck.to_string(),
+                Theme::strong(18.0),
+                theme.on_accent(),
+            );
+            let right_w = 210.0;
+            let title_w = (ui.available_width() - right_w).max(60.0);
+            ui.allocate_ui_with_layout(vec2(title_w, 36.0), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (title, artist) = match (&self.loading[i], &meta) {
+                    (Some(t), _) => (format!("Loading {t}…"), String::new()),
+                    (None, Some(m)) => (m.title.clone(), m.artist.clone()),
+                    (None, None) => (
+                        "No track loaded".into(),
+                        "Pick a track below and press ".to_owned() + &deck.to_string(),
+                    ),
+                };
+                let title_col = if loaded || self.loading[i].is_some() {
+                    p.text
+                } else {
+                    p.text_dim
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(Theme::strong(15.0))
+                            .color(title_col),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(artist).size(12.0).color(p.text_dim)).truncate(),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::L;
+                readout(
+                    ui,
+                    &theme,
+                    &s.effective_bpm().map_or("–".into(), |b| format!("{b:.1}")),
+                    &s.key
+                        .map_or("BPM".into(), |k| format!("BPM · {}", k.camelot())),
+                    loaded,
+                );
+                let remaining = (s.duration_s - s.position_s).max(0.0);
+                readout(
+                    ui,
+                    &theme,
+                    &format_time(s.position_s),
+                    &format!("-{}", format_time(remaining)),
+                    loaded,
+                );
+            });
         });
-        ui.horizontal(|ui| {
-            ui.monospace(format!(
-                "{} / {}",
-                format_time(s.position_s),
-                format_time(s.duration_s)
-            ));
-            ui.separator();
-            let bpm = s
-                .effective_bpm()
-                .map_or("--.-".into(), |b| format!("{b:.2}"));
-            ui.monospace(format!("BPM {bpm}"));
-            ui.monospace(format!("{:+.2}%", (s.tempo_ratio - 1.0) * 100.0));
-            if let Some(k) = s.key {
-                ui.monospace(k.camelot());
-            }
-            if s.sync_enabled {
-                ui.colored_label(Color32::LIGHT_BLUE, "SYNC");
-            }
-        });
-        let dur = s.duration_s.max(1e-9);
-        let bins = meta
+
+        // ---- waveforms
+        let markers = Markers {
+            cue_s: loaded.then_some(s.cue_point_s),
+            hot_cues: &s.hot_cues,
+            loop_s: match (s.loop_in_s, s.loop_out_s) {
+                (Some(a), Some(b)) if s.loop_active => Some((a, b)),
+                _ => None,
+            },
+        };
+        let (detail, spb, sr) = meta
+            .as_ref()
+            .map(|m| {
+                (
+                    m.detail.bins.as_slice(),
+                    m.detail.samples_per_bin,
+                    m.sample_rate,
+                )
+            })
+            .unwrap_or((&[], 1, 1));
+        widgets::zoomed(
+            ui,
+            &theme,
+            accent,
+            detail,
+            spb,
+            sr,
+            &mut self.zoom_cols[i],
+            s.position_s,
+            (s.original_bpm, s.beat_offset_s),
+            &markers,
+            72.0,
+        );
+        let overview_bins = meta
             .as_ref()
             .map(|m| m.overview.bins.as_slice())
             .unwrap_or(&[]);
-        let hot: Vec<f64> = s.hot_cues.iter().flatten().map(|c| c / dur).collect();
-        let lr = match (s.loop_in_s, s.loop_out_s) {
-            (Some(a), Some(b)) if s.loop_active => Some((a / dur, b / dur)),
-            _ => None,
-        };
-        if let Some(f) = overview(
+        if let Some(f) = widgets::overview(
             ui,
-            bins,
-            s.position_s / dur,
-            Some(s.cue_point_s / dur),
-            &hot,
-            lr,
-            56.0,
-        ) && s.track_id.is_some()
+            &theme,
+            accent,
+            overview_bins,
+            &mut self.overview_cols[i],
+            s.duration_s,
+            s.position_s,
+            &markers,
+            30.0,
+        ) && loaded
         {
             self.control(ControlEvent::Seek {
                 deck,
-                position_s: f * dur,
+                position_s: f * s.duration_s,
             });
         }
 
+        // ---- middle: pitch | platter | controls (mirrored on deck B)
+        let fx_h = 64.0;
+        let mid_h = (ui.available_height() - fx_h - space::S).max(180.0);
+        let pitch_w = 56.0;
+        let full_w = ui.available_width();
+        let ctrl_w = (full_w * 0.42).clamp(200.0, 270.0);
+        let platter_d = (full_w - pitch_w - ctrl_w - 2.0 * space::M)
+            .min(mid_h)
+            .max(120.0);
+        ui.allocate_ui_with_layout(
+            vec2(full_w, mid_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = space::M;
+                let order: [u8; 3] = if deck == DeckId::A {
+                    [0, 1, 2]
+                } else {
+                    [2, 1, 0]
+                };
+                for part in order {
+                    match part {
+                        0 => {
+                            ui.allocate_ui_with_layout(
+                                vec2(pitch_w, mid_h),
+                                Layout::top_down(Align::Center),
+                                |ui| self.pitch_column(ui, deck, s, mid_h),
+                            );
+                        }
+                        1 => {
+                            let free = ui.available_width()
+                                - if deck == DeckId::A {
+                                    ctrl_w + space::M
+                                } else {
+                                    pitch_w + space::M
+                                };
+                            let pad = ((free - platter_d) / 2.0).max(0.0);
+                            ui.add_space(pad);
+                            self.platter(ui, deck, s, platter_d);
+                            ui.add_space(pad);
+                        }
+                        _ => {
+                            ui.allocate_ui_with_layout(
+                                vec2(ctrl_w, mid_h),
+                                Layout::top_down(Align::Min),
+                                |ui| self.deck_controls(ui, deck, s, ctrl_w),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+
+        // ---- FX
+        ui.add_space(space::XS);
+        self.fx_row(ui, deck, s);
+        let _ = (p, accent);
+    }
+
+    fn platter(&mut self, ui: &mut Ui, deck: DeckId, s: &DeckState, d: f32) {
+        let theme = self.theme;
+        let i = deck.index();
+        let loaded = s.track_id.is_some();
+        let tempo = format!("{:+.1}%", (s.tempo_ratio - 1.0) * 100.0);
+        let bpm = s.effective_bpm().map_or("–".into(), |b| format!("{b:.1}"));
+        let progress = if s.duration_s > 0.0 {
+            (s.position_s / s.duration_s) as f32
+        } else {
+            0.0
+        };
+        let input = widgets::platter(
+            ui,
+            &theme,
+            theme.deck(deck),
+            d,
+            s.position_s,
+            progress,
+            loaded,
+            s.playing,
+            (&bpm, &tempo),
+        );
+        if !loaded {
+            return;
+        }
+        if input.touched && !input.on_ring {
+            self.jog_touched[i] = true;
+            self.control(ControlEvent::JogTouch {
+                deck,
+                touched: true,
+            });
+        }
+        if input.delta_turns != 0.0 {
+            let mode = if self.jog_touched[i] {
+                JogMode::Scratch
+            } else {
+                JogMode::Bend
+            };
+            self.control(ControlEvent::Jog {
+                deck,
+                mode,
+                delta_revs: input.delta_turns,
+            });
+        }
+        if input.released && self.jog_touched[i] {
+            self.jog_touched[i] = false;
+            self.control(ControlEvent::JogTouch {
+                deck,
+                touched: false,
+            });
+        }
+    }
+
+    fn pitch_column(&mut self, ui: &mut Ui, deck: DeckId, s: &DeckState, h: f32) {
+        let theme = self.theme;
+        let p = theme.p;
+        let i = deck.index();
+        ui.spacing_mut().item_spacing.y = space::XS;
+        caption(ui, &theme, "PITCH");
+        ui.label(
+            RichText::new(format!("{:+.2}", (s.tempo_ratio - 1.0) * 100.0))
+                .font(Theme::mono(11.0))
+                .color(if (s.tempo_ratio - 1.0).abs() > 1e-4 {
+                    p.text
+                } else {
+                    p.text_dim
+                }),
+        );
+        let fader_h = (h - 84.0).max(80.0);
+        let r = ui.add(
+            VFader::new(&theme, &mut self.pitch[i], -1.0..=1.0, 0.0)
+                .reversed(true)
+                .centre_detent(true)
+                .ticks(17)
+                .accent(theme.deck(deck))
+                .size(48.0, fader_h),
+        );
+        let r = r.on_hover_text("up = slower · double-click to reset");
+        let mut range = self.pitch_range[i];
+        egui::ComboBox::from_id_salt(("range", i))
+            .width(48.0)
+            .selected_text(RichText::new(format!("±{range}")).size(11.0))
+            .show_ui(ui, |ui| {
+                for r in [8u8, 16, 50] {
+                    ui.selectable_value(&mut range, r, format!("±{r}%"));
+                }
+            });
+        if r.changed() || range != self.pitch_range[i] {
+            self.pitch_range[i] = range;
+            self.control(ControlEvent::Pitch {
+                deck,
+                position: self.pitch[i],
+                range_pct: range,
+            });
+        }
+    }
+
+    fn deck_controls(&mut self, ui: &mut Ui, deck: DeckId, s: &DeckState, w: f32) {
+        let theme = self.theme;
+        let p = theme.p;
+        let i = deck.index();
+        let accent = theme.deck(deck);
+        let loaded = s.track_id.is_some();
+        let g = space::XS + 2.0;
+        ui.spacing_mut().item_spacing = vec2(g, g);
+
+        // Transport.
         ui.horizontal(|ui| {
+            let half = (w - g) / 2.0;
             let cue = ui.add(
-                egui::Button::new(RichText::new("CUE").strong()).min_size(egui::vec2(56.0, 32.0)),
+                Pad::new(&theme, "CUE")
+                    .size(half, 44.0)
+                    .font_size(14.0)
+                    .accent(p.warning)
+                    .on(self.cue_held[i])
+                    .enabled(loaded),
             );
-            let down = cue.is_pointer_button_down_on();
+            let down = loaded && cue.is_pointer_button_down_on();
             if down != self.cue_held[i] {
                 self.cue_held[i] = down;
                 let action = if down {
@@ -538,12 +1117,15 @@ impl WheelsyncApp {
                 };
                 self.control(ControlEvent::Transport { deck, action });
             }
-            let play_label = if s.playing { "⏸ PAUSE" } else { "▶ PLAY" };
+            let play = Pad::icon(&theme, if s.playing { Icon::Pause } else { Icon::Play })
+                .size(half, 44.0)
+                .accent(accent)
+                .on(s.playing)
+                .solid(true)
+                .enabled(loaded);
             if ui
-                .add(
-                    egui::Button::new(RichText::new(play_label).strong())
-                        .min_size(egui::vec2(80.0, 32.0)),
-                )
+                .add(play)
+                .on_hover_text(if s.playing { "Pause" } else { "Play" })
                 .clicked()
             {
                 self.control(ControlEvent::Transport {
@@ -551,308 +1133,1321 @@ impl WheelsyncApp {
                     action: TransportAction::TogglePlay,
                 });
             }
-            if ui.button("SYNC").clicked() {
+        });
+        ui.horizontal(|ui| {
+            let half = (w - g) / 2.0;
+            if ui
+                .add(Pad::new(&theme, "SYNC").size(half, 28.0).enabled(loaded))
+                .on_hover_text("Match tempo and phase to the other deck once")
+                .clicked()
+            {
                 self.control(ControlEvent::Sync {
                     deck,
                     action: SyncAction::BeatMatchOnce,
                 });
             }
-            let mut lock = s.sync_enabled;
-            if ui.toggle_value(&mut lock, "LOCK").changed() {
-                let action = if lock {
-                    SyncAction::Enable
-                } else {
+            if ui
+                .add(
+                    Pad::new(&theme, "LOCK")
+                        .size(half, 28.0)
+                        .accent(accent)
+                        .on(s.sync_enabled)
+                        .enabled(loaded),
+                )
+                .on_hover_text("Keep following the other deck's tempo")
+                .clicked()
+            {
+                let action = if s.sync_enabled {
                     SyncAction::Disable
+                } else {
+                    SyncAction::Enable
                 };
                 self.control(ControlEvent::Sync { deck, action });
             }
-            ui.separator();
-            ui.label("Pitch");
-            let r = ui.add(egui::Slider::new(&mut self.pitch[i], -1.0..=1.0).show_value(false));
-            if r.double_clicked() {
-                self.pitch[i] = 0.0;
-            }
-            let mut range = self.pitch_range[i];
-            egui::ComboBox::from_id_salt(("range", i))
-                .width(60.0)
-                .selected_text(format!("±{range}%"))
-                .show_ui(ui, |ui| {
-                    for r in [8u8, 16, 50] {
-                        ui.selectable_value(&mut range, r, format!("±{r}%"));
+        });
+
+        ui.add_space(2.0);
+        caption(ui, &theme, "HOT CUES");
+        let pad_w = (w - 3.0 * g) / 4.0;
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                for n in row * 4..row * 4 + 4 {
+                    let set = s.hot_cues.get(n).copied().flatten().is_some();
+                    let label = (n + 1).to_string();
+                    let r = ui
+                        .add(
+                            Pad::new(&theme, &label)
+                                .size(pad_w, 28.0)
+                                .accent(accent)
+                                .on(set)
+                                .enabled(loaded),
+                        )
+                        .on_hover_text(if set {
+                            "click: jump · right-click: clear"
+                        } else {
+                            "click: set a hot cue here"
+                        });
+                    if r.clicked() {
+                        self.control(ControlEvent::HotCue {
+                            deck,
+                            index: n as u8,
+                            action: HotCueAction::Jump,
+                        });
                     }
-                });
-            if r.changed() || r.double_clicked() || range != self.pitch_range[i] {
-                self.pitch_range[i] = range;
-                self.control(ControlEvent::Pitch {
-                    deck,
-                    position: self.pitch[i],
-                    range_pct: range,
-                });
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Hot cues");
-            for (n, c) in s.hot_cues.iter().enumerate() {
-                let txt = RichText::new(format!("{}", n + 1)).color(if c.is_some() {
-                    Color32::LIGHT_BLUE
-                } else {
-                    Color32::GRAY
-                });
-                let r = ui
-                    .add(egui::Button::new(txt).min_size(egui::vec2(26.0, 22.0)))
-                    .on_hover_text("click: jump (or set if empty) · right-click: clear");
-                if r.clicked() {
-                    self.control(ControlEvent::HotCue {
-                        deck,
-                        index: n as u8,
-                        action: HotCueAction::Jump,
-                    });
-                }
-                if r.secondary_clicked() {
-                    self.control(ControlEvent::HotCue {
-                        deck,
-                        index: n as u8,
-                        action: HotCueAction::Clear,
-                    });
-                }
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Loop");
-            let loop_btn = |ui: &mut Ui, label: &str| ui.small_button(label).clicked();
-            for (label, action) in [
-                ("IN", LoopAction::LoopIn),
-                ("OUT", LoopAction::LoopOut),
-                ("EXIT", LoopAction::Exit),
-                ("RELOOP", LoopAction::Reloop),
-                ("½", LoopAction::Halve),
-                ("×2", LoopAction::Double),
-            ] {
-                if loop_btn(ui, label) {
-                    self.control(ControlEvent::Loop {
-                        deck,
-                        action,
-                        beats: 0.0,
-                    });
-                }
-            }
-            ui.separator();
-            for beats in [1.0f32, 2.0, 4.0, 8.0] {
-                if loop_btn(ui, &format!("{beats}")) {
-                    self.control(ControlEvent::Loop {
-                        deck,
-                        action: LoopAction::AutoBeat,
-                        beats,
-                    });
-                }
-            }
-            if s.loop_active {
-                ui.colored_label(Color32::LIGHT_GREEN, "LOOP");
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("FX");
-            for (kind, label) in [
-                (FxKind::Echo, "Echo"),
-                (FxKind::Reverb, "Reverb"),
-                (FxKind::FilterSweep, "Sweep"),
-                (FxKind::BeatLoop, "Beat loop"),
-            ] {
-                let mut on = s.fx[kind as usize].enabled;
-                if ui.toggle_value(&mut on, label).changed() {
-                    let action = if on { FxAction::On } else { FxAction::Off };
-                    self.control(ControlEvent::Fx {
-                        deck,
-                        kind,
-                        action,
-                        amount: self.fx_amount[i],
-                        beats: self.fx_beats[i],
-                    });
-                }
-            }
-            let a = ui.add(egui::Slider::new(&mut self.fx_amount[i], 0.0..=1.0).text("amount"));
-            let mut beats = self.fx_beats[i];
-            egui::ComboBox::from_id_salt(("beats", i))
-                .width(56.0)
-                .selected_text(format!("{beats} b"))
-                .show_ui(ui, |ui| {
-                    for b in [0.25f32, 0.5, 0.75, 1.0, 2.0, 4.0] {
-                        ui.selectable_value(&mut beats, b, format!("{b} b"));
-                    }
-                });
-            if a.changed() || beats != self.fx_beats[i] {
-                self.fx_beats[i] = beats;
-                for kind in [FxKind::Echo, FxKind::Reverb, FxKind::FilterSweep] {
-                    self.control(ControlEvent::Fx {
-                        deck,
-                        kind,
-                        action: FxAction::SetParams,
-                        amount: self.fx_amount[i],
-                        beats,
-                    });
-                }
-            }
-        });
-    }
-
-    fn mixer_panel(&mut self, ui: &mut Ui, snap: &EngineSnapshot) {
-        ui.heading("Mixer");
-        ui.columns(2, |cols| {
-            for d in DeckId::ALL {
-                let ui = &mut cols[d.index()];
-                let ch = &mut self.mixer.channels[d.index()];
-                let mut evs = vec![];
-                ui.label(RichText::new(format!("Channel {d}")).strong());
-                if ui
-                    .add(egui::Slider::new(&mut ch.trim_db, -12.0..=12.0).text("trim dB"))
-                    .changed()
-                {
-                    evs.push(ControlEvent::Trim {
-                        deck: d,
-                        gain_db: ch.trim_db,
-                    });
-                }
-                for (band, label) in [
-                    (EqBand::High, "high"),
-                    (EqBand::Mid, "mid"),
-                    (EqBand::Low, "low"),
-                ] {
-                    let r = ui.add(
-                        egui::Slider::new(&mut ch.eq_db[band as usize], -26.0..=6.0).text(label),
-                    );
-                    if r.double_clicked() {
-                        ch.eq_db[band as usize] = 0.0;
-                    }
-                    if r.changed() || r.double_clicked() {
-                        evs.push(ControlEvent::Eq {
-                            deck: d,
-                            band,
-                            gain_db: ch.eq_db[band as usize],
+                    if r.secondary_clicked() {
+                        self.control(ControlEvent::HotCue {
+                            deck,
+                            index: n as u8,
+                            action: HotCueAction::Clear,
                         });
                     }
                 }
-                let r = ui.add(egui::Slider::new(&mut ch.filter, -1.0..=1.0).text("filter"));
-                if r.double_clicked() {
-                    ch.filter = 0.0;
-                }
-                if r.changed() || r.double_clicked() {
-                    evs.push(ControlEvent::Filter {
-                        deck: d,
-                        value: ch.filter,
-                    });
-                }
-                if ui
-                    .add(egui::Slider::new(&mut ch.fader, 0.0..=1.0).text("volume"))
-                    .changed()
-                {
-                    evs.push(ControlEvent::ChannelFader {
-                        deck: d,
-                        value: ch.fader,
-                    });
-                }
-                if ui.checkbox(&mut ch.cue, "headphone cue").changed() {
-                    evs.push(ControlEvent::HeadphoneCue {
-                        deck: d,
-                        enabled: ch.cue,
-                    });
-                }
-                meter(ui, snap.meters.deck[d.index()], 140.0);
-                for ev in evs {
-                    self.deps.engine.control(ev);
+            });
+        }
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            caption(ui, &theme, "LOOP");
+            if s.loop_active {
+                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Loop, accent);
+            }
+        });
+        let loop_btn = |ui: &mut Ui, label: &str, w: f32, on: bool| {
+            ui.add(
+                Pad::new(&theme, label)
+                    .size(w, 26.0)
+                    .font_size(11.0)
+                    .accent(accent)
+                    .on(on)
+                    .enabled(loaded),
+            )
+            .clicked()
+        };
+        let mut events = vec![];
+        ui.horizontal(|ui| {
+            let bw = (w - 3.0 * g) / 4.0;
+            for (label, action, on) in [
+                ("IN", LoopAction::LoopIn, false),
+                ("OUT", LoopAction::LoopOut, false),
+                ("RELOOP", LoopAction::Reloop, false),
+                ("EXIT", LoopAction::Exit, s.loop_active),
+            ] {
+                if loop_btn(ui, label, bw, on) {
+                    events.push((action, 0.0));
                 }
             }
         });
-        ui.separator();
         ui.horizontal(|ui| {
-            ui.label("A");
-            let r =
-                ui.add(egui::Slider::new(&mut self.mixer.crossfader, -1.0..=1.0).show_value(false));
-            if r.double_clicked() {
-                self.mixer.crossfader = 0.0;
+            let bw = (w - 5.0 * g) / 6.0;
+            if loop_btn(ui, "½", bw, false) {
+                events.push((LoopAction::Halve, 0.0));
             }
-            if r.changed() || r.double_clicked() {
-                self.control(ControlEvent::Crossfader {
+            for beats in [1.0f32, 2.0, 4.0, 8.0] {
+                let on = s.loop_active
+                    && matches!((s.loop_in_s, s.loop_out_s, s.original_bpm), (Some(a), Some(b), Some(bpm))
+                        if ((b - a) * bpm as f64 / 60.0 - beats as f64).abs() < 0.05);
+                if loop_btn(ui, &format!("{beats}"), bw, on) {
+                    events.push((LoopAction::AutoBeat, beats));
+                }
+            }
+            if loop_btn(ui, "×2", bw, false) {
+                events.push((LoopAction::Double, 0.0));
+            }
+        });
+        for (action, beats) in events {
+            self.control(ControlEvent::Loop {
+                deck,
+                action,
+                beats,
+            });
+        }
+    }
+
+    fn fx_row(&mut self, ui: &mut Ui, deck: DeckId, s: &DeckState) {
+        let theme = self.theme;
+        let p = theme.p;
+        let i = deck.index();
+        let accent = theme.deck(deck);
+        let loaded = s.track_id.is_some();
+        Frame::new()
+            .fill(p.raised)
+            .corner_radius(CornerRadius::same(radius::MEDIUM))
+            .inner_margin(Margin::symmetric(space::S as i8, space::XS as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::XS + 2.0;
+                    caption(ui, &theme, "FX");
+                    let pad_w =
+                        ((ui.available_width() - 2.0 * 110.0) / 4.0 - 6.0).clamp(52.0, 86.0);
+                    for (kind, label) in [
+                        (FxKind::Echo, "ECHO"),
+                        (FxKind::Reverb, "REVERB"),
+                        (FxKind::FilterSweep, "SWEEP"),
+                        (FxKind::BeatLoop, "ROLL"),
+                    ] {
+                        let on = s.fx[kind as usize].enabled;
+                        let r = ui
+                            .add(
+                                Pad::new(&theme, label)
+                                    .size(pad_w, 30.0)
+                                    .font_size(11.0)
+                                    .accent(accent)
+                                    .on(on)
+                                    .enabled(loaded),
+                            )
+                            .on_hover_text(match kind {
+                                FxKind::BeatLoop => "Beat loop (roll)",
+                                _ => label,
+                            });
+                        if r.clicked() {
+                            self.control(ControlEvent::Fx {
+                                deck,
+                                kind,
+                                action: if on { FxAction::Off } else { FxAction::On },
+                                amount: self.fx_amount[i],
+                                beats: self.fx_beats[i],
+                            });
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut beats = self.fx_beats[i];
+                        egui::ComboBox::from_id_salt(("beats", i))
+                            .width(58.0)
+                            .selected_text(RichText::new(beats_label(beats)).size(11.5))
+                            .show_ui(ui, |ui| {
+                                for b in [0.25f32, 0.5, 0.75, 1.0, 2.0, 4.0] {
+                                    ui.selectable_value(&mut beats, b, beats_label(b));
+                                }
+                            });
+                        let amount = self.fx_amount[i];
+                        let a = ui.add(
+                            Knob::new(&theme, &mut self.fx_amount[i], 0.0..=1.0, 0.5, "AMOUNT")
+                                .diameter(22.0)
+                                .accent(accent)
+                                .value_text(format!("{:.0}%", amount * 100.0)),
+                        );
+                        if a.changed() || beats != self.fx_beats[i] {
+                            self.fx_beats[i] = beats;
+                            for kind in [FxKind::Echo, FxKind::Reverb, FxKind::FilterSweep] {
+                                self.control(ControlEvent::Fx {
+                                    deck,
+                                    kind,
+                                    action: FxAction::SetParams,
+                                    amount: self.fx_amount[i],
+                                    beats,
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn mixer_panel(&mut self, ui: &mut Ui) {
+        let theme = self.theme;
+        let p = theme.p;
+        ui.spacing_mut().item_spacing = vec2(0.0, space::XS);
+        let total_w = ui.available_width();
+        let centre_w = 68.0;
+        let side_w = (total_w - centre_w) / 2.0;
+        let knob_d = 28.0;
+        let mut evs: Vec<ControlEvent> = vec![];
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for col in 0..3 {
+                let w = if col == 1 { centre_w } else { side_w };
+                ui.allocate_ui_with_layout(vec2(w, 200.0), Layout::top_down(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.y = space::S;
+                    if col == 1 {
+                        caption(ui, &theme, "MASTER");
+                        let m = self.mixer.master_volume;
+                        if ui
+                            .add(
+                                Knob::new(
+                                    &theme,
+                                    &mut self.mixer.master_volume,
+                                    0.0..=1.0,
+                                    0.8,
+                                    "LEVEL",
+                                )
+                                .diameter(knob_d)
+                                .value_text(format!("{:.0}", m * 100.0)),
+                            )
+                            .changed()
+                        {
+                            evs.push(ControlEvent::MasterVolume {
+                                value: self.mixer.master_volume,
+                            });
+                        }
+                        let hm = self.mixer.headphone_mix;
+                        if ui
+                            .add(
+                                Knob::new(
+                                    &theme,
+                                    &mut self.mixer.headphone_mix,
+                                    0.0..=1.0,
+                                    0.0,
+                                    "CUE MIX",
+                                )
+                                .diameter(knob_d)
+                                .value_text(if hm < 0.02 {
+                                    "cue".into()
+                                } else if hm > 0.98 {
+                                    "master".into()
+                                } else {
+                                    format!("{:.0}%", hm * 100.0)
+                                }),
+                            )
+                            .on_hover_text("Headphones: cue only (left) … master only (right)")
+                            .changed()
+                        {
+                            evs.push(ControlEvent::HeadphoneMix {
+                                value: self.mixer.headphone_mix,
+                            });
+                        }
+                        return;
+                    }
+                    let d = if col == 0 { DeckId::A } else { DeckId::B };
+                    let accent = theme.deck(d);
+                    let ch = &mut self.mixer.channels[d.index()];
+                    let (r, _) = ui.allocate_exact_size(vec2(side_w - 16.0, 3.0), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(1), accent);
+                    egui::Grid::new(("eq", col))
+                        .num_columns(2)
+                        .spacing(vec2(4.0, space::S))
+                        .show(ui, |ui| {
+                            let trim = ch.trim_db;
+                            if ui
+                                .add(
+                                    Knob::new(&theme, &mut ch.trim_db, -12.0..=12.0, 0.0, "TRIM")
+                                        .diameter(knob_d)
+                                        .value_text(db_text(trim)),
+                                )
+                                .changed()
+                            {
+                                evs.push(ControlEvent::Trim {
+                                    deck: d,
+                                    gain_db: ch.trim_db,
+                                });
+                            }
+                            let hi = ch.eq_db[EqBand::High as usize];
+                            if ui
+                                .add(
+                                    Knob::new(
+                                        &theme,
+                                        &mut ch.eq_db[EqBand::High as usize],
+                                        -26.0..=6.0,
+                                        0.0,
+                                        "HI",
+                                    )
+                                    .diameter(knob_d)
+                                    .accent(accent)
+                                    .value_text(eq_text(hi)),
+                                )
+                                .changed()
+                            {
+                                evs.push(ControlEvent::Eq {
+                                    deck: d,
+                                    band: EqBand::High,
+                                    gain_db: ch.eq_db[EqBand::High as usize],
+                                });
+                            }
+                            ui.end_row();
+                            let mid = ch.eq_db[EqBand::Mid as usize];
+                            if ui
+                                .add(
+                                    Knob::new(
+                                        &theme,
+                                        &mut ch.eq_db[EqBand::Mid as usize],
+                                        -26.0..=6.0,
+                                        0.0,
+                                        "MID",
+                                    )
+                                    .diameter(knob_d)
+                                    .accent(accent)
+                                    .value_text(eq_text(mid)),
+                                )
+                                .changed()
+                            {
+                                evs.push(ControlEvent::Eq {
+                                    deck: d,
+                                    band: EqBand::Mid,
+                                    gain_db: ch.eq_db[EqBand::Mid as usize],
+                                });
+                            }
+                            let low = ch.eq_db[EqBand::Low as usize];
+                            if ui
+                                .add(
+                                    Knob::new(
+                                        &theme,
+                                        &mut ch.eq_db[EqBand::Low as usize],
+                                        -26.0..=6.0,
+                                        0.0,
+                                        "LOW",
+                                    )
+                                    .diameter(knob_d)
+                                    .accent(accent)
+                                    .value_text(eq_text(low)),
+                                )
+                                .changed()
+                            {
+                                evs.push(ControlEvent::Eq {
+                                    deck: d,
+                                    band: EqBand::Low,
+                                    gain_db: ch.eq_db[EqBand::Low as usize],
+                                });
+                            }
+                            ui.end_row();
+                            let f = ch.filter;
+                            if ui
+                                .add(
+                                    Knob::new(&theme, &mut ch.filter, -1.0..=1.0, 0.0, "FILTER")
+                                        .diameter(knob_d)
+                                        .accent(p.text)
+                                        .value_text(filter_text(f)),
+                                )
+                                .on_hover_text("left: low-pass · right: high-pass")
+                                .changed()
+                            {
+                                evs.push(ControlEvent::Filter {
+                                    deck: d,
+                                    value: ch.filter,
+                                });
+                            }
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(12.0);
+                                let cue = ch.cue;
+                                if ui
+                                    .add(
+                                        Pad::icon(&theme, Icon::Headphones)
+                                            .size(40.0, 30.0)
+                                            .accent(p.warning)
+                                            .on(cue),
+                                    )
+                                    .on_hover_text("Headphone cue")
+                                    .clicked()
+                                {
+                                    ch.cue = !cue;
+                                    evs.push(ControlEvent::HeadphoneCue {
+                                        deck: d,
+                                        enabled: ch.cue,
+                                    });
+                                }
+                            });
+                            ui.end_row();
+                        });
+                });
+            }
+        });
+
+        // Faders and meters.
+        let fader_h = (ui.available_height() - 112.0).clamp(90.0, 190.0);
+        ui.add_space(space::XS);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::XS + 2.0;
+            let used = 2.0 * (12.0 + 44.0) + 2.0 * 10.0 + 4.0 * 8.0;
+            ui.add_space(((total_w - used) / 2.0 - 4.0).max(0.0));
+            for d in DeckId::ALL {
+                let mut ch_fader = |this: &mut Self, ui: &mut Ui| {
+                    let ch = &mut this.mixer.channels[d.index()];
+                    if ui
+                        .add(
+                            VFader::new(&theme, &mut ch.fader, 0.0..=1.0, 1.0)
+                                .accent(theme.deck(d))
+                                .size(44.0, fader_h),
+                        )
+                        .changed()
+                    {
+                        evs.push(ControlEvent::ChannelFader {
+                            deck: d,
+                            value: ch.fader,
+                        });
+                    }
+                };
+                if d == DeckId::A {
+                    widgets::vu_meter(ui, &theme, &self.deck_meters[0], vec2(12.0, fader_h));
+                    ch_fader(self, ui);
+                    ui.add_space(8.0);
+                    widgets::vu_meter(ui, &theme, &self.master_meters[0], vec2(10.0, fader_h));
+                    widgets::vu_meter(ui, &theme, &self.master_meters[1], vec2(10.0, fader_h));
+                    ui.add_space(8.0);
+                } else {
+                    ch_fader(self, ui);
+                    widgets::vu_meter(ui, &theme, &self.deck_meters[1], vec2(12.0, fader_h));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let used = 2.0 * (12.0 + 44.0) + 2.0 * 10.0 + 4.0 * 8.0;
+            ui.add_space(((total_w - used) / 2.0 - 4.0).max(0.0));
+            for (w, t) in [(62.0, "VOL A"), (2.0 * 10.0 + 24.0, "L R"), (62.0, "VOL B")] {
+                ui.allocate_ui_with_layout(vec2(w, 12.0), Layout::top_down(Align::Center), |ui| {
+                    caption(ui, &theme, t);
+                });
+            }
+        });
+
+        // Crossfader.
+        ui.add_space(space::S);
+        let xf_w = total_w - 2.0 * space::M;
+        ui.horizontal(|ui| {
+            ui.add_space(space::M);
+            let r = hfader(
+                ui,
+                &theme,
+                &mut self.mixer.crossfader,
+                -1.0..=1.0,
+                0.0,
+                vec2(xf_w, 34.0),
+                theme.deck_a,
+                theme.deck_b,
+            )
+            .on_hover_text("Crossfader · double-click to centre");
+            if r.changed() {
+                evs.push(ControlEvent::Crossfader {
                     position: self.mixer.crossfader,
                 });
             }
-            ui.label("B");
+        });
+        ui.horizontal(|ui| {
+            ui.add_space((total_w - 3.0 * 62.0 - 4.0) / 2.0);
             let mut curve = self.mixer.curve;
-            egui::ComboBox::from_id_salt("curve")
-                .selected_text(format!("{curve:?}"))
-                .show_ui(ui, |ui| {
-                    for c in [
-                        CrossfaderCurve::Smooth,
-                        CrossfaderCurve::Linear,
-                        CrossfaderCurve::Sharp,
-                    ] {
-                        ui.selectable_value(&mut curve, c, format!("{c:?}"));
-                    }
-                });
-            if curve != self.mixer.curve {
+            if segmented(
+                ui,
+                &theme,
+                &mut curve,
+                &[
+                    (CrossfaderCurve::Smooth, "SMOOTH"),
+                    (CrossfaderCurve::Linear, "LINEAR"),
+                    (CrossfaderCurve::Sharp, "SHARP"),
+                ],
+                62.0,
+            ) {
                 self.mixer.curve = curve;
-                self.control(ControlEvent::CrossfaderCurve { curve });
+                evs.push(ControlEvent::CrossfaderCurve { curve });
             }
         });
+        for ev in evs {
+            self.deps.engine.control(ev);
+        }
+    }
+
+    // ================================================================ library
+
+    fn library_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, snap: &EngineSnapshot) {
+        let theme = self.theme;
+        let p = theme.p;
+        ui.spacing_mut().item_spacing = vec2(space::S, space::S);
+        // Toolbar.
         ui.horizontal(|ui| {
-            if ui
-                .add(egui::Slider::new(&mut self.mixer.master_volume, 0.0..=1.0).text("master"))
-                .changed()
-            {
-                self.control(ControlEvent::MasterVolume {
-                    value: self.mixer.master_volume,
+            let mut tab = self.tab;
+            segmented(
+                ui,
+                &theme,
+                &mut tab,
+                &[(Tab::Library, "LIBRARY"), (Tab::YouTube, "YOUTUBE")],
+                92.0,
+            );
+            self.tab = tab;
+            ui.add_space(space::S);
+            let search_w = (ui.available_width() - 260.0).clamp(200.0, 460.0);
+            match self.tab {
+                Tab::Library => {
+                    search_box(
+                        ui,
+                        &theme,
+                        &mut self.search,
+                        "Search title or artist",
+                        search_w,
+                        Id::unique("lib-search"),
+                    );
+                    ui.label(
+                        RichText::new(if self.search.trim().is_empty() {
+                            format!("{} tracks", self.total_tracks)
+                        } else {
+                            format!("{} of {}", self.rows.len(), self.total_tracks)
+                        })
+                        .size(12.0)
+                        .color(p.text_faint),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Pad::new(&theme, "Add from YouTube")
+                                    .with_icon(Icon::Download)
+                                    .size(170.0, 30.0),
+                            )
+                            .clicked()
+                        {
+                            self.tab = Tab::YouTube;
+                            self.focus_youtube = true;
+                        }
+                    });
+                }
+                Tab::YouTube => {
+                    let id = Id::unique("yt-search");
+                    let r = search_box(
+                        ui,
+                        &theme,
+                        &mut self.yt_query,
+                        "Search YouTube or paste a link",
+                        search_w,
+                        id,
+                    );
+                    if self.focus_youtube {
+                        r.request_focus();
+                        self.focus_youtube = false;
+                    }
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let is_url = wheelsync_library::youtube::parse_video_id(&self.yt_query)
+                        .is_some()
+                        && self.yt_query.contains('/');
+                    let can = !self.yt_busy && !self.yt_query.trim().is_empty();
+                    if is_url {
+                        let go = ui
+                            .add(
+                                Pad::new(&theme, "Download")
+                                    .with_icon(Icon::Download)
+                                    .size(120.0, 30.0)
+                                    .enabled(can),
+                            )
+                            .clicked();
+                        if go || (enter && can) {
+                            let url = self.yt_query.clone();
+                            self.start_download(url.clone(), url, ctx);
+                        }
+                    } else {
+                        let go = ui
+                            .add(
+                                Pad::new(&theme, "Search")
+                                    .with_icon(Icon::Search)
+                                    .size(100.0, 30.0)
+                                    .enabled(can),
+                            )
+                            .clicked();
+                        if go || (enter && can) {
+                            self.yt_search(ctx);
+                        }
+                    }
+                    if self.yt_busy {
+                        ui.spinner();
+                    }
+                }
+            }
+        });
+
+        // Active downloads.
+        if !self.downloads.is_empty() {
+            self.download_rows(ui);
+        }
+        ui.add_space(2.0);
+        match self.tab {
+            Tab::Library => self.track_table(ui, snap),
+            Tab::YouTube => self.youtube_results(ui, ctx),
+        }
+    }
+
+    fn download_rows(&mut self, ui: &mut Ui) {
+        let theme = self.theme;
+        let p = theme.p;
+        let mut dismiss = None;
+        Frame::new()
+            .fill(p.raised)
+            .corner_radius(CornerRadius::same(radius::MEDIUM))
+            .inner_margin(Margin::symmetric(space::M as i8, space::XS as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for d in self.downloads.iter().rev().take(4) {
+                    ui.horizontal(|ui| {
+                        ui.set_height(26.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        let (icon, col) = match d.state {
+                            DownloadState::Done(_) => (Icon::Check, p.success),
+                            DownloadState::Failed(_) => (Icon::Warning, p.danger),
+                            DownloadState::Cancelled => (Icon::Close, p.text_faint),
+                            _ => (Icon::Download, p.text_dim),
+                        };
+                        icons::paint(ui.painter(), r, icon, col);
+                        let label_w = (ui.available_width() * 0.36).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(label_w, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&d.label).size(12.5).color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        let active = !d.state.finished();
+                        if active {
+                            let frac = match d.state {
+                                DownloadState::Converting => 1.0,
+                                _ => d.percent / 100.0,
+                            };
+                            progress_bar(ui, &theme, frac, vec2(160.0, 6.0), p.text_dim);
+                        }
+                        let status = d.status_text();
+                        let status_col = match d.state {
+                            DownloadState::Failed(_) => p.danger,
+                            DownloadState::Done(_) => p.success,
+                            _ => p.text_dim,
+                        };
+                        ui.label(RichText::new(status).size(12.0).color(status_col));
+                        if active && !d.speed_text.is_empty() {
+                            ui.label(
+                                RichText::new(&d.speed_text)
+                                    .font(Theme::mono(11.5))
+                                    .color(p.text_faint),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let tip = if active { "Cancel download" } else { "Dismiss" };
+                            if icon_button(ui, &theme, Icon::Close, 24.0)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                dismiss = Some((d.id, active));
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some((id, active)) = dismiss {
+            if active {
+                if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
+                    d.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                self.downloads.retain(|d| d.id != id);
+            }
+        }
+    }
+
+    fn track_table(&mut self, ui: &mut Ui, snap: &EngineSnapshot) {
+        let theme = self.theme;
+        let p = theme.p;
+        if self.rows.is_empty() {
+            let (title, body, action) = if self.total_tracks == 0 && self.search.trim().is_empty() {
+                (
+                    "Your library is empty",
+                    "Search YouTube to add your first track.",
+                    Some("Search YouTube"),
+                )
+            } else {
+                ("No matches", "No track matches your search.", None)
+            };
+            if empty_state(ui, &theme, Icon::Music, title, body, action) {
+                self.tab = Tab::YouTube;
+                self.focus_youtube = true;
+            }
+            return;
+        }
+        let cols = Columns::new(ui.available_width());
+        // Header.
+        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        ui.painter()
+            .hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, p.border));
+        let mut new_sort = None;
+        for (key, label, rect, right) in cols.headers(hr) {
+            let Some(key) = key else {
+                ui.painter().text(
+                    rect.left_center() + vec2(4.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    Theme::caption(),
+                    p.text_faint,
+                );
+                continue;
+            };
+            let resp = ui
+                .interact(rect, Id::unique(("hdr", label)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let active = self.sort.key == key;
+            let col = if active || resp.hovered() {
+                p.text
+            } else {
+                p.text_faint
+            };
+            let align = if right {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            };
+            let anchor = if right {
+                rect.right_center() - vec2(14.0, 0.0)
+            } else {
+                rect.left_center()
+            };
+            let tr = ui
+                .painter()
+                .text(anchor, align, label, Theme::caption(), col);
+            if active {
+                let x = if right {
+                    rect.right() - 6.0
+                } else {
+                    tr.right() + 8.0
+                };
+                let r = Rect::from_center_size(pos2(x, rect.center().y), vec2(10.0, 10.0));
+                icons::paint(
+                    ui.painter(),
+                    r,
+                    if self.sort.ascending {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    p.text,
+                );
+            }
+            if resp.clicked() {
+                new_sort = Some(self.sort.clicked(key));
+            }
+        }
+        if let Some(s) = new_sort {
+            self.sort = s;
+            sort_rows(&mut self.rows, s);
+        }
+        // Rows.
+        let loaded: [Option<u64>; NUM_DECKS] = [snap.decks[0].track_id, snap.decks[1].track_id];
+        let playing = [snap.decks[0].playing, snap.decks[1].playing];
+        let mut action: Option<(DeckId, i64, String)> = None;
+        let mut select = None;
+        egui::ScrollArea::vertical()
+            .id_salt("tracks")
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row in &self.rows[range] {
+                    let t = &row.track;
+                    let (rect, resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), ROW_HEIGHT),
+                        Sense::click(),
+                    );
+                    let selected = self.selected == Some(t.id);
+                    let fill = if selected {
+                        p.control
+                    } else if resp.hovered() {
+                        p.raised
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(radius::SMALL), fill);
+                    if selected {
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                            0.0,
+                            p.text,
+                        );
+                    }
+                    let cells = cols.cells(rect);
+                    // Playing / loaded indicator.
+                    let mut x = cells[0].left() + 6.0;
+                    for d in DeckId::ALL {
+                        if loaded[d.index()] == Some(t.id as u64) {
+                            let c = pos2(x + 7.0, rect.center().y);
+                            let accent = theme.deck(d);
+                            if playing[d.index()] {
+                                painter.circle_filled(c, 7.0, accent);
+                                painter.text(
+                                    c,
+                                    Align2::CENTER_CENTER,
+                                    d.to_string(),
+                                    Theme::strong(9.0),
+                                    theme.on_accent(),
+                                );
+                            } else {
+                                painter.circle_stroke(c, 6.5, Stroke::new(1.5, accent));
+                                painter.text(
+                                    c,
+                                    Align2::CENTER_CENTER,
+                                    d.to_string(),
+                                    Theme::strong(9.0),
+                                    accent,
+                                );
+                            }
+                            x += 17.0;
+                        }
+                    }
+                    let dim = if row.analysing {
+                        p.text_faint
+                    } else {
+                        p.text_dim
+                    };
+                    cell_text(
+                        painter,
+                        cells[1],
+                        &t.title,
+                        Theme::strong(13.0),
+                        p.text,
+                        false,
+                    );
+                    cell_text(
+                        painter,
+                        cells[2],
+                        &t.artist,
+                        Theme::body(13.0),
+                        p.text_dim,
+                        false,
+                    );
+                    cell_text(painter, cells[3], &row.bpm, Theme::mono(12.0), dim, true);
+                    cell_text(painter, cells[4], &row.key, Theme::mono(12.0), dim, true);
+                    cell_text(
+                        painter,
+                        cells[5],
+                        &row.duration,
+                        Theme::mono(12.0),
+                        p.text_dim,
+                        true,
+                    );
+                    cell_text(
+                        painter,
+                        cells[6],
+                        &row.added,
+                        Theme::mono(11.5),
+                        p.text_faint,
+                        true,
+                    );
+                    // Load buttons.
+                    let lr = cells[7];
+                    for (k, d) in DeckId::ALL.into_iter().enumerate() {
+                        let br = Rect::from_min_size(
+                            pos2(lr.left() + 4.0 + k as f32 * 34.0, rect.center().y - 11.0),
+                            vec2(30.0, 22.0),
+                        );
+                        let bresp = ui
+                            .interact(br, Id::unique(("load", t.id, k)), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("Load on deck {d}"));
+                        let accent = theme.deck(d);
+                        let show = resp.hovered() || selected || bresp.hovered();
+                        let (bg, fg) = if bresp.is_pointer_button_down_on() {
+                            (accent, theme.on_accent())
+                        } else if bresp.hovered() {
+                            (mix(p.control, accent, 0.3), p.text)
+                        } else if show {
+                            (p.control, accent)
+                        } else {
+                            (Color32::TRANSPARENT, p.text_faint)
+                        };
+                        ui.painter()
+                            .rect_filled(br, CornerRadius::same(radius::SMALL), bg);
+                        ui.painter().text(
+                            br.center(),
+                            Align2::CENTER_CENTER,
+                            d.to_string(),
+                            Theme::strong(11.5),
+                            fg,
+                        );
+                        if bresp.clicked() {
+                            action = Some((d, t.id, t.title.clone()));
+                        }
+                    }
+                    if resp.clicked() {
+                        select = Some(t.id);
+                    }
+                    if resp.double_clicked() {
+                        action = Some((Self::free_deck(snap), t.id, t.title.clone()));
+                    }
+                }
+            });
+        if let Some(id) = select {
+            self.selected = Some(id);
+        }
+        if let Some((d, id, title)) = action {
+            self.selected = Some(id);
+            self.load(d, id, &title);
+        }
+    }
+
+    fn youtube_results(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let theme = self.theme;
+        let p = theme.p;
+        if let Some(n) = &self.deps.tools_notice {
+            Frame::new()
+                .fill(mix(p.panel, p.warning, 0.08))
+                .stroke(Stroke::new(1.0, mix(p.border, p.warning, 0.4)))
+                .corner_radius(CornerRadius::same(radius::MEDIUM))
+                .inner_margin(space::M)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        icons::paint(ui.painter(), r, Icon::Warning, p.warning);
+                        ui.label(
+                            RichText::new("YouTube downloads need yt-dlp and ffmpeg")
+                                .font(Theme::strong(13.0))
+                                .color(p.text),
+                        );
+                    });
+                    ui.label(RichText::new(n).size(12.0).color(p.text_dim));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                Pad::new(&theme, "Open Settings")
+                                    .with_icon(Icon::Settings)
+                                    .size(150.0, 28.0),
+                            )
+                            .clicked()
+                        {
+                            self.settings.open();
+                        }
+                        ui.hyperlink_to(
+                            RichText::new("How to fix this").size(12.0),
+                            wheelsync_library::tools::TROUBLESHOOTING_URL,
+                        );
+                    });
                 });
+        }
+        if let Some(e) = &self.yt_error {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Warning, p.danger);
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.danger)).wrap());
+            });
+            if e.contains(wheelsync_library::tools::TROUBLESHOOTING_URL) {
+                ui.hyperlink_to(
+                    "Open the troubleshooting guide",
+                    wheelsync_library::tools::TROUBLESHOOTING_URL,
+                );
             }
-            if ui
-                .add(egui::Slider::new(&mut self.mixer.headphone_mix, 0.0..=1.0).text("cue/master"))
-                .changed()
-            {
-                self.control(ControlEvent::HeadphoneMix {
-                    value: self.mixer.headphone_mix,
+        }
+        if self.yt_results.is_empty() {
+            if self.yt_busy {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(space::XL);
+                    ui.spinner();
+                    ui.label(RichText::new("Searching YouTube…").color(p.text_dim));
                 });
+            } else if self.yt_error.is_none() {
+                let body = if self.yt_searched {
+                    "No results. Try other words."
+                } else {
+                    "Type a song or artist above and press Enter, or paste a YouTube link."
+                };
+                empty_state(
+                    ui,
+                    &theme,
+                    Icon::Search,
+                    "Find music on YouTube",
+                    body,
+                    None,
+                );
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label("L");
-            meter(ui, snap.meters.master_l, 180.0);
-        });
-        ui.horizontal(|ui| {
-            ui.label("R");
-            meter(ui, snap.meters.master_r, 180.0);
-        });
+            return;
+        }
+        let downloading: Vec<&str> = self
+            .downloads
+            .iter()
+            .filter(|d| !d.state.finished())
+            .map(|d| d.label.as_str())
+            .collect();
+        let mut dl = None;
+        egui::ScrollArea::vertical()
+            .id_salt("yt")
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_HEIGHT + 4.0, self.yt_results.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for r in &self.yt_results[range] {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), ROW_HEIGHT + 4.0),
+                        Sense::hover(),
+                    );
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(radius::SMALL), p.raised);
+                    }
+                    let w = rect.width();
+                    let title = Rect::from_min_max(
+                        rect.min + vec2(10.0, 0.0),
+                        pos2(rect.left() + w * 0.5, rect.bottom()),
+                    );
+                    let up = Rect::from_min_max(
+                        pos2(rect.left() + w * 0.52, rect.top()),
+                        pos2(rect.left() + w * 0.75, rect.bottom()),
+                    );
+                    let dur = Rect::from_min_max(
+                        pos2(rect.left() + w * 0.75, rect.top()),
+                        pos2(rect.right() - 140.0, rect.bottom()),
+                    );
+                    cell_text(
+                        ui.painter(),
+                        title,
+                        &r.title,
+                        Theme::strong(13.0),
+                        p.text,
+                        false,
+                    );
+                    cell_text(
+                        ui.painter(),
+                        up,
+                        &r.uploader,
+                        Theme::body(13.0),
+                        p.text_dim,
+                        false,
+                    );
+                    let d = r
+                        .duration_s
+                        .map_or("–".into(), |s| format_duration_ms(s * 1000));
+                    cell_text(ui.painter(), dur, &d, Theme::mono(12.0), p.text_dim, true);
+                    let br = Rect::from_min_size(
+                        pos2(rect.right() - 128.0, rect.center().y - 13.0),
+                        vec2(120.0, 26.0),
+                    );
+                    let busy = downloading.contains(&r.title.as_str());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
+                    let label = if busy { "Downloading" } else { "Download" };
+                    if child
+                        .add(
+                            Pad::new(&theme, label)
+                                .with_icon(Icon::Download)
+                                .size(120.0, 26.0)
+                                .font_size(11.5)
+                                .enabled(!busy),
+                        )
+                        .clicked()
+                    {
+                        dl = Some((r.url.clone(), r.title.clone()));
+                    }
+                }
+            });
+        if let Some((url, title)) = dl {
+            self.start_download(url, title, ctx);
+        }
     }
 }
 
 impl eframe::App for WheelsyncApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.drain_events();
-        let snap = self.deps.engine.snapshot();
-        let dragging = ctx.input(|i| i.pointer.any_down());
-        self.sync_from_engine(&snap, dragging);
+        self.show(ui);
+    }
+}
 
-        egui::Panel::top("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("library")
-            .default_size(430.0)
-            .resizable(true)
-            .show(ui, |ui| self.library_panel(ui, &ctx));
-        egui::Panel::right("mixer")
-            .default_size(320.0)
-            .resizable(true)
-            .show(ui, |ui| self.mixer_panel(ui, &snap));
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for d in DeckId::ALL {
-                    egui::Frame::group(ui.style())
-                        .show(ui, |ui| self.deck_panel(ui, d, &snap.decks[d.index()]));
-                    ui.add_space(8.0);
+// ================================================================ helpers
+
+fn card(theme: &Theme) -> Frame {
+    Frame::new()
+        .fill(theme.p.panel)
+        .stroke(Stroke::new(1.0, theme.p.border))
+        .corner_radius(CornerRadius::same(radius::LARGE))
+        .inner_margin(space::M)
+}
+
+fn divider(ui: &mut Ui, theme: &Theme) {
+    let (r, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
+    ui.painter()
+        .vline(r.center().x, r.y_range(), Stroke::new(1.0, theme.p.border));
+}
+
+fn status_dot(ui: &mut Ui, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    ui.painter()
+        .circle_filled(r.center(), 6.0, color.gamma_multiply(0.18));
+    ui.painter().circle_filled(r.center(), 3.5, color);
+}
+
+/// Big value over a small caption, right-aligned.
+fn readout(ui: &mut Ui, theme: &Theme, value: &str, sub: &str, live: bool) {
+    let p = theme.p;
+    ui.allocate_ui_with_layout(vec2(96.0, 38.0), Layout::top_down(Align::Max), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.label(RichText::new(value).font(Theme::mono(21.0)).color(if live {
+            p.text
+        } else {
+            p.text_faint
+        }));
+        ui.label(RichText::new(sub).font(Theme::mono(10.5)).color(p.text_dim));
+    });
+}
+
+fn search_box(
+    ui: &mut Ui,
+    theme: &Theme,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    id: Id,
+) -> egui::Response {
+    let p = theme.p;
+    let frame = Frame::new()
+        .fill(p.well)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(radius::MEDIUM))
+        .inner_margin(Margin::symmetric(space::S as i8, 3));
+    frame
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Search, p.text_faint);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .hint_text(RichText::new(hint).color(p.text_faint))
+                        .frame(egui::Frame::NONE)
+                        .desired_width(width - 60.0),
+                );
+                if !text.is_empty()
+                    && icon_button(ui, theme, Icon::Close, 18.0)
+                        .on_hover_text("Clear")
+                        .clicked()
+                {
+                    text.clear();
                 }
-            });
-        });
-        // Playheads and meters move continuously.
-        ctx.request_repaint_after(Duration::from_millis(33));
+                resp
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Centred icon, title, text and an optional call-to-action button (returns its click).
+fn empty_state(
+    ui: &mut Ui,
+    theme: &Theme,
+    icon: Icon,
+    title: &str,
+    body: &str,
+    action: Option<&str>,
+) -> bool {
+    let p = theme.p;
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.18).clamp(8.0, 48.0));
+        let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 22.0, p.raised);
+        icons::paint(ui.painter(), r.shrink(12.0), icon, p.text_dim);
+        ui.add_space(space::XS);
+        ui.label(RichText::new(title).font(Theme::strong(15.0)).color(p.text));
+        ui.label(RichText::new(body).color(p.text_dim));
+        if let Some(a) = action {
+            ui.add_space(space::S);
+            clicked = ui
+                .add(
+                    Pad::new(theme, a)
+                        .with_icon(Icon::Search)
+                        .accent(theme.deck_a)
+                        .on(true)
+                        .solid(true)
+                        .size(180.0, 34.0),
+                )
+                .clicked();
+        }
+    });
+    clicked
+}
+
+/// Single-line text clipped to `rect` with an ellipsis.
+fn cell_text(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    right: bool,
+) {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 8.0).max(8.0));
+    let galley = painter.layout_job(job);
+    let y = rect.center().y - galley.size().y / 2.0;
+    let x = if right {
+        rect.right() - 8.0 - galley.size().x
+    } else {
+        rect.left()
+    };
+    painter.galley(pos2(x, y), galley, color);
+}
+
+/// Library table column layout.
+struct Columns {
+    xs: [f32; 9],
+}
+
+impl Columns {
+    fn new(width: f32) -> Self {
+        // Fixed columns; title and artist share what's left 60/40.
+        let fixed = [44.0, 0.0, 0.0, 72.0, 56.0, 64.0, 100.0, 80.0];
+        let rest = (width - fixed.iter().sum::<f32>()).max(160.0);
+        let widths = [
+            44.0,
+            rest * 0.58,
+            rest * 0.42,
+            72.0,
+            56.0,
+            64.0,
+            100.0,
+            80.0,
+        ];
+        let mut xs = [0.0; 9];
+        for (i, w) in widths.iter().enumerate() {
+            xs[i + 1] = xs[i] + w;
+        }
+        Columns { xs }
+    }
+
+    fn cells(&self, row: Rect) -> [Rect; 8] {
+        std::array::from_fn(|i| {
+            Rect::from_x_y_ranges(
+                row.left() + self.xs[i]..=row.left() + self.xs[i + 1],
+                row.y_range(),
+            )
+        })
+    }
+
+    fn headers(&self, row: Rect) -> [(Option<SortKey>, &'static str, Rect, bool); 8] {
+        let c = self.cells(row);
+        [
+            (None, "", c[0], false),
+            (Some(SortKey::Title), "TITLE", c[1], false),
+            (Some(SortKey::Artist), "ARTIST", c[2], false),
+            (Some(SortKey::Bpm), "BPM", c[3], true),
+            (Some(SortKey::Key), "KEY", c[4], true),
+            (Some(SortKey::Duration), "TIME", c[5], true),
+            (Some(SortKey::Added), "ADDED", c[6], true),
+            (None, "LOAD", c[7], false),
+        ]
+    }
+}
+
+fn db_text(db: f32) -> String {
+    if db.abs() < 0.05 {
+        "0 dB".into()
+    } else {
+        format!("{db:+.1}")
+    }
+}
+
+fn eq_text(db: f32) -> String {
+    if db <= -25.9 {
+        "kill".into()
+    } else {
+        db_text(db)
+    }
+}
+
+fn filter_text(v: f32) -> String {
+    if v.abs() < 0.01 {
+        "off".into()
+    } else if v < 0.0 {
+        format!("LP {:.0}", -v * 100.0)
+    } else {
+        format!("HP {:.0}", v * 100.0)
+    }
+}
+
+fn beats_label(b: f32) -> String {
+    match b {
+        x if (x - 0.25).abs() < 1e-3 => "1/4 b".into(),
+        x if (x - 0.5).abs() < 1e-3 => "1/2 b".into(),
+        x if (x - 0.75).abs() < 1e-3 => "3/4 b".into(),
+        x => format!("{x:.0} b"),
     }
 }
 
@@ -861,13 +2456,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn analysed_columns_show_the_value_or_the_status() {
-        use AnalysisStatus::*;
-        for status in [Pending, Done, Failed] {
-            assert_eq!(analysed_label(Some("8A".into()), status), "8A");
-        }
-        assert_eq!(analysed_label(None, Pending), "analysing…");
-        assert_eq!(analysed_label(None, Done), "–");
-        assert_eq!(analysed_label(None, Failed), "–");
+    fn knob_value_labels() {
+        assert_eq!(db_text(0.0), "0 dB");
+        assert_eq!(db_text(-3.25), "-3.2");
+        assert_eq!(eq_text(-26.0), "kill");
+        assert_eq!(filter_text(0.0), "off");
+        assert_eq!(filter_text(-0.5), "LP 50");
+        assert_eq!(filter_text(0.25), "HP 25");
+        assert_eq!(beats_label(0.25), "1/4 b");
+        assert_eq!(beats_label(2.0), "2 b");
+    }
+
+    #[test]
+    fn table_columns_fill_the_width() {
+        let c = Columns::new(1200.0);
+        assert!((c.xs[8] - 1200.0).abs() < 1e-3);
+        let cells = c.cells(Rect::from_min_size(pos2(10.0, 0.0), vec2(1200.0, 30.0)));
+        assert_eq!(cells[0].left(), 10.0);
+        assert!(cells[1].width() > cells[2].width());
     }
 }

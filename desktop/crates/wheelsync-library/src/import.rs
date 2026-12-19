@@ -83,6 +83,19 @@ pub fn fetch_youtube_track(
     dest_dir: &Path,
     progress: &mut dyn FnMut(DownloadEvent),
 ) -> Result<Track, FetchError> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    fetch_youtube_track_cancellable(backend, library, url, dest_dir, progress, &never)
+}
+
+/// [`fetch_youtube_track`] that gives up with [`YtError::Cancelled`] once `cancel` is set.
+pub fn fetch_youtube_track_cancellable(
+    backend: &dyn YouTubeBackend,
+    library: &Mutex<Library>,
+    url: &str,
+    dest_dir: &Path,
+    progress: &mut dyn FnMut(DownloadEvent),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Track, FetchError> {
     let video_id = parse_video_id(url).ok_or_else(|| YtError::InvalidUrl(url.to_owned()))?;
     if let Some(existing) = library
         .lock()
@@ -93,7 +106,7 @@ pub fn fetch_youtube_track(
         return Ok(existing);
     }
     std::fs::create_dir_all(dest_dir).map_err(YtError::Io)?;
-    let d = backend.download(url, dest_dir, progress)?;
+    let d = backend.download_cancellable(url, dest_dir, progress, cancel)?;
     let (artist, title) = derive_artist_title(&d.meta);
     let new = NewTrack {
         title: if title.is_empty() {

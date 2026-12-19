@@ -12,6 +12,9 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +69,9 @@ pub enum YtError {
     InvalidUrl(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// The download was cancelled by the user.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Source of searchable/downloadable audio.
@@ -79,6 +85,51 @@ pub trait YouTubeBackend: Send + Sync {
         dest_dir: &Path,
         progress: &mut dyn FnMut(DownloadEvent),
     ) -> Result<Downloaded, YtError>;
+
+    /// [`download`](Self::download) that stops as soon as possible once `cancel` is set,
+    /// returning [`YtError::Cancelled`]. The default can only notice between progress
+    /// events and after the download; [`YtDlp`] kills the subprocess.
+    fn download_cancellable(
+        &self,
+        url: &str,
+        dest_dir: &Path,
+        progress: &mut dyn FnMut(DownloadEvent),
+        cancel: &AtomicBool,
+    ) -> Result<Downloaded, YtError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(YtError::Cancelled);
+        }
+        let d = self.download(url, dest_dir, &mut |ev| {
+            if !cancel.load(Ordering::Relaxed) {
+                progress(ev)
+            }
+        })?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(YtError::Cancelled);
+        }
+        Ok(d)
+    }
+}
+
+/// How often a running download checks its cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Remove yt-dlp's leftovers (`<id>.*.part`, `.ytdl`, `.temp`) after a cancelled download.
+fn remove_partial_files(dest_dir: &Path, video_id: &str) {
+    let Ok(entries) = std::fs::read_dir(dest_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let partial = [".part", ".ytdl", ".temp"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+            || name.contains(".part-Frag");
+        if name.starts_with(video_id) && partial {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Extract an 11-character video id from a URL (watch, youtu.be, shorts, embed, music)
@@ -359,6 +410,19 @@ impl YouTubeBackend for YtDlp {
         dest_dir: &Path,
         progress: &mut dyn FnMut(DownloadEvent),
     ) -> Result<Downloaded, YtError> {
+        self.download_cancellable(url, dest_dir, progress, &AtomicBool::new(false))
+    }
+
+    fn download_cancellable(
+        &self,
+        url: &str,
+        dest_dir: &Path,
+        progress: &mut dyn FnMut(DownloadEvent),
+        cancel: &AtomicBool,
+    ) -> Result<Downloaded, YtError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(YtError::Cancelled);
+        }
         let url = Self::checked_url(url)?;
         if let Some(nf) = &self.ffmpeg_missing {
             return Err(YtError::NotInstalled(nf.clone()));
@@ -397,17 +461,46 @@ impl YouTubeBackend for YtDlp {
             let _ = stderr.read_to_string(&mut s);
             s
         });
-        let mut done = None;
-        for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
-            let line = line?;
-            if let Some(ev) = parse_progress_line(&line) {
-                progress(ev);
-            } else if let Some(d) = parse_done_line(&line) {
-                done = Some(d);
-            }
-        }
-        let status = child.wait()?;
+        let stdout = child.stdout.take().expect("piped");
+        let child = Mutex::new(child);
+        let finished = AtomicBool::new(false);
+        let (done, status) = std::thread::scope(|s| {
+            // Watchdog: kills yt-dlp (which closes its stdout and ends the read loop) when
+            // the user cancels, even while it prints nothing.
+            s.spawn(|| {
+                while !finished.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.lock().unwrap().kill();
+                        return;
+                    }
+                    std::thread::sleep(CANCEL_POLL);
+                }
+            });
+            let mut done = None;
+            let read = || -> std::io::Result<()> {
+                for line in BufReader::new(stdout).lines() {
+                    let line = line?;
+                    if let Some(ev) = parse_progress_line(&line) {
+                        progress(ev);
+                    } else if let Some(d) = parse_done_line(&line) {
+                        done = Some(d);
+                    }
+                }
+                Ok(())
+            };
+            let read_result = read();
+            finished.store(true, Ordering::Release);
+            let status = child.lock().unwrap().wait();
+            (read_result.map(|_| done), status)
+        });
         let stderr = err_thread.join().unwrap_or_default();
+        if cancel.load(Ordering::Relaxed) {
+            if let Some(id) = parse_video_id(&url) {
+                remove_partial_files(dest_dir, &id);
+            }
+            return Err(YtError::Cancelled);
+        }
+        let (done, status) = (done?, status?);
         if !status.success() {
             return Err(YtError::Failed {
                 code: status.code(),
@@ -634,6 +727,51 @@ mod tests {
             }) => assert!(stderr.contains("unavailable")),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// Cancelling kills a yt-dlp that is stuck printing nothing, and removes its partial file.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_kills_the_download() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-yt-dlp");
+        let part = dir.path().join("dQw4w9WgXcQ.m4a.part");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho 'WSPROG downloading 10 100 NA'\nexec sleep 30\n",
+                part.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let y = YtDlp {
+            binary: script,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let started = Instant::now();
+        let mut events = 0;
+        let r = y.download_cancellable(
+            "dQw4w9WgXcQ",
+            dir.path(),
+            &mut |_| {
+                events += 1;
+                flag.store(true, Ordering::Relaxed);
+            },
+            &cancel,
+        );
+        assert!(matches!(r, Err(YtError::Cancelled)), "{r:?}");
+        assert_eq!(events, 1);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!part.exists(), "partial file left behind");
+        // An already-cancelled flag never starts the program.
+        let r = y.download_cancellable("dQw4w9WgXcQ", dir.path(), &mut |_| {}, &cancel);
+        assert!(matches!(r, Err(YtError::Cancelled)));
     }
 
     /// Talks to the real YouTube via the installed yt-dlp + ffmpeg. Opt-in:

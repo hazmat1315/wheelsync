@@ -1,13 +1,29 @@
-//! Desktop UI: library browser + YouTube import, two deck panels with overview
-//! waveforms, a mixer strip and Link connection status.
+//! Desktop UI: two decks (platter, zoomed + overview waveforms with beat grid, transport,
+//! hot cues, loops, FX), a mixer strip (EQ, filter, faders, crossfader, level meters), the
+//! library table with YouTube search and downloads, Link connection status and pairing, and
+//! a Settings screen.
 //!
-//! The UI never touches audio directly; it sends [`ControlEvent`]s to the engine and
+//! The UI never touches audio directly; it sends `ControlEvent`s to the engine and
 //! renders the engine snapshot, exactly like a remote controller does.
+//!
+//! Look and feel live in [`theme`]; drawn controls in `widgets`; the pure maths behind them
+//! (waveform slices, beat grid, meter ballistics, sorting, settings) in modules with tests.
 
 mod app;
+#[cfg(any(test, feature = "demo"))]
+#[doc(hidden)]
+pub mod demo;
+pub mod icons;
+mod library;
+#[doc(hidden)]
+pub mod offscreen;
+mod settings_view;
+pub mod theme;
+pub mod waveform;
 mod widgets;
 
-pub use app::{UiDeps, WheelsyncApp};
+pub use app::{AudioInfo, DEFAULT_WINDOW, MIN_WINDOW, UiDeps, WheelsyncApp};
+pub use settings_view::DeviceLister;
 
 use std::panic::AssertUnwindSafe;
 use thiserror::Error;
@@ -56,8 +72,8 @@ pub fn run(deps: UiDeps) -> Result<(), UiError> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Wheelsync")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([960.0, 600.0]),
+            .with_inner_size(DEFAULT_WINDOW)
+            .with_min_inner_size(MIN_WINDOW),
         ..Default::default()
     };
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -91,5 +107,50 @@ mod tests {
         assert!(!display_available_from(Some(""), Some("  ")));
         assert!(display_available_from(Some("wayland-1"), None));
         assert!(display_available_from(None, Some(":0")));
+    }
+}
+
+#[cfg(test)]
+mod headless_tests {
+    use crate::demo::{self, Scene};
+    use crate::offscreen::Offscreen;
+    use crate::theme::Palette;
+
+    /// The whole UI lays out and paints without a display, in every main state, at the
+    /// minimum and default window sizes — drawing code can't panic unnoticed in CI.
+    #[test]
+    fn renders_every_screen_offscreen() {
+        let dir = tempfile::tempdir().unwrap();
+        for scene in [Scene::Performing, Scene::FirstRun] {
+            let d = demo::build(scene, dir.path().join("tools.conf"));
+            for [w, h] in [crate::MIN_WINDOW, crate::DEFAULT_WINDOW] {
+                let mut off = Offscreen::new(w, h, 1.0);
+                let mut app = demo::app(&d, &off.ctx);
+                for step in 0..6 {
+                    match step {
+                        3 => app.preview_settings(),
+                        4 => app.preview_youtube("x", demo::youtube_results("x")),
+                        _ => {}
+                    }
+                    off.frame(vec![], |ui| app.show(ui));
+                }
+                let out = off.frame(vec![], |ui| app.show(ui));
+                let img = off.rasterize(out, Palette::DARK.bg);
+                assert_eq!((img.width, img.height), (w as usize, h as usize));
+                // Something besides the background was drawn.
+                let bg = Palette::DARK.bg;
+                let differing = img
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|p| p[0] != bg.r() || p[1] != bg.g() || p[2] != bg.b())
+                    .count();
+                assert!(
+                    differing > img.width * img.height / 10,
+                    "{scene:?} {w}x{h}: mostly blank"
+                );
+            }
+        }
     }
 }

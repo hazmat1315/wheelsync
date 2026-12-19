@@ -1,0 +1,91 @@
+//! Render the UI offscreen (no window, no GPU) and write PNG previews.
+//!
+//! ```text
+//! cargo run -p wheelsync-ui --example screenshots --features demo -- ../reports/ui
+//! ```
+
+use std::path::{Path, PathBuf};
+use wheelsync_ui::demo::{self, Scene};
+use wheelsync_ui::offscreen::{Image, Offscreen};
+use wheelsync_ui::theme::Palette;
+use wheelsync_ui::{DEFAULT_WINDOW, WheelsyncApp};
+
+fn write_png(path: &Path, img: &Image) {
+    let file = std::fs::File::create(path).expect("create png");
+    let mut enc = png::Encoder::new(
+        std::io::BufWriter::new(file),
+        img.width as u32,
+        img.height as u32,
+    );
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::High);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(&img.rgba)
+        .unwrap();
+    println!("wrote {} ({}x{})", path.display(), img.width, img.height);
+}
+
+/// Run a few frames so layout settles, then rasterise the last one.
+fn shoot(app: &mut WheelsyncApp, off: &mut Offscreen, frames: usize) -> Image {
+    for _ in 0..frames - 1 {
+        off.frame(vec![], |ui| app.show(ui));
+    }
+    let out = off.frame(vec![], |ui| app.show(ui));
+    off.rasterize(out, Palette::DARK.bg)
+}
+
+fn main() {
+    let out_dir = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .unwrap_or_else(|| "reports/ui".into()),
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+    // Shown in the Settings window; never written (nothing clicks Save).
+    let conf = PathBuf::from("~/.local/share/wheelsync/tools.conf");
+    let [w, h] = DEFAULT_WINDOW;
+
+    // 1. Performing: both decks, library, an active download.
+    let d = demo::build(Scene::Performing, conf.clone());
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = demo::app(&d, &off.ctx);
+    app.preview_select(4);
+    app.preview_download(
+        "Night Drive (Extended Mix) — Lumen Avenue",
+        64.0,
+        2_350_000.0,
+    );
+    write_png(
+        &out_dir.join("01-performing.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+
+    // 2. Settings over the same view.
+    app.preview_settings();
+    write_png(
+        &out_dir.join("02-settings.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+
+    // 3. YouTube search results.
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = demo::app(&d, &off.ctx);
+    app.preview_youtube("night drive", demo::youtube_results("night drive"));
+    app.preview_download("Night Drive (Extended Mix)", 37.0, 1_180_000.0);
+    write_png(
+        &out_dir.join("03-youtube.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+
+    // 4. First run: empty library, nothing connected.
+    let first = demo::build(Scene::FirstRun, conf);
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = WheelsyncApp::with_context(&off.ctx, first.deps.clone());
+    app.preview_link_status(first.link.clone());
+    write_png(
+        &out_dir.join("04-first-run.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+}

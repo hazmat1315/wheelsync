@@ -85,8 +85,9 @@ enum Cmd {
     Doctor,
 }
 
-/// Name of the settings file, in the data directory, holding explicit program paths.
-const TOOLS_CONF: &str = "tools.conf";
+/// Name of the settings file, in the data directory: explicit program paths plus the
+/// Settings screen's audio and colour choices.
+const TOOLS_CONF: &str = wheelsync_library::settings::SETTINGS_FILE;
 
 impl Args {
     fn data_dir(&self) -> Result<PathBuf> {
@@ -152,16 +153,26 @@ enum AudioOut {
     Null(#[allow(dead_code)] NullOutput),
 }
 
-fn start_audio(no_audio: bool) -> (EngineHandle, AudioOut, String) {
+/// Start the engine on the device the settings pick (or the default), falling back to a
+/// silent paced output.
+fn start_audio(
+    no_audio: bool,
+    opts: &wheelsync_audio::output::OutputOptions,
+) -> (EngineHandle, AudioOut, wheelsync_ui::AudioInfo) {
     const FALLBACK_RATE: u32 = 48_000;
     #[cfg(feature = "audio-device")]
     if !no_audio {
-        if let Some(sr) = wheelsync_audio::output::default_output_sample_rate() {
+        if let Some(sr) = wheelsync_audio::output::output_sample_rate(opts) {
             let (engine, handle) = Engine::new(sr);
-            match wheelsync_audio::output::CpalOutput::start(engine) {
+            match wheelsync_audio::output::CpalOutput::start_with(engine, opts) {
                 Ok(out) => {
-                    let status = format!("device output, {sr} Hz, {} ch", out.channels);
-                    return (handle, AudioOut::Device(out), status);
+                    let info = wheelsync_ui::AudioInfo {
+                        status: format!("{}, {sr} Hz, {} ch", out.device_name, out.channels),
+                        device: Some(out.device_name.clone()),
+                        sample_rate: sr,
+                        buffer_frames: out.buffer_frames,
+                    };
+                    return (handle, AudioOut::Device(out), info);
                 }
                 Err(e) => {
                     tracing::warn!("audio device failed ({e}); falling back to silent output")
@@ -172,13 +183,23 @@ fn start_audio(no_audio: bool) -> (EngineHandle, AudioOut, String) {
         }
     }
     #[cfg(not(feature = "audio-device"))]
-    let _ = no_audio;
+    let _ = (no_audio, opts);
     let (engine, handle) = Engine::new(FALLBACK_RATE);
-    (
-        handle,
-        AudioOut::Null(NullOutput::start(engine, 256)),
-        format!("silent null output, {FALLBACK_RATE} Hz"),
-    )
+    let info = wheelsync_ui::AudioInfo {
+        status: format!("silent null output, {FALLBACK_RATE} Hz"),
+        device: None,
+        sample_rate: FALLBACK_RATE,
+        buffer_frames: None,
+    };
+    (handle, AudioOut::Null(NullOutput::start(engine, 256)), info)
+}
+
+/// Output device names for the Settings screen (listed on demand: enumerating can be slow).
+fn audio_device_lister() -> wheelsync_ui::DeviceLister {
+    #[cfg(feature = "audio-device")]
+    return std::sync::Arc::new(wheelsync_audio::output::output_device_names);
+    #[cfg(not(feature = "audio-device"))]
+    return std::sync::Arc::new(Vec::new);
 }
 
 fn default_name() -> String {
@@ -302,8 +323,14 @@ fn run(has_terminal: bool) -> Result<()> {
         }
     }
 
-    let (engine, _audio, audio_status) = start_audio(args.no_audio);
-    tracing::info!("audio: {audio_status}");
+    let settings_file = data_dir.join(TOOLS_CONF);
+    let settings = wheelsync_library::Settings::load(&settings_file);
+    let output_opts = wheelsync_audio::output::OutputOptions {
+        device: settings.audio_device.clone(),
+        buffer_frames: settings.audio_buffer_frames,
+    };
+    let (engine, _audio, audio) = start_audio(args.no_audio, &output_opts);
+    tracing::info!("audio: {}", audio.status);
     let hot_cue_saver = HotCueSaver::start(engine.clone(), library.clone());
     let _analysis = AnalysisQueue::start(library.clone());
 
@@ -382,8 +409,11 @@ fn run(has_terminal: bool) -> Result<()> {
             youtube,
             music_dir,
             link: link.as_ref().map(|l| l.status_handle()),
-            audio_status,
+            audio,
             tools_notice,
+            tools: resolutions,
+            settings_file,
+            list_audio_devices: audio_device_lister(),
         };
         if let Err(e) = wheelsync_ui::run(deps) {
             match e {

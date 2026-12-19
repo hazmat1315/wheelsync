@@ -46,7 +46,7 @@ The desktop always produces the audio. The iPad is a remote control and a headph
 | `wheelsync-audio` | `decode` (symphonia → stereo f32), `deck` (sample-accurate playhead, CDJ cue, loops, hot cues, scratch/bend jog, sync), `dsp` (RBJ biquads, isolator-style EQ, one-knob filter, crossfader curves, smoothing, soft clip), `fx` (tempo-synced echo, Freeverb-style reverb, LFO filter sweep), `analysis` (onset-autocorrelation BPM, comb-filter phase, 3-band waveforms), `key` (chroma + key-profile key detection), `engine` (mixer, cue bus, lock-free command queue, snapshot), `output` (in-memory sink, paced null output, cpal). |
 | `wheelsync-library` | SQLite schema with versioned migrations (tracks with beat grid and key, hot cues, playlists, FTS5 index kept in sync by triggers), CRUD and search, the `YouTubeBackend` trait, the `YtDlp` subprocess backend (search, metadata, download with progress, M4A extraction), and import with artist/title cleanup and de-duplication. |
 | `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), the active controller and viewer roles, 30 Hz state diffing, the headphone cue stream (Opus or PCM), mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track`, `HotCueSaver` and `AnalysisQueue` (background BPM, beat grid and key analysis of imports) services. |
-| `wheelsync-ui` | egui shell: library list and search, YouTube search and download with progress, two deck panels (overview waveform, transport, pitch, hot cues, loops, FX), mixer, and Link status with the pairing PIN. |
+| `wheelsync-ui` | egui desktop UI: two decks (jog platter, zoomed and overview waveforms with beat grid, transport, pitch fader, hot cues, loops, FX), mixer strip (trim/EQ/filter knobs, faders, level meters, crossfader), sortable library table, YouTube search and cancellable downloads, Link status and pairing PIN dialog, and a Settings screen. One theme module defines the whole look. |
 | `wheelsync` | Binary: CLI, data directory, audio device selection with null fallback, Link server, UI or `--headless`. |
 
 ## Install
@@ -123,7 +123,9 @@ An app opened from the Finder or the Dock doesn't get the `PATH` of your Termina
 
 (On Linux `./wheelsync/wheelsync doctor`, on Windows `Wheelsync.exe doctor`.) It prints the version, your OS, the settings file, the app log, and for each program either the path it found or `NOT FOUND` with every place it looked. On a Mac it does the lookup twice: once with your Terminal's `PATH` and once with the Finder's, which is the one the app gets when you double-click it. The app also writes the same information to its log each time it starts.
 
-**Tell the app where a program is.** Run `which yt-dlp` and `which ffmpeg` in Terminal, then put the paths in a file called `tools.conf` in the app's data folder:
+**Tell the app where a program is.** Open **Settings** (the gear at the top right of the window). Each program shows a green **detected** badge when the app found it by itself. To use a different copy, run `which yt-dlp` or `which ffmpeg` in Terminal and paste the path into its field. A badge says whether the path works. Save, then quit and reopen the app.
+
+Settings are kept in a file called `tools.conf` in the app's data folder, so you can also edit it by hand:
 
 | Computer | Data folder |
 |---|---|
@@ -136,6 +138,8 @@ An app opened from the Finder or the Dock doesn't get the `PATH` of your Termina
 yt-dlp = /opt/homebrew/bin/yt-dlp
 ffmpeg = /opt/homebrew/bin/ffmpeg
 ```
+
+The Settings screen also writes `audio_device`, `audio_buffer_frames`, `deck_a_color` and `deck_b_color` to the same file. It keeps your comments and any lines it doesn't know.
 
 Then quit and reopen the app. The `--yt-dlp` and `--ffmpeg` options and the `WHEELSYNC_YT_DLP`, `WHEELSYNC_FFMPEG` and `WHEELSYNC_FFPROBE` environment variables do the same when you start the app from a terminal, and take priority over the file.
 
@@ -171,6 +175,15 @@ Useful flags:
 | `--data-dir DIR`, `--music-dir DIR` | Override storage locations |
 | `--name NAME` | Name shown on the iPad (default: host name) |
 
+**Settings** (gear icon, top right) also picks the audio output device and buffer size (both apply at the next start) and the two deck colours (apply at once).
+
+**Screenshots** of the desktop UI are in [`reports/ui/`](reports/ui/). They are drawn offscreen with no window or GPU, from a demo scene with synthetic tracks. To make them again:
+
+```sh
+cd desktop
+cargo run -p wheelsync-ui --example screenshots --features demo -- ../reports/ui
+```
+
 Data lives in the OS data directory: `~/Library/Application Support/app.Wheelsync.Wheelsync` on macOS, `%APPDATA%\Wheelsync\Wheelsync\data` on Windows, and `~/.local/share/wheelsync` on Linux. It contains `library.sqlite`, `pairings.json`, `server_id` and `music/`.
 
 **Building without an audio device or ALSA headers** (e.g. a minimal CI box):
@@ -195,6 +208,7 @@ The tests cover:
 * Library CRUD, schema migration, hot cue and beat grid storage, background analysis of imports, FTS search, playlists, the fake yt-dlp backend, and a scripted stand-in yt-dlp binary.
 * Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM and Opus cue streams, stored hot cues, reconnect and replace, one active controller with read-only viewers.
 * The real binary in `--headless` mode: the Link line on stdout, a connection, and a clean stop on Ctrl-C.
+* Desktop UI without a display: every screen is laid out and painted offscreen at the minimum and default window sizes. Also tested: waveform slicing, beat-grid lines, meter ballistics, library sorting, download speed, settings persistence (comments kept) and the "detected" badges.
 
 ## Design notes
 
@@ -232,3 +246,5 @@ The tests cover:
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The desktop UI includes the **Inter** typeface by Rasmus Andersson and the Inter Project Authors. It is under the SIL Open Font License 1.1, in [`desktop/crates/wheelsync-ui/assets/fonts/Inter-OFL.txt`](desktop/crates/wheelsync-ui/assets/fonts/Inter-OFL.txt).

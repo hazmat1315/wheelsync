@@ -95,7 +95,39 @@ pub enum OutputError {
 }
 
 #[cfg(feature = "cpal")]
-pub use cpal_out::{CpalOutput, default_output_sample_rate};
+pub use cpal_out::{
+    CpalOutput, default_output_sample_rate, output_device_names, output_sample_rate,
+};
+
+/// Smallest and largest device buffer a user may ask for, in frames.
+pub const BUFFER_FRAMES_RANGE: std::ops::RangeInclusive<u32> = 64..=4096;
+
+/// Default device buffer: 256 frames ≈ 5.3 ms at 48 kHz, which keeps the
+/// control-to-audio budget (< 30 ms, see PROTOCOL.md) comfortable.
+pub const DEFAULT_BUFFER_FRAMES: u32 = 256;
+
+/// Which device to open and how large a buffer to ask it for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputOptions {
+    /// Device name as listed by `output_device_names`; `None` = the system default.
+    pub device: Option<String>,
+    /// Requested buffer in frames; `None` = [`DEFAULT_BUFFER_FRAMES`]. Clamped to
+    /// [`BUFFER_FRAMES_RANGE`].
+    pub buffer_frames: Option<u32>,
+}
+
+impl OutputOptions {
+    pub fn buffer_frames(&self) -> u32 {
+        self.buffer_frames
+            .unwrap_or(DEFAULT_BUFFER_FRAMES)
+            .clamp(*BUFFER_FRAMES_RANGE.start(), *BUFFER_FRAMES_RANGE.end())
+    }
+}
+
+/// Latency of one buffer, milliseconds.
+pub fn buffer_latency_ms(frames: u32, sample_rate: u32) -> f32 {
+    frames as f32 * 1000.0 / sample_rate.max(1) as f32
+}
 
 #[cfg(feature = "cpal")]
 mod cpal_out {
@@ -104,14 +136,47 @@ mod cpal_out {
     use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig};
     use std::sync::mpsc;
 
-    /// Requested device buffer: 256 frames ≈ 5.3 ms at 48 kHz, which keeps the
-    /// control-to-audio budget (< 30 ms, see PROTOCOL.md) comfortable.
-    pub const PREFERRED_BUFFER_FRAMES: u32 = 256;
+    use super::OutputOptions;
 
     /// Sample rate of the default output device, if there is one.
     pub fn default_output_sample_rate() -> Option<u32> {
-        let device = cpal::default_host().default_output_device()?;
+        output_sample_rate(&OutputOptions::default())
+    }
+
+    /// Sample rate of the device `opts` selects, if there is one.
+    pub fn output_sample_rate(opts: &OutputOptions) -> Option<u32> {
+        let device = pick_device(opts)?;
         Some(device.default_output_config().ok()?.sample_rate())
+    }
+
+    fn device_name(d: &cpal::Device) -> Option<String> {
+        d.description().ok().map(|desc| desc.name().to_owned())
+    }
+
+    /// Names of the output devices of the default host (for a settings picker).
+    pub fn output_device_names() -> Vec<String> {
+        let mut names: Vec<String> = cpal::default_host()
+            .output_devices()
+            .map(|ds| ds.filter_map(|d| device_name(&d)).collect())
+            .unwrap_or_default();
+        names.dedup();
+        names
+    }
+
+    /// The named device, or the default one when no name is set or the named one is gone.
+    fn pick_device(opts: &OutputOptions) -> Option<cpal::Device> {
+        let host = cpal::default_host();
+        if let Some(want) = &opts.device {
+            let found = host
+                .output_devices()
+                .ok()
+                .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)));
+            match found {
+                Some(d) => return Some(d),
+                None => tracing::warn!("audio device '{want}' not found; using the default"),
+            }
+        }
+        host.default_output_device()
     }
 
     /// Live device output. The cpal stream is created and kept on a dedicated thread
@@ -121,23 +186,35 @@ mod cpal_out {
         thread: Option<JoinHandle<()>>,
         pub sample_rate: u32,
         pub channels: u16,
+        /// Name of the device that is playing.
+        pub device_name: String,
+        /// Buffer size in frames, when the device accepted the requested one.
+        pub buffer_frames: Option<u32>,
     }
 
     impl CpalOutput {
-        /// Start output. `engine` must have been created at [`default_output_sample_rate`].
+        /// Start output on the default device. `engine` must have been created at
+        /// [`default_output_sample_rate`].
         pub fn start(engine: Engine) -> Result<CpalOutput, OutputError> {
+            Self::start_with(engine, &OutputOptions::default())
+        }
+
+        /// Start output on the device `opts` selects. `engine` must have been created at
+        /// [`output_sample_rate`] of the same options.
+        pub fn start_with(engine: Engine, opts: &OutputOptions) -> Result<CpalOutput, OutputError> {
+            let opts = opts.clone();
             let (init_tx, init_rx) = mpsc::channel();
             let (stop_tx, stop_rx) = mpsc::channel::<()>();
             let thread = std::thread::Builder::new()
                 .name("wheelsync-cpal".into())
                 .spawn(move || {
-                    match build_stream(engine) {
-                        Ok((stream, sr, ch)) => {
+                    match build_stream(engine, &opts) {
+                        Ok((stream, info)) => {
                             if let Err(e) = stream.play() {
                                 let _ = init_tx.send(Err(OutputError::Backend(e.to_string())));
                                 return;
                             }
-                            let _ = init_tx.send(Ok((sr, ch)));
+                            let _ = init_tx.send(Ok(info));
                             let _ = stop_rx.recv(); // park until stopped
                             drop(stream);
                         }
@@ -148,11 +225,13 @@ mod cpal_out {
                 })
                 .map_err(|e| OutputError::Backend(e.to_string()))?;
             match init_rx.recv() {
-                Ok(Ok((sample_rate, channels))) => Ok(CpalOutput {
+                Ok(Ok(info)) => Ok(CpalOutput {
                     stop_tx,
                     thread: Some(thread),
-                    sample_rate,
-                    channels,
+                    sample_rate: info.sample_rate,
+                    channels: info.channels,
+                    device_name: info.device_name,
+                    buffer_frames: info.buffer_frames,
                 }),
                 Ok(Err(e)) => {
                     let _ = thread.join();
@@ -172,10 +251,20 @@ mod cpal_out {
         }
     }
 
-    fn build_stream(engine: Engine) -> Result<(cpal::Stream, u32, u16), OutputError> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or(OutputError::NoDevice)?;
+    struct StreamInfo {
+        sample_rate: u32,
+        channels: u16,
+        device_name: String,
+        buffer_frames: Option<u32>,
+    }
+
+    fn build_stream(
+        engine: Engine,
+        opts: &OutputOptions,
+    ) -> Result<(cpal::Stream, StreamInfo), OutputError> {
+        let device = pick_device(opts).ok_or(OutputError::NoDevice)?;
+        let device_name = device_name(&device).unwrap_or_else(|| "audio device".into());
+        let frames = opts.buffer_frames();
         let default = device
             .default_output_config()
             .map_err(|e| OutputError::Backend(e.to_string()))?;
@@ -184,7 +273,7 @@ mod cpal_out {
         let fixed = StreamConfig {
             channels,
             sample_rate: sr,
-            buffer_size: BufferSize::Fixed(PREFERRED_BUFFER_FRAMES),
+            buffer_size: BufferSize::Fixed(frames),
         };
         let fmt = default.sample_format();
         // Some backends reject fixed buffer sizes; retry with the device default.
@@ -214,20 +303,25 @@ mod cpal_out {
                 }
             }
         };
-        let stream = match attempt(fixed) {
-            Ok(s) => s,
+        let (stream, buffer_frames) = match attempt(fixed) {
+            Ok(s) => (s, Some(frames)),
             Err(e) => {
-                tracing::info!(
-                    "fixed {PREFERRED_BUFFER_FRAMES}-frame buffer rejected ({e}); using device default"
-                );
-                attempt(StreamConfig {
+                tracing::info!("fixed {frames}-frame buffer rejected ({e}); using device default");
+                let s = attempt(StreamConfig {
                     channels,
                     sample_rate: sr,
                     buffer_size: BufferSize::Default,
-                })?
+                })?;
+                (s, None)
             }
         };
-        Ok((stream, sr, channels))
+        let info = StreamInfo {
+            sample_rate: sr,
+            channels,
+            device_name,
+            buffer_frames,
+        };
+        Ok((stream, info))
     }
 
     #[allow(clippy::result_large_err)]
@@ -307,6 +401,19 @@ mod tests {
         render_offline(&mut e, 2000, &mut sink);
         assert_eq!(sink.samples.len(), 4000);
         assert!((sink.samples[3999] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn buffer_option_is_clamped_and_defaulted() {
+        let mut o = OutputOptions::default();
+        assert_eq!(o.buffer_frames(), DEFAULT_BUFFER_FRAMES);
+        o.buffer_frames = Some(8);
+        assert_eq!(o.buffer_frames(), 64);
+        o.buffer_frames = Some(1 << 20);
+        assert_eq!(o.buffer_frames(), 4096);
+        o.buffer_frames = Some(512);
+        assert_eq!(o.buffer_frames(), 512);
+        assert!((buffer_latency_ms(480, 48_000) - 10.0).abs() < 1e-4);
     }
 
     #[test]
