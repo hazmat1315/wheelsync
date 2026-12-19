@@ -220,6 +220,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # history and tags for the patch notes
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -237,11 +240,12 @@ jobs:
             echo "::notice::$tag already exists, nothing to do"
             exit 0
           fi
+          tools/release-notes.sh desktop "$GITHUB_SHA" > notes.md
           gh release create "$tag" \
             --prerelease \
             --target "$GITHUB_SHA" \
             --title "Wheelsync desktop ${GITHUB_SHA::7}" \
-            --notes "Automated desktop build for macOS (Apple silicon), Linux (x86_64) and Windows (x64). The apps are not signed with a developer certificate: see [Install](https://github.com/$GH_REPO#install) for how to open them the first time." \
+            --notes-file notes.md \
             assets/Wheelsync-macos.zip \
             assets/Wheelsync-linux.tar.gz \
             assets/Wheelsync-windows.zip
