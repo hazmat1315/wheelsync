@@ -33,6 +33,8 @@ final class LinkController: ObservableObject {
     @Published private(set) var toasts: [Toast] = []
     @Published private(set) var cueMonitor: CueMonitorState = .off
     @Published private(set) var hasHeadphones = false
+    /// The headphone stream was accepted, but no audio has arrived for `cueStallTimeout`.
+    @Published private(set) var cueStalled = false
     @Published private var echo = ControlEcho()
 
     // MARK: High-rate state, polled by renderers instead of published
@@ -76,6 +78,10 @@ final class LinkController: ObservableObject {
     private static let libraryPollDelays = (first: 2.0, longest: 10.0)
     private static let youTubeTimeout = 45.0
     private static let loadTimeout = 30.0
+    /// A CueStreamRequest the desktop hasn't answered by then is reported, not waited on forever.
+    private static let cueAnswerTimeout = 2.0
+    /// Audio stops arriving this long: say so on the headphone buttons.
+    private static let cueStallTimeout = 1.0
 
     private var session: LinkSession
     private var transport: (any LinkTransport)?
@@ -107,6 +113,12 @@ final class LinkController: ObservableObject {
     /// What the running or requested headphone stream was asked for with.
     private var cueRequest = CueCodecTable.request
     private var cueAnswers = CueRequestTracker()
+    private var cueRequestedAt = 0.0
+    private var lastCueAudioAt = 0.0
+    /// A channel's headphone button started the stream, so un-cueing the last channel stops it.
+    private var cueStartedByDeck = false
+    /// The stream was on when the link dropped; ask again once it is back.
+    private var resumeCueMonitor = false
 
     init(
         store: any PairingStore,
@@ -251,6 +263,7 @@ final class LinkController: ObservableObject {
         store.lastServerID = nil
         run(session.stop())
         target = nil
+        resumeCueMonitor = false
     }
 
     func retryNow() {
@@ -443,6 +456,13 @@ final class LinkController: ObservableObject {
         reconcileHeldButtons()
         refreshLibrary()
         requestPlaylists()
+        if resumeCueMonitor {
+            resumeCueMonitor = false
+            let byDeck = cueStartedByDeck
+            if startCueMonitor() {
+                cueStartedByDeck = byDeck
+            }
+        }
     }
 
     private func lostLive() {
@@ -462,8 +482,12 @@ final class LinkController: ObservableObject {
         for index in downloads.indices where downloads[index].isActive {
             downloads[index].isInterrupted = true
         }
+        // The desktop drops the stream with the connection. Ask for it again after the reconnect
+        // instead of leaving the headphone buttons lit over silence.
+        resumeCueMonitor = cueMonitor == .requesting || cueMonitor == .playing
         stopCueOutput()
         cueMonitor = .off
+        cueStalled = false
     }
 
     /// After a reconnect, tell the server about touches that started or ended while we were away.
@@ -496,6 +520,7 @@ final class LinkController: ObservableObject {
         guard isLive else {
             return
         }
+        checkCueStream(time)
         planWaveforms(time)
         if library.isLoading && time - libraryRequestedAt > LinkController.libraryTimeout {
             library.requestID = nil
@@ -588,6 +613,12 @@ final class LinkController: ObservableObject {
         case .cueStreamConfig(let config):
             applyCueConfig(config)
         case .cueAudio(let packet):
+            if packet.streamID == cueReceiver?.streamID {
+                lastCueAudioAt = now
+                if cueStalled {
+                    cueStalled = false
+                }
+            }
             cueReceiver?.receive(packet)
             if cueReceiver?.isFailing == true {
                 cuePlaybackFailed()
@@ -634,7 +665,7 @@ final class LinkController: ObservableObject {
         cueHeldOnServer = []
         if cueMonitor == .requesting || cueMonitor == .playing {
             // Its button is out of reach for a viewer.
-            toggleCueMonitor()
+            stopCueMonitor()
         }
     }
 
@@ -739,7 +770,8 @@ final class LinkController: ObservableObject {
             }
             // Desktops from before Opus call the request malformed (§10.2).
             if cueMonitor == .requesting && !retryCueStreamAsPCM() {
-                cueMonitor = .unavailable(text)
+                stopCueOutput()
+                cueUnavailable(text.isEmpty ? "The desktop refused the request." : text)
             }
         case .libraryPoll:
             // Nobody asked for it; the next one may work.
@@ -779,9 +811,43 @@ final class LinkController: ObservableObject {
         edit(id, id.defaultValue)
     }
 
+    /// What the channel's headphone button should show.
+    func cueStatus(_ deck: DeckID) -> CueToggleStatus {
+        return CueToggleStatus(
+            isCued: value(.headphoneCue(deck)) > 0.5, monitor: cueMonitor,
+            hasHeadphones: hasHeadphones, isStalled: cueStalled)
+    }
+
+    /// Cues the channel on the desktop and makes sure the cue reaches this iPad: the first channel
+    /// cued starts the headphone stream (or retries one that failed), and un-cueing the last one
+    /// stops a stream started this way. Before bug session M this only routed the channel to the
+    /// desktop's cue bus, which nothing was listening to unless "iPad phones" had been tapped too.
     func toggleHeadphoneCue(_ deck: DeckID) {
+        guard isLive else {
+            showToast("Headphone cue: not connected to the desktop.", true)
+            return
+        }
+        guard canControl else {
+            showToast("Viewing only: take control to cue a deck.", true)
+            return
+        }
         let id = ControlID.headphoneCue(deck)
-        edit(id, value(id) > 0.5 ? 0 : 1)
+        let cueing = value(id) <= 0.5
+        edit(id, cueing ? 1 : 0)
+        if cueing {
+            switch cueMonitor {
+            case .off, .unavailable:
+                if startCueMonitor() {
+                    cueStartedByDeck = true
+                }
+            case .requesting, .playing:
+                break
+            }
+        } else if cueStartedByDeck,
+            !DeckID.allCases.contains(where: { $0 != deck && value(.headphoneCue($0)) > 0.5 })
+        {
+            stopCueMonitor()
+        }
     }
 
     /// Changes the fader range without changing the tempo (as far as the new range allows).
@@ -1101,16 +1167,64 @@ final class LinkController: ObservableObject {
 
     // MARK: - Headphone monitoring
 
+    /// The "iPad phones" button. From "unavailable" it tries again: the cause (a busy engine, the
+    /// desktop's sound card, a dropped link) is often gone by the next tap.
     func toggleCueMonitor() {
         switch cueMonitor {
-        case .off:
-            requestCueStream(CueCodecTable.request)
+        case .off, .unavailable:
+            startCueMonitor()
         case .requesting, .playing:
+            stopCueMonitor()
+        }
+        cueStartedByDeck = false
+    }
+
+    /// Asks for the stream, or says why it can't. False if nothing was sent.
+    @discardableResult
+    private func startCueMonitor() -> Bool {
+        // Not `isLive`: that is published after the effects run, and this runs in `becameLive`.
+        guard session.phase == .live else {
+            showToast("Headphone cue: not connected to the desktop.", true)
+            return false
+        }
+        guard requestCueStream(CueCodecTable.request) else {
+            cueUnavailable("The request couldn't be sent to the desktop.")
+            return false
+        }
+        updateHeadphones()
+        if !hasHeadphones {
+            showToast("Plug headphones into the iPad to hear the cue.", false)
+        }
+        return true
+    }
+
+    private func stopCueMonitor() {
+        sendCueRequest(.stop)
+        stopCueOutput()
+        cueMonitor = .off
+        cueStalled = false
+        cueStartedByDeck = false
+    }
+
+    /// Every way the stream fails ends here, so none of them is silent.
+    private func cueUnavailable(_ reason: String) {
+        cueMonitor = .unavailable(reason)
+        cueStalled = false
+        showToast("Headphone cue: \(reason)", true)
+    }
+
+    /// Unanswered requests and streams that went quiet.
+    private func checkCueStream(_ time: Double) {
+        if cueMonitor == .requesting && time - cueRequestedAt > LinkController.cueAnswerTimeout {
+            // A late answer is then for an overtaken request and ignored.
             sendCueRequest(.stop)
             stopCueOutput()
-            cueMonitor = .off
-        case .unavailable:
-            break
+            cueUnavailable("The desktop didn't answer.")
+        }
+        let stalled =
+            cueMonitor == .playing && time - lastCueAudioAt > LinkController.cueStallTimeout
+        if cueStalled != stalled {
+            cueStalled = stalled
         }
     }
 
@@ -1133,6 +1247,7 @@ final class LinkController: ObservableObject {
             return false
         }
         cueRequest = request
+        cueRequestedAt = now
         cueMonitor = .requesting
         return true
     }
@@ -1147,13 +1262,15 @@ final class LinkController: ObservableObject {
         return requestCueStream(.pcmFallback)
     }
 
-    private func cuePlaybackFailed() {
+    /// `detail` is the system's reason, when there is one worth showing.
+    private func cuePlaybackFailed(detail: String? = nil) {
         if retryCueStreamAsPCM() {
             return
         }
         sendCueRequest(.stop)
         stopCueOutput()
-        cueMonitor = .unavailable("This iPad can't play the stream the desktop offered.")
+        let reason = "This iPad can't play the stream the desktop offered."
+        cueUnavailable(detail.map { "\(reason) (\($0))" } ?? reason)
     }
 
     private func applyCueConfig(_ config: CueStreamConfig) {
@@ -1166,19 +1283,29 @@ final class LinkController: ObservableObject {
         }
         guard config.accepted else {
             stopCueOutput()
-            cueMonitor = .unavailable(
+            cueUnavailable(
                 config.reason.isEmpty ? "The desktop has no headphone stream." : config.reason)
             return
         }
+        let receiver: CueStreamReceiver
         do {
-            let receiver = try CueStreamReceiver(config: config)
-            try cueOutput.start(buffer: receiver.buffer, sampleRate: Double(config.sampleRate))
-            cueReceiver = receiver
-            cueMonitor = .playing
-            updateHeadphones()
+            receiver = try CueStreamReceiver(config: config)
         } catch {
             cuePlaybackFailed()
+            return
         }
+        do {
+            // Audio session and engine: their errors are the only clue, so pass them on.
+            try cueOutput.start(buffer: receiver.buffer, sampleRate: Double(config.sampleRate))
+        } catch {
+            cuePlaybackFailed(detail: error.localizedDescription)
+            return
+        }
+        cueReceiver = receiver
+        lastCueAudioAt = now
+        cueStalled = false
+        cueMonitor = .playing
+        updateHeadphones()
     }
 
     private func stopCueOutput() {

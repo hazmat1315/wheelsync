@@ -1443,3 +1443,120 @@ async fn cue_stream_answers_name_their_request() {
     assert_eq!(answers, [(7, true), (8, false), (9, true)]);
     h.server.shutdown().await;
 }
+
+/// Left channel of the next `count` PCM packets of `cfg`'s stream, after skipping `skip`.
+async fn next_pcm(c: &mut Client, cfg: &CueStreamConfig, skip: usize, count: usize) -> Vec<f64> {
+    let mut seen = 0;
+    let mut left = vec![];
+    until(c, |m| {
+        if let Message::CueAudio {
+            stream_id, payload, ..
+        } = m
+        {
+            assert_eq!(*stream_id, cfg.stream_id);
+            seen += 1;
+            if seen > skip {
+                left.extend(
+                    payload
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|f| i16::from_le_bytes([f[0], f[1]]) as f64 / 32767.0),
+                );
+            }
+        }
+        (seen == skip + count).then_some(())
+    })
+    .await;
+    left
+}
+
+async fn mixer_cue(c: &mut Client, deck: DeckId, cued: bool) {
+    until(c, |m| match m {
+        Message::MixerState(s) if s.channels[deck.index()].cue == cued => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// The owner's order (bug session M): the iPad's headphone stream is already running, deck A is
+/// on air, and then the channel's headphone button is tapped. The stream must switch from
+/// silence to deck B within a few packets, and back to silence when the button is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cueing_a_deck_while_streaming_brings_it_into_the_headphones() {
+    let h = start().await;
+    let (mut c, _) = pair(&h, 1).await;
+    load(&mut c, 10, DeckId::A, h.track_id).await;
+    load(&mut c, 11, DeckId::B, h.chord_id).await;
+    control(&mut c, 12, ControlEvent::Crossfader { position: -1.0 }).await;
+    for deck in DeckId::ALL {
+        let action = TransportAction::Play;
+        control(&mut c, 13, ControlEvent::Transport { deck, action }).await;
+    }
+
+    let cfg = request_cue(&mut c, 20, CueCodec::PcmS16, 2, 0).await;
+    assert!(cfg.accepted, "{}", cfg.reason);
+    // Nothing is cued and the headphone mix is "cue only": exact silence, but packets flow.
+    let before = next_pcm(&mut c, &cfg, 0, 20).await;
+    assert!(before.iter().all(|x| *x == 0.0), "silence before cueing");
+
+    let cue_b = |enabled| ControlEvent::HeadphoneCue {
+        deck: DeckId::B,
+        enabled,
+    };
+    control(&mut c, 21, cue_b(true)).await;
+    mixer_cue(&mut c, DeckId::B, true).await;
+    // A few packets may still hold audio from before the switch.
+    let cued = next_pcm(&mut c, &cfg, 5, 100).await;
+    assert_is_chord(&cued);
+
+    control(&mut c, 22, cue_b(false)).await;
+    mixer_cue(&mut c, DeckId::B, false).await;
+    let after = next_pcm(&mut c, &cfg, 5, 20).await;
+    assert!(after.iter().all(|x| *x == 0.0), "silence after uncueing");
+    h.server.shutdown().await;
+}
+
+/// A desktop whose sound card has stopped calling the engine ends the stream with a reason,
+/// instead of accepting it and sending nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_sound_card_ends_the_stream_with_a_reason() {
+    let mut h = start().await;
+    h.server.shutdown().await;
+    // The engine exists but nothing renders it.
+    let (_engine, handle) = Engine::new(48_000);
+    let cfg = LinkConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        mdns: false,
+        fixed_pin: Some(PIN.into()),
+        heartbeat_timeout: Duration::from_secs(120),
+        ..Default::default()
+    };
+    let ctx = LinkContext {
+        engine: handle,
+        library: Arc::new(Mutex::new(Library::open_in_memory().unwrap())),
+        youtube: Arc::new(FakeYt),
+        music_dir: std::env::temp_dir(),
+    };
+    h.server = LinkServer::start(cfg, ctx).await.unwrap();
+    let (mut c, _) = pair(&h, 1).await;
+
+    let started = std::time::Instant::now();
+    let cfg = request_cue(&mut c, 20, CueCodec::PcmS16, 2, 0).await;
+    assert!(cfg.accepted, "{}", cfg.reason);
+    let ended = until(&mut c, |m| match m {
+        Message::CueAudio { .. } => panic!("no audio was rendered"),
+        Message::CueStreamConfig(end) => Some(end.clone()),
+        _ => None,
+    })
+    .await;
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(!ended.accepted);
+    assert_eq!(
+        (ended.stream_id, ended.request_id),
+        (cfg.stream_id, cfg.request_id)
+    );
+    assert!(ended.reason.contains("sound output"), "{}", ended.reason);
+    assert!((0.9..3.0).contains(&elapsed), "ended after {elapsed} s");
+    h.server.shutdown().await;
+}

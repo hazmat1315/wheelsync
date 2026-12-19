@@ -100,9 +100,14 @@ final class FakeBrowser: DesktopBrowsing {
 final class FakeCueOutput: CueOutput {
     var onRouteChange: (() -> Void)?
     var hasHeadphones = true
+    /// Thrown by `start`, as the audio session or engine might.
+    var startError: Error?
     private(set) var buffer: CueJitterBuffer?
 
     func start(buffer: CueJitterBuffer, sampleRate: Double) throws {
+        if let error = startError {
+            throw error
+        }
         self.buffer = buffer
     }
 

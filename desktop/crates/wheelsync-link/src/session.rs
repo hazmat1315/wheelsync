@@ -771,10 +771,15 @@ impl Session {
             return true;
         };
         let mut packets = vec![];
-        if stream.poll(&mut packets).is_err() {
+        if let Err(end) = stream.poll(&mut packets, Instant::now()) {
+            tracing::warn!(
+                "headphone stream {} ended: {}",
+                stream.config().stream_id,
+                end.reason()
+            );
             let config = CueStreamConfig {
                 accepted: false,
-                reason: "too many headphone streams, or the audio engine stopped".into(),
+                reason: end.reason().into(),
                 ..stream.config()
             };
             self.cue = None;

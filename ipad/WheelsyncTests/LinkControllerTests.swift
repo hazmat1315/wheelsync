@@ -811,4 +811,230 @@ struct LinkControllerTests {
         #expect(rig.link.cueMonitor == .off)
         #expect(rig.cueOutput.buffer == nil)
     }
+
+    // MARK: Channel headphone buttons (bug session M)
+
+    private func mixer(cued decks: Set<DeckID>) -> LinkMessage {
+        var state = MixerState()
+        for deck in decks {
+            state.channels[deck.index].cue = true
+        }
+        return .mixerState(state)
+    }
+
+    private func headphoneCues(_ rig: Rig) -> [LinkMessage] {
+        return rig.transport.messages.filter { message in
+            if case .headphoneCue = message {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// The owner's report: the channel button cued the deck on the desktop, but nothing played on
+    /// the iPad until a second button ("iPad phones") was also found and tapped.
+    @Test func cueingADeckStartsTheHeadphoneStream() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.b)
+        #expect(headphoneCues(rig) == [.headphoneCue(.b, enabled: true)])
+        #expect(cueRequests(rig) == [.opus])
+        #expect(rig.link.cueMonitor == .requesting)
+        #expect(rig.link.cueStatus(.b) == .requesting)
+        #expect(rig.link.cueStatus(.a) == .off)
+
+        rig.transport.serverSends(mixer(cued: [.b]))
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        #expect(rig.link.cueMonitor == .playing)
+        #expect(rig.cueOutput.buffer != nil)
+        #expect(rig.link.cueStatus(.b) == .streaming)
+        #expect(rig.link.toasts.isEmpty)
+
+        // Un-cueing the last channel stops the stream it started.
+        rig.advance(0.5)
+        rig.link.toggleHeadphoneCue(.b)
+        #expect(headphoneCues(rig).last == .headphoneCue(.b, enabled: false))
+        #expect(cueRequests(rig).last == .stop)
+        #expect(rig.link.cueMonitor == .off)
+        #expect(rig.cueOutput.buffer == nil)
+    }
+
+    @Test func theStreamStaysWhileAnotherChannelIsCued() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.link.toggleHeadphoneCue(.b)
+        #expect(cueRequests(rig) == [.opus], "one stream for both")
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        rig.transport.serverSends(mixer(cued: [.a, .b]))
+        rig.advance(0.5)
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(cueRequests(rig) == [.opus])
+        #expect(rig.link.cueMonitor == .playing)
+    }
+
+    @Test func aStreamStartedWithItsOwnButtonOutlivesTheChannelButtons() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        rig.link.toggleHeadphoneCue(.a)
+        rig.transport.serverSends(mixer(cued: [.a]))
+        rig.advance(0.5)
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(cueRequests(rig) == [.opus])
+        #expect(rig.link.cueMonitor == .playing)
+    }
+
+    @Test func aDeclineShowsOnTheChannelAndAsAToastAndCanBeRetried() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.transport.serverSends(mixer(cued: [.a]))
+        rig.transport.serverSends(.cueStreamConfig(Self.refusal))
+        #expect(rig.link.cueMonitor == .unavailable("not yet"))
+        #expect(rig.link.cueStatus(.a) == .unavailable("not yet"))
+        #expect(rig.link.cueStatus(.a).isWarning)
+        #expect(rig.link.toasts.last?.text == "Headphone cue: not yet")
+        #expect(rig.link.toasts.last?.isWarning == true)
+
+        // Not a dead end: the monitor button asks again.
+        rig.link.toggleCueMonitor()
+        #expect(cueRequests(rig) == [.opus, .opus])
+        #expect(rig.link.cueMonitor == .requesting)
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        #expect(rig.link.cueStatus(.a) == .streaming)
+    }
+
+    @Test func cueingAgainAfterAFailureRetries() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.transport.serverSends(mixer(cued: [.a]))
+        rig.transport.serverSends(.cueStreamConfig(Self.refusal))
+        rig.advance(0.5)
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(headphoneCues(rig).last == .headphoneCue(.a, enabled: false))
+        #expect(rig.link.cueMonitor == .off)
+        rig.transport.serverSends(mixer(cued: []))
+        rig.advance(0.5)
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(cueRequests(rig) == [.opus, .stop, .opus])
+        #expect(rig.link.cueMonitor == .requesting)
+    }
+
+    @Test func anUnansweredRequestIsReportedWithinTwoSeconds() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.advance(1)
+        #expect(rig.link.cueMonitor == .requesting)
+        rig.advance(1.1)
+        #expect(rig.link.cueMonitor == .unavailable("The desktop didn't answer."))
+        #expect(cueRequests(rig).last == .stop)
+        #expect(rig.link.toasts.contains { $0.text.contains("didn't answer") })
+    }
+
+    @Test func aStreamThatGoesQuietIsFlaggedUntilAudioReturns() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.transport.serverSends(mixer(cued: [.a]))
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        rig.advance(0.6)
+        #expect(!rig.link.cueStalled)
+        rig.advance(0.6)
+        #expect(rig.link.cueStalled)
+        #expect(rig.link.cueStatus(.a) == .stalled)
+        rig.transport.serverSends(
+            .cueAudio(CueAudio(streamID: 3, seq: 0, ptsSamples: 0, payload: [0, 0, 0, 0])))
+        #expect(!rig.link.cueStalled)
+        #expect(rig.link.cueStatus(.a) == .streaming)
+        // Another stream's packets don't count.
+        rig.advance(1.2)
+        rig.transport.serverSends(
+            .cueAudio(CueAudio(streamID: 9, seq: 0, ptsSamples: 0, payload: [0, 0, 0, 0])))
+        #expect(rig.link.cueStalled)
+    }
+
+    @Test func withoutHeadphonesTheChannelSaysSo() {
+        let rig = Rig()
+        rig.cueOutput.hasHeadphones = false
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(rig.link.toasts.last?.text == "Plug headphones into the iPad to hear the cue.")
+        rig.transport.serverSends(mixer(cued: [.a]))
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        #expect(rig.link.cueStatus(.a) == .noHeadphones)
+
+        // Wired or Bluetooth, plugging them in is noticed.
+        rig.cueOutput.hasHeadphones = true
+        rig.cueOutput.onRouteChange?()
+        #expect(rig.link.cueStatus(.a) == .streaming)
+        rig.cueOutput.hasHeadphones = false
+        rig.cueOutput.onRouteChange?()
+        #expect(rig.link.cueStatus(.a) == .noHeadphones)
+    }
+
+    @Test func aDeckCuedElsewhereSaysThisIPadIsNotListening() {
+        let rig = Rig()
+        rig.goLive()
+        rig.transport.serverSends(mixer(cued: [.b]))
+        #expect(rig.link.cueStatus(.b) == .notMonitored)
+        #expect(rig.link.cueStatus(.a) == .off)
+    }
+
+    @Test func playbackThatCannotStartSaysWhy() {
+        let rig = Rig()
+        rig.cueOutput.startError = CueDecoderError.unsupportedFormat("audio session")
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        // Opus was asked for first, so PCM is tried before giving up.
+        #expect(cueRequests(rig).last == .pcmFallback)
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        var reason = ""
+        if case .unavailable(let text) = rig.link.cueMonitor {
+            reason = text
+        }
+        #expect(reason.hasPrefix("This iPad can't play the stream the desktop offered. ("))
+        #expect(rig.link.toasts.contains { $0.text.contains("can't play") })
+    }
+
+    @Test func theChannelButtonIsNeverSilentWhenItCannotWork() {
+        let rig = Rig()
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(rig.link.toasts.last?.text == "Headphone cue: not connected to the desktop.")
+        goViewing(rig)
+        rig.link.toggleHeadphoneCue(.a)
+        #expect(rig.transport.messages.isEmpty)
+        #expect(rig.link.toasts.last?.text == "Viewing only: take control to cue a deck.")
+    }
+
+    @Test func theStreamComesBackAfterALinkDrop() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleHeadphoneCue(.a)
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        #expect(rig.link.cueMonitor == .playing)
+        rig.transport.serverCloses()
+        #expect(rig.link.cueMonitor == .off)
+        #expect(rig.cueOutput.buffer == nil)
+        rig.advance(1)
+        rig.finishHandshake()
+        #expect(cueRequests(rig) == [.opus])
+        #expect(rig.link.cueMonitor == .requesting)
+    }
+
+    @Test func aDeliberateDisconnectDoesNotResumeTheStream() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        rig.link.disconnect()
+        rig.link.connect(to: Rig.desktop())
+        rig.finishHandshake()
+        #expect(cueRequests(rig).isEmpty)
+        #expect(rig.link.cueMonitor == .off)
+    }
 }

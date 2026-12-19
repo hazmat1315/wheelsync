@@ -20,6 +20,19 @@ final class CuePlayer: CueOutput {
     private var engine: AVAudioEngine?
     private var current: (buffer: CueJitterBuffer, sampleRate: Double)?
     private var observers: [NSObjectProtocol] = []
+    /// Lives as long as the player, so plugging headphones in or out is noticed while the stream
+    /// is off too (the buttons say "Plug in phones" before anything plays).
+    private var routeObserver: NSObjectProtocol?
+
+    init() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.onRouteChange?()
+            }
+        }
+    }
 
     var hasHeadphones: Bool {
         let personal: [AVAudioSession.Port] = [

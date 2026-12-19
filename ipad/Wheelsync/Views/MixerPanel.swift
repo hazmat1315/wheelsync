@@ -63,8 +63,8 @@ struct ChannelStrip: View {
         return Theme.accent(deck)
     }
 
-    private var isCueing: Bool {
-        return link.value(.headphoneCue(deck)) > 0.5
+    private var cueStatus: CueToggleStatus {
+        return link.cueStatus(deck)
     }
 
     var body: some View {
@@ -85,7 +85,7 @@ struct ChannelStrip: View {
                     HStack(spacing: 14) {
                         low
                         filter
-                        cueButton.frame(width: 44, height: 40)
+                        cueButton.frame(width: 58, height: 52)
                     }
                 }
                 volume
@@ -100,7 +100,7 @@ struct ChannelStrip: View {
                     filter
                 }
                 VStack(spacing: 6) {
-                    cueButton.frame(height: 36)
+                    cueButton.frame(height: 46)
                     volume
                 }
             }
@@ -111,7 +111,7 @@ struct ChannelStrip: View {
                 mid
                 low
                 filter
-                cueButton.frame(height: 36)
+                cueButton.frame(height: 46)
                 volume.frame(minHeight: 90)
             }
         }
@@ -137,13 +137,35 @@ struct ChannelStrip: View {
         return Knob(id: .filter(deck), label: "FILTER", tint: Theme.warning)
     }
 
+    /// Lit when the channel is cued; the caption says whether that reaches the iPad's headphones.
     private var cueButton: some View {
-        return PressPad(
-            name: "Headphone cue deck \(deck.label)", onPress: { link.toggleHeadphoneCue(deck) }
-        ) { pressed in
-            PadFace(
-                text: "", symbol: "headphones", tint: Theme.warning, isOn: isCueing,
-                isPressed: pressed)
+        let status = cueStatus
+        return VStack(spacing: 2) {
+            PressPad(
+                name: "Headphone cue deck \(deck.label)",
+                onPress: { link.toggleHeadphoneCue(deck) }
+            ) { pressed in
+                PadFace(
+                    text: "", symbol: cueSymbol(status), tint: Theme.warning, isOn: status.isCued,
+                    isPressed: pressed)
+            }
+            .accessibilityValue(status.detail)
+            Text(status.label)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(status.isWarning ? Theme.warning : Theme.dimText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(height: 10)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func cueSymbol(_ status: CueToggleStatus) -> String {
+        switch status {
+        case .off, .streaming, .requesting:
+            return "headphones"
+        case .noHeadphones, .stalled, .unavailable, .notMonitored:
+            return "exclamationmark.triangle.fill"
         }
     }
 
@@ -197,9 +219,13 @@ struct MonitorButton: View {
     private var caption: String {
         switch link.cueMonitor {
         case .off: return "iPad phones"
-        case .requesting: return "Starting"
-        case .playing: return link.hasHeadphones ? "On" : "Plug in phones"
-        case .unavailable: return "Not available"
+        case .requesting: return "Starting…"
+        case .playing:
+            if link.cueStalled {
+                return "No audio"
+            }
+            return link.hasHeadphones ? "On" : "Plug in phones"
+        case .unavailable: return "Failed · retry"
         }
     }
 
@@ -211,7 +237,7 @@ struct MonitorButton: View {
                     isPressed: pressed)
             }
             .frame(height: 34)
-            .opacity(isUnavailable ? 0.35 : 1)
+            .opacity(isUnavailable ? 0.6 : 1)
             Text(caption)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(Theme.dimText)
@@ -220,11 +246,8 @@ struct MonitorButton: View {
         }
     }
 
+    /// From "unavailable" this tries again; a new failure shows its reason as a toast.
     private func press() {
-        if case .unavailable(let reason) = link.cueMonitor {
-            link.showToast("Headphone monitoring: \(reason)", false)
-        } else {
-            link.toggleCueMonitor()
-        }
+        link.toggleCueMonitor()
     }
 }

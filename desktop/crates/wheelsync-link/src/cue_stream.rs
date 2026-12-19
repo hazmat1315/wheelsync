@@ -2,12 +2,16 @@
 //! packets of signed 16-bit little-endian PCM or Opus.
 
 use crate::resample::Resampler;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wheelsync_audio::{CueBlock, CueTap, TapClosed};
 use wheelsync_core::protocol::{CueCodec, CueStreamConfig, Message};
 
 /// How often a session collects rendered audio. One device block is about 5 ms.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// The engine renders all the time, even with both decks stopped, so this long without a block
+/// means the sound card has stopped calling it (unplugged, switched, asleep). The stream is
+/// then ended with a reason instead of leaving the client listening to nothing.
+pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// 10 ms at 48 kHz.
 pub(crate) const FRAMES_PER_PACKET: usize = 480;
 /// Opus streams always run at this rate (§10.3).
@@ -248,12 +252,41 @@ impl Packetizer {
     }
 }
 
+/// Why a running stream ended on the server's side. Sent to the client as the `reason` of a
+/// CueStreamConfig with `accepted = false` (PROTOCOL.md §10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamEnd {
+    /// The engine dropped the tap: it stopped, or had no room for another listener.
+    EngineGone,
+    /// No audio for [`STALL_TIMEOUT`].
+    Stalled,
+}
+
+impl StreamEnd {
+    pub fn reason(self) -> &'static str {
+        match self {
+            StreamEnd::EngineGone => "too many headphone streams, or the audio engine stopped",
+            StreamEnd::Stalled => {
+                "the desktop's sound output stopped; check its audio device, then try again"
+            }
+        }
+    }
+}
+
+impl From<TapClosed> for StreamEnd {
+    fn from(_: TapClosed) -> Self {
+        StreamEnd::EngineGone
+    }
+}
+
 /// A running stream of one session. Dropping it stops the engine's feed.
 pub(crate) struct CueStream {
     tap: CueTap,
     packetizer: Packetizer,
     /// The client's id for the request that started this stream.
     request_id: u32,
+    /// When the engine last delivered audio (or the stream started).
+    last_audio: Instant,
 }
 
 impl CueStream {
@@ -262,6 +295,7 @@ impl CueStream {
             tap,
             packetizer: Packetizer::new(stream_id, encoder),
             request_id,
+            last_audio: Instant::now(),
         }
     }
 
@@ -281,10 +315,17 @@ impl CueStream {
         }
     }
 
-    /// Append the packets completed since the last call.
-    pub fn poll(&mut self, out: &mut Vec<Message>) -> Result<(), TapClosed> {
+    /// Append the packets completed since the last call. Fails once the stream can't go on.
+    pub fn poll(&mut self, out: &mut Vec<Message>, now: Instant) -> Result<(), StreamEnd> {
+        let mut got_audio = false;
         while let Some(block) = self.tap.try_next()? {
             self.packetizer.push(&block, out);
+            got_audio = true;
+        }
+        if got_audio {
+            self.last_audio = now;
+        } else if now.saturating_duration_since(self.last_audio) > STALL_TIMEOUT {
+            return Err(StreamEnd::Stalled);
         }
         Ok(())
     }
@@ -323,6 +364,36 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect()
+    }
+
+    /// A sound card that stops calling the engine must end the stream with a reason, not leave
+    /// the client listening to nothing.
+    #[test]
+    fn a_stream_without_audio_ends_with_a_reason() {
+        let (mut engine, handle) = wheelsync_audio::Engine::new(48_000);
+        let tap = handle.tap_cue().unwrap();
+        let encoder = Encoder::new(CueCodec::PcmS16, 48_000, 2, 0).unwrap();
+        let mut stream = CueStream::new(1, 9, tap, encoder);
+        let start = stream.last_audio;
+        let mut out = vec![];
+        assert_eq!(stream.poll(&mut out, start + STALL_TIMEOUT / 2), Ok(()));
+        assert!(out.is_empty());
+        assert_eq!(
+            stream.poll(&mut out, start + STALL_TIMEOUT * 2),
+            Err(StreamEnd::Stalled)
+        );
+
+        // Audio flowing again counts from the time it arrived.
+        let later = start + STALL_TIMEOUT * 3;
+        engine.render(&mut [0.0; 960 * 2]);
+        assert_eq!(stream.poll(&mut out, later), Ok(()));
+        assert_eq!(out.len(), 2, "960 frames make two packets");
+        assert_eq!(stream.poll(&mut out, later + STALL_TIMEOUT / 2), Ok(()));
+
+        // The engine going away is reported as such.
+        drop(engine);
+        assert_eq!(stream.poll(&mut out, later), Err(StreamEnd::EngineGone));
+        assert!(StreamEnd::Stalled.reason().contains("sound output"));
     }
 
     #[test]

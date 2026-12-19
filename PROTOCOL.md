@@ -539,6 +539,8 @@ When a new update arrives, snap to it if the jump is more than 50 ms; otherwise 
 
 The iPad can monitor the **headphone cue bus**: the channels with HeadphoneCue enabled, taken pre-fader and blended with master by HeadphoneMix. The usual setup is to cue the deck that isn't playing on the master, so the DJ can beat-match on iPad headphones while the desktop drives the speakers. If no channel has HeadphoneCue enabled (and HeadphoneMix is 0), the stream carries silence.
 
+HeadphoneCue (§7.7) only routes a channel to the cue bus; the desktop has no headphone output of its own. A client with a per-channel headphone button should therefore make sure the stream is running when the user cues a channel, and show when the cue is not reaching the headphones (stream starting, declined, silent, no headphones plugged in) rather than lighting the button regardless.
+
 ### 10.1 Codecs
 
 | `codec` | Name | CueAudio payload | `codec_config` | Desktop status |
@@ -585,7 +587,7 @@ Desktops released before Opus was assigned answer `codec = 2` with `Error(Malfor
 | `str` | `reason` | Why there is no stream, if `accepted` is false |
 | `u32` | `request_id` | The `request_id` of the CueStreamRequest this belongs to. **Appended field; default `0`.** |
 
-The server sends it in reply to every CueStreamRequest, in the order of the requests, and always before the first CueAudio of the stream. The reply to `enable = false` has `accepted = false`. The server may also send `accepted = false` on its own later, which means the running stream has ended. It then carries the `request_id` that started the stream.
+The server sends it in reply to every CueStreamRequest, in the order of the requests, and always before the first CueAudio of the stream. The reply to `enable = false` has `accepted = false`. The server may also send `accepted = false` on its own later, which means the running stream has ended. It then carries the `request_id` that started the stream. The desktop does this when the engine stops delivering audio for about a second (its sound card stopped or went away), or when the engine itself goes away; `reason` says which. A client should show the reason and let the user ask again.
 
 **Matching answers to requests:** a client that switches the stream off and on again quickly has two requests under way, and the first answer (`accepted = false`) belongs to "off". Ignore every CueStreamConfig whose `request_id` isn't that of your latest request. Desktops that predate the field send none (decoded as `0`); they do answer in order, so count the unanswered requests and act only on the answer to the last one.
 

@@ -55,7 +55,11 @@ The desktop lists this iPad as `<name> (<model>, iOS <version>) #<id>`, and the 
 
 ## Headphone cue
 
-The "iPad phones" button in the mixer plays the desktop's headphone cue mix on this iPad. The app asks for Opus (48 kHz stereo, 128 kbit/s) and also accepts PCM (16-bit, at the rate of the desktop's sound card, about 1.5 Mbit/s). Playback keeps a jitter buffer of about 50 ms, so it suits cueing, not scratching. If a desktop declines the stream (older builds did), the app greys out the button, and tapping it shows the reason.
+Tapping a channel's headphone button cues that deck on the desktop **and** starts playing the desktop's headphone cue mix on this iPad, if it isn't playing already. Un-cueing the last channel stops a stream that was started this way. The "iPad phones" button in the master section switches the stream on and off by itself (for example to hear master through the cue/master knob); a stream started there stays on until it is switched off there.
+
+The app asks for Opus (48 kHz stereo, 128 kbit/s) and also accepts PCM (16-bit, at the rate of the desktop's sound card, about 1.5 Mbit/s). Playback keeps a jitter buffer of about 50 ms, so it suits cueing, not scratching. The iPad's output is muted unless headphones are connected (wired, USB-C or Bluetooth), so the cue can't leak out of the speaker.
+
+Nothing about the cue fails silently. Each channel button has a caption (`CueToggleStatus`): "Starting…", "In phones", "Plug in phones", "No audio" (the stream was accepted but nothing has arrived for a second), "Unavailable" (the desktop declined, didn't answer within 2 s, or the iPad couldn't play the stream) or "Not on iPad" (cued from the desktop while this iPad isn't listening). Every failure also shows a toast with its reason. Tapping again retries; nothing stays greyed out. After a dropped link the stream is asked for again when the link is back.
 
 Opus is decoded by iOS itself: `OpusCueDecoder` feeds each packet to an `AVAudioConverter` (AudioToolbox, `kAudioFormatOpus`). We chose this over compiling libopus or the desktop's Rust crate for iOS because it needs no xcframework, build script or bridging code. The cost is that this API has no packet-loss concealment, so gaps play as silence. The link is TCP, so gaps only happen when the Wi-Fi can't keep up. The unit tests decode packets made by the desktop's encoder (`OpusFixture.swift`) and check the tones.
 
