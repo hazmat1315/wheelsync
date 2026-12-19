@@ -43,8 +43,9 @@ struct WaveformTests {
             trackID: 1, positionS: 100, lookaheadS: 20, now: 0, nextRequestID: ids.next)
         #expect(first.map { $0.kind } == [.overview])
         #expect(first[0].binCount == 0)
-        #expect(
-            store.receive(data(first[0], total: 1615, samplesPerBin: 8192, count: 1615)))
+        // Mutating calls can't go inside #expect.
+        let stored = store.receive(data(first[0], total: 1615, samplesPerBin: 8192, count: 1615))
+        #expect(stored)
         #expect(store.overview(1)?.totalBins == 1615)
 
         let second = store.plan(
@@ -111,9 +112,11 @@ struct WaveformTests {
             trackID: 1, positionS: 0, lookaheadS: 20, now: 0, nextRequestID: ids.next)[0]
         var stray = data(request, total: 10, samplesPerBin: 256, count: 10)
         stray.requestID = 99
-        #expect(!store.receive(stray))
+        let storedStray = store.receive(stray)
+        #expect(!storedStray)
         let tooLong = data(request, total: 5, samplesPerBin: 256, count: 10)
-        #expect(!store.receive(tooLong))
+        let storedTooLong = store.receive(tooLong)
+        #expect(!storedTooLong)
         #expect(store.overview(1) == nil)
     }
 

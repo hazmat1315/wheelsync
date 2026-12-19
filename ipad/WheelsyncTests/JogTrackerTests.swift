@@ -35,7 +35,8 @@ struct JogTrackerTests {
 
     @Test func movementAccumulatesUntilTaken() {
         var tracker = makeTracker()
-        #expect(tracker.began(id: 1, x: 50, y: 0))
+        let accepted = tracker.began(id: 1, x: 50, y: 0)
+        #expect(accepted)
         for step in 1...10 {
             let position = point(Double(step) * 0.01, 50)
             tracker.moved(id: 1, x: position.x, y: position.y)
@@ -118,7 +119,8 @@ struct JogTrackerTests {
 
     @Test func touchesOutsideTheWheelAreRefused() {
         var tracker = makeTracker()
-        #expect(!tracker.began(id: 1, x: 130, y: 0))
+        let accepted = tracker.began(id: 1, x: 130, y: 0)
+        #expect(!accepted)
         tracker.moved(id: 1, x: 0, y: 130)
         #expect(tracker.takeDelta() == nil)
         #expect(!tracker.isTouched)
