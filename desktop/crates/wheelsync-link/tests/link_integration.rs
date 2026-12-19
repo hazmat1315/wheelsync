@@ -1,0 +1,819 @@
+//! Headless end-to-end test: real engine (null output), real SQLite library, real
+//! WebSocket server on localhost, and a client speaking the binary protocol.
+
+use futures_util::{SinkExt, StreamExt};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use wheelsync_audio::AudioBuffer;
+use wheelsync_audio::decode::write_wav_pcm16;
+use wheelsync_audio::engine::Engine;
+use wheelsync_audio::output::NullOutput;
+use wheelsync_core::protocol::*;
+use wheelsync_core::*;
+use wheelsync_library::youtube::watch_url;
+use wheelsync_library::*;
+use wheelsync_link::{LinkConfig, LinkContext, LinkServer};
+
+type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const PIN: &str = "424242";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn click_wav(path: &Path, bpm: f64, seconds: f64) {
+    let sr = 44_100u32;
+    let frames = (seconds * sr as f64) as usize;
+    let mut samples = vec![0.0f32; frames * 2];
+    let beat = (60.0 / bpm * sr as f64) as usize;
+    for start in (0..frames).step_by(beat) {
+        for i in 0..2000.min(frames - start) {
+            let v = (-(i as f32) / 400.0).exp() * (i as f32 * 0.05).sin() * 0.8;
+            samples[(start + i) * 2] = v;
+            samples[(start + i) * 2 + 1] = v;
+        }
+    }
+    write_wav_pcm16(
+        path,
+        &AudioBuffer {
+            sample_rate: sr,
+            samples,
+        },
+    )
+    .unwrap();
+}
+
+/// Fake YouTube: search returns canned hits; download writes a WAV.
+struct FakeYt;
+
+impl YouTubeBackend for FakeYt {
+    fn search(&self, query: &str, _limit: usize) -> Result<Vec<YtSearchResult>, YtError> {
+        Ok(vec![YtSearchResult {
+            video_id: "aaaaaaaaaaa".into(),
+            url: watch_url("aaaaaaaaaaa"),
+            title: format!("{query} result"),
+            uploader: "Channel".into(),
+            duration_s: Some(5),
+        }])
+    }
+    fn metadata(&self, _url: &str) -> Result<YtMetadata, YtError> {
+        unimplemented!("not used")
+    }
+    fn download(
+        &self,
+        url: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(DownloadEvent),
+    ) -> Result<Downloaded, YtError> {
+        let id = youtube::parse_video_id(url).unwrap();
+        for p in [10.0, 60.0, 100.0] {
+            progress(DownloadEvent::Progress {
+                percent: p,
+                downloaded_bytes: None,
+                total_bytes: None,
+            });
+        }
+        progress(DownloadEvent::Converting);
+        let path = dest.join(format!("{id}.wav"));
+        click_wav(&path, 120.0, 4.0);
+        Ok(Downloaded {
+            path,
+            meta: YtMetadata {
+                video_id: id.clone(),
+                title: "Fake Artist - Fake Song (Official Audio)".into(),
+                uploader: "Fake Artist".into(),
+                duration_s: Some(4.0),
+                url: watch_url(&id),
+                ..Default::default()
+            },
+        })
+    }
+}
+
+struct Harness {
+    server: LinkServer,
+    engine: wheelsync_audio::EngineHandle,
+    _audio: NullOutput,
+    track_id: u64,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("click.wav");
+    click_wav(&wav, 128.0, 12.0);
+    let lib = Library::open(&dir.path().join("lib.sqlite")).unwrap();
+    let track_id = lib
+        .add_track(&NewTrack {
+            title: "Click Track".into(),
+            artist: "Test".into(),
+            duration_ms: 12_000,
+            bpm: None,
+            key: None,
+            path: wav,
+            source: TrackSource::Local,
+            source_id: None,
+        })
+        .unwrap() as u64;
+    let (engine, handle) = Engine::new(48_000);
+    let audio = NullOutput::start(engine, 256);
+    let cfg = LinkConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        server_name: "Test Desk".into(),
+        mdns: false,
+        fixed_pin: Some(PIN.into()),
+        pairing_file: Some(dir.path().join("pairings.json")),
+        // This test client doesn't run a 1 Hz ping task; heartbeat expiry is covered by
+        // `silent_client_times_out_and_lockout_after_wrong_pins`.
+        heartbeat_timeout: Duration::from_secs(120),
+        ..Default::default()
+    };
+    let ctx = LinkContext {
+        engine: handle.clone(),
+        library: Arc::new(Mutex::new(lib)),
+        youtube: Arc::new(FakeYt),
+        music_dir: dir.path().join("music"),
+    };
+    let server = LinkServer::start(cfg, ctx).await.unwrap();
+    Harness {
+        server,
+        engine: handle,
+        _audio: audio,
+        track_id,
+        _dir: dir,
+    }
+}
+
+async fn connect(h: &Harness) -> Client {
+    connect_async(format!("ws://{}/", h.server.local_addr()))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn send(c: &mut Client, seq: u32, m: Message) {
+    c.send(Ws::binary(encode(seq, &m).unwrap())).await.unwrap();
+}
+
+/// Receive frames until `pred` returns Some, failing after TIMEOUT.
+async fn until<T>(c: &mut Client, mut pred: impl FnMut(&Message) -> Option<T>) -> T {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match c
+                .next()
+                .await
+                .expect("connection closed")
+                .expect("ws error")
+            {
+                Ws::Binary(b) => {
+                    let f = decode(&b).expect("server sent undecodable frame");
+                    if std::env::var("WS_TRACE").is_ok() {
+                        eprintln!("<- {:?}", f.msg);
+                    }
+                    if let Some(t) = pred(&f.msg) {
+                        return t;
+                    }
+                }
+                Ws::Close(_) => panic!("server closed connection"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for message")
+}
+
+fn hello(client_id: u8, token: &str) -> Message {
+    Message::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        client_id: [client_id; 16],
+        device_name: "Test iPad".into(),
+        app_version: "test".into(),
+        pairing_token: token.into(),
+    })
+}
+
+/// Pair a fresh client and return (client, token).
+async fn pair(h: &Harness, client_id: u8) -> (Client, String) {
+    let mut c = connect(h).await;
+    send(&mut c, 1, hello(client_id, "")).await;
+    let status = until(&mut c, |m| match m {
+        Message::HelloAck(a) => Some(a.status),
+        _ => None,
+    })
+    .await;
+    assert_eq!(status, HelloStatus::PinRequired);
+    send(&mut c, 2, Message::PairPin { pin: PIN.into() }).await;
+    let token = until(&mut c, |m| match m {
+        Message::PairResult {
+            success: true,
+            token,
+            ..
+        } => Some(token.clone()),
+        Message::PairResult { success: false, .. } => panic!("pairing rejected"),
+        _ => None,
+    })
+    .await;
+    (c, token)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_session_controls_the_engine() {
+    let h = start().await;
+
+    // --- Pairing: wrong PIN, then right PIN; desktop status shows the PIN meanwhile.
+    let mut c = connect(&h).await;
+    send(&mut c, 1, hello(1, "")).await;
+    until(&mut c, |m| {
+        matches!(m, Message::HelloAck(a) if a.status == HelloStatus::PinRequired).then_some(())
+    })
+    .await;
+    // Controls are refused before pairing.
+    send(
+        &mut c,
+        2,
+        Message::Control(ControlEvent::Crossfader { position: 1.0 }),
+    )
+    .await;
+    let (code, ref_seq) = until(&mut c, |m| match m {
+        Message::Error { code, ref_seq, .. } => Some((*code, *ref_seq)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((code, ref_seq), (ErrorCode::NotPaired, 2));
+    assert_eq!(
+        h.server.status_handle().status().pin_to_display.as_deref(),
+        Some(PIN)
+    );
+    send(
+        &mut c,
+        3,
+        Message::PairPin {
+            pin: "000000".into(),
+        },
+    )
+    .await;
+    let remaining = until(&mut c, |m| match m {
+        Message::PairResult {
+            success: false,
+            attempts_remaining,
+            ..
+        } => Some(*attempts_remaining),
+        _ => None,
+    })
+    .await;
+    assert_eq!(remaining, 4);
+    send(&mut c, 4, Message::PairPin { pin: PIN.into() }).await;
+    let token = until(&mut c, |m| match m {
+        Message::PairResult {
+            success: true,
+            token,
+            ..
+        } => Some(token.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(token.len(), 32);
+
+    // --- Initial state push after pairing.
+    until(&mut c, |m| {
+        matches!(m, Message::MixerState(_)).then_some(())
+    })
+    .await;
+
+    // --- Heartbeat.
+    send(
+        &mut c,
+        5,
+        Message::Ping {
+            client_time_us: 777,
+        },
+    )
+    .await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Pong {
+                client_time_us: 777,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    // --- Library browse.
+    send(
+        &mut c,
+        6,
+        Message::LibraryQuery {
+            request_id: 11,
+            query: "click".into(),
+            offset: 0,
+            limit: 0,
+        },
+    )
+    .await;
+    let tracks = until(&mut c, |m| match m {
+        Message::LibraryResults {
+            request_id: 11,
+            tracks,
+            total,
+            ..
+        } => {
+            assert_eq!(*total, 1);
+            Some(tracks.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(tracks[0].id, h.track_id);
+    assert_eq!(tracks[0].title, "Click Track");
+
+    // --- Load onto deck A: DeckState and TrackInfo follow, BPM is analysed.
+    send(
+        &mut c,
+        7,
+        Message::LoadTrack {
+            deck: DeckId::A,
+            track_id: h.track_id,
+        },
+    )
+    .await;
+    let ds = until(&mut c, |m| match m {
+        Message::DeckState(s) if s.deck == DeckId::A && s.track_id == Some(h.track_id) => Some(*s),
+        Message::Error { message, .. } => panic!("load failed: {message}"),
+        _ => None,
+    })
+    .await;
+    let bpm = ds.original_bpm.expect("bpm analysed");
+    assert!((bpm - 128.0).abs() < 0.5, "bpm {bpm}");
+    assert!((ds.duration_s - 12.0).abs() < 0.01);
+    until(&mut c, |m| match m {
+        Message::TrackInfo {
+            deck: DeckId::A,
+            track: Some(t),
+            ..
+        } => {
+            assert_eq!(t.title, "Click Track");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // --- Transport + mixer controls are reflected by the engine and echoed back.
+    send(
+        &mut c,
+        8,
+        Message::Control(ControlEvent::Transport {
+            deck: DeckId::A,
+            action: TransportAction::Play,
+        }),
+    )
+    .await;
+    send(
+        &mut c,
+        9,
+        Message::Control(ControlEvent::Crossfader { position: -0.5 }),
+    )
+    .await;
+    send(
+        &mut c,
+        10,
+        Message::Control(ControlEvent::Eq {
+            deck: DeckId::A,
+            band: EqBand::Low,
+            gain_db: -26.0,
+        }),
+    )
+    .await;
+    send(
+        &mut c,
+        11,
+        Message::Control(ControlEvent::Pitch {
+            deck: DeckId::A,
+            position: 0.5,
+            range_pct: 8,
+        }),
+    )
+    .await;
+    // Position updates and the mixer echo may arrive in any order.
+    let (mut pos, mut mixer_ok) = (None, false);
+    until(&mut c, |m| {
+        match m {
+            Message::DeckPosition {
+                deck: DeckId::A,
+                playing: true,
+                position_s,
+                effective_tempo,
+                ..
+            } if *position_s > 0.2 => {
+                assert!((effective_tempo - 1.04).abs() < 1e-4);
+                pos = Some(*position_s);
+            }
+            Message::MixerState(ms)
+                if ms.crossfader == -0.5 && ms.channels[0].eq_db[0] == -26.0 =>
+            {
+                mixer_ok = true
+            }
+            _ => {}
+        }
+        (pos.is_some() && mixer_ok).then_some(())
+    })
+    .await;
+    assert!(pos.unwrap() < 5.0);
+    let snap = h.engine.snapshot();
+    assert!(snap.decks[0].playing);
+    assert_eq!(snap.mixer.crossfader, -0.5);
+    // Meters are per-block peaks and the click track is mostly silence: watch ≥1 beat.
+    let mut peak = 0.0f32;
+    for _ in 0..60 {
+        peak = peak.max(h.engine.snapshot().meters.master_l);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(peak > 0.01, "audio is flowing (peak {peak})");
+
+    // --- Hot cue + loop.
+    send(
+        &mut c,
+        12,
+        Message::Control(ControlEvent::HotCue {
+            deck: DeckId::A,
+            index: 2,
+            action: HotCueAction::Set,
+        }),
+    )
+    .await;
+    send(
+        &mut c,
+        13,
+        Message::Control(ControlEvent::Loop {
+            deck: DeckId::A,
+            action: LoopAction::AutoBeat,
+            beats: 4.0,
+        }),
+    )
+    .await;
+    until(&mut c, |m| match m {
+        Message::DeckState(s)
+            if s.deck == DeckId::A && s.hot_cues[2].is_some() && s.loop_active =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // --- Waveforms for the loaded track.
+    send(
+        &mut c,
+        14,
+        Message::WaveformRequest {
+            request_id: 21,
+            track_id: h.track_id,
+            kind: WaveformKind::Overview,
+            start_bin: 0,
+            bin_count: 0,
+        },
+    )
+    .await;
+    let (n, total) = until(&mut c, |m| match m {
+        Message::WaveformData {
+            request_id: 21,
+            bins,
+            total_bins,
+            ..
+        } => Some((bins.len(), *total_bins)),
+        _ => None,
+    })
+    .await;
+    assert!(n > 0 && n as u32 == total && n <= 2048);
+    send(
+        &mut c,
+        15,
+        Message::WaveformRequest {
+            request_id: 22,
+            track_id: h.track_id,
+            kind: WaveformKind::Detail,
+            start_bin: 100,
+            bin_count: 50,
+        },
+    )
+    .await;
+    until(&mut c, |m| match m {
+        Message::WaveformData {
+            request_id: 22,
+            bins,
+            start_bin: 100,
+            samples_per_bin: 256,
+            ..
+        } if bins.len() == 50 => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // --- Cue stream negotiation is answered (declined in v0).
+    send(
+        &mut c,
+        16,
+        Message::CueStreamRequest {
+            enable: true,
+            codec: CueCodec::AacLc,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 192,
+        },
+    )
+    .await;
+    until(&mut c, |m| {
+        matches!(m, Message::CueStreamConfig(cfg) if !cfg.accepted).then_some(())
+    })
+    .await;
+
+    // --- YouTube search + download through the (fake) backend.
+    send(
+        &mut c,
+        17,
+        Message::YouTubeSearch {
+            request_id: 31,
+            query: "techno".into(),
+            limit: 5,
+        },
+    )
+    .await;
+    until(&mut c, |m| match m {
+        Message::YouTubeResults {
+            request_id: 31,
+            results,
+        } if results[0].title == "techno result" => Some(()),
+        _ => None,
+    })
+    .await;
+    send(
+        &mut c,
+        18,
+        Message::YouTubeDownload {
+            request_id: 32,
+            url: "https://youtu.be/bbbbbbbbbbb".into(),
+        },
+    )
+    .await;
+    let mut states = vec![];
+    let new_id = until(&mut c, |m| match m {
+        Message::DownloadProgress {
+            request_id: 32,
+            state,
+            track_id,
+            message,
+            ..
+        } => {
+            states.push(*state);
+            match state {
+                DownloadState::Done => Some(track_id.expect("track id on done")),
+                DownloadState::Failed => panic!("download failed: {message}"),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        states.contains(&DownloadState::Downloading) && states.contains(&DownloadState::Converting)
+    );
+    send(
+        &mut c,
+        19,
+        Message::LibraryQuery {
+            request_id: 41,
+            query: "fake song".into(),
+            offset: 0,
+            limit: 10,
+        },
+    )
+    .await;
+    until(&mut c, |m| match m {
+        Message::LibraryResults {
+            request_id: 41,
+            tracks,
+            ..
+        } if tracks.len() == 1 => {
+            assert_eq!(tracks[0].id, new_id);
+            assert_eq!(tracks[0].artist, "Fake Artist");
+            assert_eq!(tracks[0].source, TrackSource::YouTube);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // --- Bad download URL is rejected up front.
+    send(
+        &mut c,
+        23,
+        Message::YouTubeDownload {
+            request_id: 33,
+            url: "https://example.com/x".into(),
+        },
+    )
+    .await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Error {
+                code: ErrorCode::OutOfRange,
+                ref_seq: 23,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    // --- Errors: unknown track, server-only message from client; unknown type ignored.
+    send(
+        &mut c,
+        20,
+        Message::LoadTrack {
+            deck: DeckId::B,
+            track_id: 9999,
+        },
+    )
+    .await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Error {
+                code: ErrorCode::TrackNotFound,
+                ref_seq: 20,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    c.send(Ws::binary(vec![0xEE, 0x7E, 0, 0, 21, 0, 0, 0, 1, 2, 3]))
+        .await
+        .unwrap();
+    send(&mut c, 22, Message::Meters(Meters::default())).await;
+    until(&mut c, |m| match m {
+        Message::Error { code, ref_seq, .. } => {
+            // The unknown 0x7EEE frame (seq 21) must have been ignored silently.
+            assert_eq!((*code, *ref_seq), (ErrorCode::UnknownMessage, 22));
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // --- Reconnect with the token: accepted without PIN; old session is replaced.
+    let mut c2 = connect(&h).await;
+    send(&mut c2, 1, hello(1, &token)).await;
+    until(&mut c2, |m| {
+        matches!(m, Message::HelloAck(a) if a.status == HelloStatus::Accepted).then_some(())
+    })
+    .await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Goodbye {
+                reason: GoodbyeReason::Replaced,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    // A wrong token for a different device still needs the PIN.
+    let mut c3 = connect(&h).await;
+    send(&mut c3, 1, hello(9, &token)).await;
+    until(&mut c3, |m| {
+        matches!(m, Message::HelloAck(a) if a.status == HelloStatus::PinRequired).then_some(())
+    })
+    .await;
+
+    h.server.shutdown().await;
+    until(&mut c2, |m| {
+        matches!(
+            m,
+            Message::Goodbye {
+                reason: GoodbyeReason::ServerShutdown,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_mismatch_and_bad_first_frame_are_rejected() {
+    let h = start().await;
+    let mut c = connect(&h).await;
+    let mut m = hello(2, "");
+    if let Message::Hello(h) = &mut m {
+        h.protocol_version = 99;
+        h.min_protocol_version = 99;
+    }
+    send(&mut c, 1, m).await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Error {
+                code: ErrorCode::IncompatibleVersion,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Goodbye {
+                reason: GoodbyeReason::ProtocolError,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    let mut c = connect(&h).await;
+    send(&mut c, 1, Message::Ping { client_time_us: 1 }).await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Error {
+                code: ErrorCode::Malformed,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_client_times_out_and_lockout_after_wrong_pins() {
+    let mut h = start().await;
+    // Short heartbeat for this test: restart with a 300 ms timeout.
+    h.server.shutdown().await;
+    let (engine, handle) = Engine::new(48_000);
+    let _audio = NullOutput::start(engine, 256);
+    let cfg = LinkConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        mdns: false,
+        fixed_pin: Some(PIN.into()),
+        heartbeat_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let ctx = LinkContext {
+        engine: handle,
+        library: Arc::new(Mutex::new(Library::open_in_memory().unwrap())),
+        youtube: Arc::new(FakeYt),
+        music_dir: std::env::temp_dir(),
+    };
+    h.server = LinkServer::start(cfg, ctx).await.unwrap();
+
+    let (mut c, _) = pair(&h, 3).await;
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Goodbye {
+                reason: GoodbyeReason::Timeout,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+
+    let mut c = connect(&h).await;
+    send(&mut c, 1, hello(4, "")).await;
+    for i in 0..5 {
+        send(
+            &mut c,
+            2 + i,
+            Message::PairPin {
+                pin: "999999".into(),
+            },
+        )
+        .await;
+    }
+    until(&mut c, |m| {
+        matches!(
+            m,
+            Message::Error {
+                code: ErrorCode::PairingLocked,
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    h.server.shutdown().await;
+}

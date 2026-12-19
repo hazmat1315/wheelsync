@@ -1,0 +1,27 @@
+[package]
+name = "wheelsync-link"
+description = "Wheelsync Link: LAN WebSocket server + mDNS announce for iPad controllers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wheelsync-core.workspace = true
+wheelsync-audio.workspace = true
+wheelsync-library.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+# tokio-tungstenite: the de-facto async WebSocket implementation for tokio; no TLS
+# features enabled (LAN only, see PROTOCOL.md §Security).
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+# mdns-sd: pure-Rust mDNS/DNS-SD responder, no Avahi/Bonjour system dependency.
+mdns-sd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

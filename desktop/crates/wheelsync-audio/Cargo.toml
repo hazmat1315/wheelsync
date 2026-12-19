@@ -1,0 +1,24 @@
+[package]
+name = "wheelsync-audio"
+description = "Wheelsync audio engine: decoding, 2-deck player, mixer, EQ/filter/FX, analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["cpal"]
+# Real audio output. Off => engine still renders into memory / a paced null sink,
+# which is what the unit tests use (no audio device required).
+cpal = ["dep:cpal"]
+
+[dependencies]
+wheelsync-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+crossbeam-channel.workspace = true
+symphonia.workspace = true
+# cpal: thin, low-latency callback API on CoreAudio/WASAPI/ALSA. We do our own mixing, so
+# rodio's higher-level source/queue model would only add latency and indirection.
+cpal = { workspace = true, optional = true }

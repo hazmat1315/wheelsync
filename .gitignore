@@ -1,0 +1,21 @@
+# Rust
+/desktop/target/
+target/
+**/*.rs.bk
+
+# Local app data / test artefacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+pairings.json
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Future iPad project
+xcuserdata/
+DerivedData/

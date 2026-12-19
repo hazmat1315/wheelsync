@@ -1,0 +1,788 @@
+//! The engine: two decks, channel strips, crossfader, master bus and headphone cue bus.
+//!
+//! Threading model:
+//! * [`Engine`] is owned by the audio thread (cpal callback or a null/offline renderer)
+//!   and only touched through [`Engine::render`].
+//! * [`EngineHandle`] (cheap `Clone`) is used everywhere else. Commands go through a
+//!   bounded lock-free channel; state comes back as a `Copy` snapshot published with
+//!   `try_lock` (the audio thread never blocks — if the lock is contended it simply skips
+//!   publishing for that block).
+//! * Decoded audio is reference counted. Buffers replaced on the audio thread are sent
+//!   back over a "garbage" channel so the (potentially large) deallocation happens on a
+//!   non-real-time thread.
+
+use crate::analysis::{self, Waveform};
+use crate::deck::{Deck, DeckTrack};
+use crate::decode::{AudioBuffer, DecodeError, decode_file};
+use crate::dsp::{
+    DjFilter, Smoothed, ThreeBandEq, crossfader_gains, db_to_gain, fader_gain, soft_clip,
+};
+use crate::fx::DeckFx;
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use wheelsync_core::*;
+
+/// Largest chunk processed in one go (larger callbacks are split).
+pub const MAX_BLOCK: usize = 512;
+const COMMAND_QUEUE: usize = 1024;
+const GARBAGE_QUEUE: usize = 16;
+const MAX_COMMANDS_PER_BLOCK: usize = 256;
+/// Parameter ramp time for gains.
+const RAMP_SECONDS: f32 = 0.005;
+
+/// Metadata + analysis of a prepared track (lives outside the audio thread).
+#[derive(Debug, Clone)]
+pub struct TrackMeta {
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub duration_s: f64,
+    pub sample_rate: u32,
+    pub bpm: Option<f32>,
+    pub beat_offset_s: f64,
+    pub key: Option<MusicalKey>,
+    pub detail: Waveform,
+    pub overview: Waveform,
+}
+
+/// A decoded + analysed track ready to hand to a deck.
+#[derive(Debug, Clone)]
+pub struct PreparedTrack {
+    pub meta: Arc<TrackMeta>,
+    pub audio: Arc<AudioBuffer>,
+}
+
+/// Decode and analyse a file (blocking; run on a worker thread). `known_bpm` (e.g. from the
+/// library, possibly user-corrected) overrides the detected tempo; the beat phase is
+/// always taken from analysis.
+pub fn prepare_track(
+    path: &Path,
+    track_id: u64,
+    title: &str,
+    artist: &str,
+    known_bpm: Option<f32>,
+    key: Option<MusicalKey>,
+) -> Result<PreparedTrack, DecodeError> {
+    let audio = decode_file(path)?;
+    Ok(prepare_buffer(
+        audio, track_id, title, artist, known_bpm, key,
+    ))
+}
+
+/// Same as [`prepare_track`] for already-decoded audio.
+pub fn prepare_buffer(
+    audio: AudioBuffer,
+    track_id: u64,
+    title: &str,
+    artist: &str,
+    known_bpm: Option<f32>,
+    key: Option<MusicalKey>,
+) -> PreparedTrack {
+    let beats = analysis::estimate_beats(&audio);
+    let detail = analysis::detail_waveform(&audio);
+    let overview = analysis::overview_waveform(&detail);
+    let meta = TrackMeta {
+        track_id,
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        duration_s: audio.duration_s(),
+        sample_rate: audio.sample_rate,
+        bpm: known_bpm
+            .filter(|b| Bpm(*b).is_plausible())
+            .or(beats.map(|b| b.bpm)),
+        beat_offset_s: beats.map_or(0.0, |b| b.beat_offset_s),
+        key,
+        detail,
+        overview,
+    };
+    PreparedTrack {
+        meta: Arc::new(meta),
+        audio: Arc::new(audio),
+    }
+}
+
+pub enum EngineCommand {
+    Control(ControlEvent),
+    Load { deck: DeckId, track: DeckTrack },
+    Unload(DeckId),
+}
+
+/// Everything the UI / link needs to mirror, `Copy` so publishing never allocates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineSnapshot {
+    pub sample_rate: u32,
+    pub decks: [DeckState; NUM_DECKS],
+    pub mixer: MixerState,
+    pub meters: Meters,
+    pub frames_rendered: u64,
+}
+
+struct Shared {
+    snapshot: Mutex<EngineSnapshot>,
+    loaded: Mutex<[Option<Arc<TrackMeta>>; NUM_DECKS]>,
+    garbage_rx: Receiver<DeckTrack>,
+    sample_rate: u32,
+}
+
+/// Thread-safe control handle.
+#[derive(Clone)]
+pub struct EngineHandle {
+    tx: Sender<EngineCommand>,
+    shared: Arc<Shared>,
+}
+
+impl EngineHandle {
+    /// Queue a command. Returns false if the queue is full (engine stalled).
+    pub fn send(&self, cmd: EngineCommand) -> bool {
+        match self.tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!("engine command queue full; dropping command");
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn control(&self, ev: ControlEvent) -> bool {
+        self.send(EngineCommand::Control(ev))
+    }
+
+    pub fn load(&self, deck: DeckId, track: PreparedTrack) -> bool {
+        self.collect_garbage();
+        let m = &track.meta;
+        let deck_track = DeckTrack {
+            audio: track.audio.clone(),
+            track_id: m.track_id,
+            bpm: m.bpm,
+            beat_offset_s: m.beat_offset_s,
+            key: m.key,
+        };
+        self.shared.loaded.lock().unwrap()[deck.index()] = Some(track.meta.clone());
+        self.send(EngineCommand::Load {
+            deck,
+            track: deck_track,
+        })
+    }
+
+    pub fn unload(&self, deck: DeckId) -> bool {
+        self.shared.loaded.lock().unwrap()[deck.index()] = None;
+        self.send(EngineCommand::Unload(deck))
+    }
+
+    /// Latest published state.
+    pub fn snapshot(&self) -> EngineSnapshot {
+        self.collect_garbage();
+        *self.shared.snapshot.lock().unwrap()
+    }
+
+    /// Metadata/waveforms of the track most recently loaded on `deck`.
+    pub fn track_meta(&self, deck: DeckId) -> Option<Arc<TrackMeta>> {
+        self.shared.loaded.lock().unwrap()[deck.index()].clone()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.shared.sample_rate
+    }
+
+    /// Free audio buffers the engine has released.
+    pub fn collect_garbage(&self) {
+        while self.shared.garbage_rx.try_recv().is_ok() {}
+    }
+}
+
+struct Strip {
+    trim: Smoothed,
+    gain: Smoothed,
+    eq: ThreeBandEq,
+    filter: DjFilter,
+}
+
+pub struct Engine {
+    sr: u32,
+    decks: [Deck; NUM_DECKS],
+    strips: [Strip; NUM_DECKS],
+    fx: [DeckFx; NUM_DECKS],
+    mixer: MixerState,
+    master_gain: Smoothed,
+    deck_buf: [Vec<f32>; NUM_DECKS],
+    cue_buf: Vec<f32>,
+    rx: Receiver<EngineCommand>,
+    garbage_tx: Sender<DeckTrack>,
+    shared: Arc<Shared>,
+    frames_rendered: u64,
+    meters: Meters,
+}
+
+impl Engine {
+    pub fn new(sample_rate: u32) -> (Engine, EngineHandle) {
+        let (tx, rx) = bounded(COMMAND_QUEUE);
+        let (garbage_tx, garbage_rx) = bounded(GARBAGE_QUEUE);
+        let mixer = MixerState::default();
+        let decks = DeckId::ALL.map(|d| Deck::new(d, sample_rate));
+        let snapshot = EngineSnapshot {
+            sample_rate,
+            decks: DeckId::ALL.map(DeckState::empty),
+            mixer,
+            meters: Meters::default(),
+            frames_rendered: 0,
+        };
+        let shared = Arc::new(Shared {
+            snapshot: Mutex::new(snapshot),
+            loaded: Mutex::new([None, None]),
+            garbage_rx,
+            sample_rate,
+        });
+        let ramp = (RAMP_SECONDS * sample_rate as f32) as u32;
+        let strips = DeckId::ALL.map(|_| Strip {
+            trim: Smoothed::new(1.0, ramp),
+            gain: Smoothed::new(0.0, ramp),
+            eq: ThreeBandEq::default(),
+            filter: DjFilter::default(),
+        });
+        let engine = Engine {
+            sr: sample_rate,
+            decks,
+            strips,
+            fx: DeckId::ALL.map(|_| DeckFx::new(sample_rate)),
+            mixer,
+            master_gain: Smoothed::new(mixer.master_volume, ramp),
+            deck_buf: DeckId::ALL.map(|_| vec![0.0; MAX_BLOCK * 2]),
+            cue_buf: vec![0.0; MAX_BLOCK * 2],
+            rx,
+            garbage_tx,
+            shared: shared.clone(),
+            frames_rendered: 0,
+            meters: Meters::default(),
+        };
+        (engine, EngineHandle { tx, shared })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sr
+    }
+
+    pub fn snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            sample_rate: self.sr,
+            decks: [self.decks[0].state(), self.decks[1].state()],
+            mixer: self.mixer,
+            meters: self.meters,
+            frames_rendered: self.frames_rendered,
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        for _ in 0..MAX_COMMANDS_PER_BLOCK {
+            let Ok(cmd) = self.rx.try_recv() else { break };
+            match cmd {
+                EngineCommand::Control(ev) => self.apply(ev),
+                EngineCommand::Load { deck, track } => {
+                    let d = &mut self.decks[deck.index()];
+                    d.sync_enabled = false;
+                    if let Some(old) = d.load(track) {
+                        let _ = self.garbage_tx.try_send(old);
+                    }
+                }
+                EngineCommand::Unload(deck) => {
+                    if let Some(old) = self.decks[deck.index()].unload() {
+                        let _ = self.garbage_tx.try_send(old);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply a control event immediately (also used directly by offline tests).
+    pub fn apply(&mut self, ev: ControlEvent) {
+        use ControlEvent as C;
+        let finite = |v: f32| v.is_finite();
+        match ev {
+            C::Crossfader { position } if finite(position) => {
+                self.mixer.crossfader = position.clamp(-1.0, 1.0)
+            }
+            C::CrossfaderCurve { curve } => self.mixer.curve = curve,
+            C::ChannelFader { deck, value } if finite(value) => {
+                self.mixer.channels[deck.index()].fader = value.clamp(0.0, 1.0)
+            }
+            C::Trim { deck, gain_db } if finite(gain_db) => {
+                self.mixer.channels[deck.index()].trim_db = gain_db.clamp(-12.0, 12.0)
+            }
+            C::Eq {
+                deck,
+                band,
+                gain_db,
+            } if finite(gain_db) => {
+                self.mixer.channels[deck.index()].eq_db[band as usize] =
+                    gain_db.clamp(crate::dsp::EQ_MIN_DB, crate::dsp::EQ_MAX_DB)
+            }
+            C::Filter { deck, value } if finite(value) => {
+                self.mixer.channels[deck.index()].filter = value.clamp(-1.0, 1.0)
+            }
+            C::MasterVolume { value } if finite(value) => {
+                self.mixer.master_volume = value.clamp(0.0, 1.0)
+            }
+            C::HeadphoneCue { deck, enabled } => self.mixer.channels[deck.index()].cue = enabled,
+            C::HeadphoneMix { value } if finite(value) => {
+                self.mixer.headphone_mix = value.clamp(0.0, 1.0)
+            }
+            C::Sync { deck, action } => match action {
+                SyncAction::BeatMatchOnce => {
+                    self.beat_match(deck, true);
+                }
+                SyncAction::Enable => {
+                    if self.beat_match(deck, true) {
+                        self.decks[deck.index()].sync_enabled = true;
+                        // Only one tempo follower: the other deck becomes the leader.
+                        self.decks[deck.other().index()].sync_enabled = false;
+                    }
+                }
+                SyncAction::Disable => self.decks[deck.index()].sync_enabled = false,
+            },
+            C::Transport { deck, .. }
+            | C::JogTouch { deck, .. }
+            | C::Jog { deck, .. }
+            | C::Pitch { deck, .. }
+            | C::Seek { deck, .. }
+            | C::Fx { deck, .. }
+            | C::HotCue { deck, .. }
+            | C::Loop { deck, .. } => self.decks[deck.index()].apply(&ev),
+            _ => {}
+        }
+    }
+
+    /// Match `deck`'s tempo (and optionally beat phase) to the other deck.
+    /// Returns false when either deck lacks a BPM.
+    pub fn beat_match(&mut self, deck: DeckId, phase: bool) -> bool {
+        let (leader, follower) = {
+            let [a, b] = &mut self.decks;
+            if deck == DeckId::A {
+                (&*b, a)
+            } else {
+                (&*a, b)
+            }
+        };
+        let (Some(lead_bpm), Some(own_bpm)) = (leader.effective_bpm(), follower.track_bpm()) else {
+            return false;
+        };
+        if !follower.set_tempo_ratio(lead_bpm / own_bpm) {
+            return false;
+        }
+        if phase && let (Some(lp), Some(fp)) = (leader.beat_phase(), follower.beat_phase()) {
+            let mut diff = lp - fp;
+            if diff >= 0.5 {
+                diff -= 1.0;
+            } else if diff < -0.5 {
+                diff += 1.0;
+            }
+            follower.shift_beats(diff);
+        }
+        true
+    }
+
+    /// Render interleaved stereo master output.
+    pub fn render(&mut self, out: &mut [f32]) {
+        self.render_with_cue(out, None);
+    }
+
+    /// Render master and (optionally) the headphone cue mix, both interleaved stereo and
+    /// the same length.
+    pub fn render_with_cue(&mut self, master: &mut [f32], mut cue: Option<&mut [f32]>) {
+        let total = master.len() / 2;
+        let mut done = 0;
+        while done < total {
+            let n = (total - done).min(MAX_BLOCK);
+            let range = done * 2..(done + n) * 2;
+            let cue_chunk = cue.as_deref_mut().map(|c| &mut c[range.clone()]);
+            self.render_block(&mut master[range], cue_chunk);
+            done += n;
+        }
+    }
+
+    fn render_block(&mut self, out: &mut [f32], cue_out: Option<&mut [f32]>) {
+        self.drain_commands();
+        for d in DeckId::ALL {
+            if self.decks[d.index()].sync_enabled {
+                self.beat_match(d, false);
+            }
+        }
+        let n = out.len() / 2;
+        let sr = self.sr as f64;
+        let (xa, xb) = crossfader_gains(self.mixer.crossfader, self.mixer.curve);
+        out.fill(0.0);
+        let cue_buf = &mut self.cue_buf[..n * 2];
+        cue_buf.fill(0.0);
+        let mut deck_peaks = [0.0f32; NUM_DECKS];
+
+        for i in 0..NUM_DECKS {
+            let ch = self.mixer.channels[i];
+            let buf = &mut self.deck_buf[i][..n * 2];
+            let deck = &mut self.decks[i];
+            deck.render(buf);
+            let fx_slots = deck.state().fx;
+            let bpm = deck.effective_bpm();
+            let strip = &mut self.strips[i];
+
+            strip.trim.set(db_to_gain(ch.trim_db));
+            for fr in buf.as_chunks_mut::<2>().0 {
+                let g = strip.trim.next_value();
+                fr[0] *= g;
+                fr[1] *= g;
+            }
+            strip.eq.set_gains(ch.eq_db, sr);
+            strip.eq.process(buf);
+            strip.filter.set(ch.filter);
+            strip.filter.process(buf, sr);
+            self.fx[i].process(buf, &fx_slots, bpm, self.sr);
+
+            if ch.cue {
+                for (c, x) in cue_buf.iter_mut().zip(buf.iter()) {
+                    *c += *x;
+                }
+            }
+            let xf = if i == 0 { xa } else { xb };
+            strip.gain.set(fader_gain(ch.fader) * xf);
+            let mut peak = 0.0f32;
+            for (o, fr) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(buf.as_chunks::<2>().0)
+            {
+                let g = strip.gain.next_value();
+                let (l, r) = (fr[0] * g, fr[1] * g);
+                peak = peak.max(l.abs()).max(r.abs());
+                o[0] += l;
+                o[1] += r;
+            }
+            deck_peaks[i] = peak;
+        }
+
+        self.master_gain.set(self.mixer.master_volume);
+        let (mut pl, mut pr) = (0.0f32, 0.0f32);
+        for fr in out.as_chunks_mut::<2>().0 {
+            let g = self.master_gain.next_value();
+            fr[0] = soft_clip(fr[0] * g);
+            fr[1] = soft_clip(fr[1] * g);
+            pl = pl.max(fr[0].abs());
+            pr = pr.max(fr[1].abs());
+        }
+        if let Some(cue_out) = cue_out {
+            let mix = self.mixer.headphone_mix;
+            for ((c, b), m) in cue_out.iter_mut().zip(cue_buf.iter()).zip(out.iter()) {
+                *c = soft_clip(*b * (1.0 - mix) + *m * mix);
+            }
+        }
+        self.meters = Meters {
+            deck: deck_peaks,
+            master_l: pl,
+            master_r: pr,
+        };
+        self.frames_rendered += n as u64;
+        if let Ok(mut s) = self.shared.snapshot.try_lock() {
+            *s = self.snapshot();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::gain_to_db;
+
+    const SR: u32 = 48_000;
+
+    fn const_track(value: f32, seconds: f64, bpm: Option<f32>) -> PreparedTrack {
+        let frames = (seconds * SR as f64) as usize;
+        let audio = AudioBuffer {
+            sample_rate: SR,
+            samples: vec![value; frames * 2],
+        };
+        let meta = TrackMeta {
+            track_id: 1,
+            title: "t".into(),
+            artist: "a".into(),
+            duration_s: seconds,
+            sample_rate: SR,
+            bpm,
+            beat_offset_s: 0.0,
+            key: None,
+            detail: Waveform {
+                samples_per_bin: 256,
+                bins: vec![],
+            },
+            overview: Waveform {
+                samples_per_bin: 256,
+                bins: vec![],
+            },
+        };
+        PreparedTrack {
+            meta: Arc::new(meta),
+            audio: Arc::new(audio),
+        }
+    }
+
+    fn render(e: &mut Engine, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0; frames * 2];
+        e.render(&mut out);
+        out
+    }
+
+    fn setup() -> (Engine, EngineHandle) {
+        let (mut e, h) = Engine::new(SR);
+        h.load(DeckId::A, const_track(0.25, 10.0, Some(120.0)));
+        h.load(DeckId::B, const_track(0.5, 10.0, Some(125.0)));
+        h.control(ControlEvent::MasterVolume { value: 1.0 });
+        render(&mut e, 64); // apply commands
+        (e, h)
+    }
+
+    fn play(h: &EngineHandle, deck: DeckId) {
+        h.control(ControlEvent::Transport {
+            deck,
+            action: TransportAction::Play,
+        });
+    }
+
+    #[test]
+    fn crossfader_selects_decks_with_constant_power() {
+        let (mut e, h) = setup();
+        play(&h, DeckId::A);
+        play(&h, DeckId::B);
+        h.control(ControlEvent::Crossfader { position: -1.0 });
+        let out = render(&mut e, 4800);
+        assert!(
+            (out[out.len() - 2] - 0.25).abs() < 1e-6,
+            "full A: {}",
+            out[out.len() - 2]
+        );
+        h.control(ControlEvent::Crossfader { position: 1.0 });
+        let out = render(&mut e, 4800);
+        assert!((out[out.len() - 2] - 0.5).abs() < 1e-6, "full B");
+        h.control(ControlEvent::Crossfader { position: 0.0 });
+        let out = render(&mut e, 4800);
+        let expect = std::f32::consts::FRAC_1_SQRT_2 * 0.75;
+        assert!(
+            (out[out.len() - 2] - expect).abs() < 1e-5,
+            "centre {}",
+            out[out.len() - 2]
+        );
+    }
+
+    #[test]
+    fn gain_changes_are_ramped_not_stepped() {
+        let (mut e, h) = setup();
+        play(&h, DeckId::A);
+        h.control(ControlEvent::Crossfader { position: -1.0 });
+        render(&mut e, 4800);
+        h.control(ControlEvent::ChannelFader {
+            deck: DeckId::A,
+            value: 0.0,
+        });
+        let out = render(&mut e, 480);
+        let left: Vec<f32> = out.chunks(2).map(|f| f[0]).collect();
+        let max_step = left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(max_step < 0.25 / 200.0, "zipper step {max_step}");
+        assert!(left[0] > 0.24 && *left.last().unwrap() == 0.0);
+    }
+
+    #[test]
+    fn channel_fader_trim_and_master_compose() {
+        let (mut e, h) = setup();
+        play(&h, DeckId::A);
+        h.control(ControlEvent::Crossfader { position: -1.0 });
+        h.control(ControlEvent::ChannelFader {
+            deck: DeckId::A,
+            value: 0.5,
+        });
+        h.control(ControlEvent::Trim {
+            deck: DeckId::A,
+            gain_db: 6.0,
+        });
+        h.control(ControlEvent::MasterVolume { value: 0.5 });
+        let out = render(&mut e, 4800);
+        let expect = 0.25 * 0.25 * db_to_gain(6.0) * 0.5;
+        assert!(
+            (out[out.len() - 1] - expect).abs() < 1e-5,
+            "{} vs {expect}",
+            out[out.len() - 1]
+        );
+    }
+
+    #[test]
+    fn master_never_exceeds_full_scale() {
+        let (mut e, h) = Engine::new(SR);
+        h.load(DeckId::A, const_track(1.0, 1.0, None));
+        h.load(DeckId::B, const_track(1.0, 1.0, None));
+        h.control(ControlEvent::MasterVolume { value: 1.0 });
+        h.control(ControlEvent::CrossfaderCurve {
+            curve: CrossfaderCurve::Sharp,
+        });
+        h.control(ControlEvent::Trim {
+            deck: DeckId::A,
+            gain_db: 12.0,
+        });
+        play(&h, DeckId::A);
+        play(&h, DeckId::B);
+        let out = render(&mut e, 4800);
+        assert!(out.iter().all(|x| x.abs() <= 1.0));
+        assert!(e.snapshot().meters.master_l > 0.95);
+    }
+
+    #[test]
+    fn headphone_cue_bus_is_pre_fader() {
+        let (mut e, h) = setup();
+        play(&h, DeckId::A);
+        play(&h, DeckId::B);
+        h.control(ControlEvent::HeadphoneCue {
+            deck: DeckId::B,
+            enabled: true,
+        });
+        h.control(ControlEvent::ChannelFader {
+            deck: DeckId::B,
+            value: 0.0,
+        });
+        h.control(ControlEvent::Crossfader { position: -1.0 });
+        let mut master = vec![0.0; 4800 * 2];
+        let mut cue = vec![0.0; 4800 * 2];
+        e.render_with_cue(&mut master, Some(&mut cue));
+        // Deck B is silent in master but present in the cue.
+        assert!((master[master.len() - 2] - 0.25).abs() < 1e-6);
+        assert!((cue[cue.len() - 2] - 0.5).abs() < 1e-6);
+        h.control(ControlEvent::HeadphoneMix { value: 1.0 });
+        e.render_with_cue(&mut master, Some(&mut cue));
+        assert_eq!(cue[cue.len() - 2], master[master.len() - 2]);
+    }
+
+    #[test]
+    fn eq_kill_on_engine_path() {
+        // 50 Hz sine on deck A, kill the low band → strongly attenuated.
+        let (mut e, h) = Engine::new(SR);
+        let frames = SR as usize * 2;
+        let samples = (0..frames)
+            .flat_map(|i| {
+                let v = (2.0 * std::f32::consts::PI * 50.0 * i as f32 / SR as f32).sin() * 0.5;
+                [v, v]
+            })
+            .collect();
+        let mut t = const_track(0.0, 0.0, None);
+        t.audio = Arc::new(AudioBuffer {
+            sample_rate: SR,
+            samples,
+        });
+        h.load(DeckId::A, t);
+        h.control(ControlEvent::MasterVolume { value: 1.0 });
+        h.control(ControlEvent::Crossfader { position: -1.0 });
+        play(&h, DeckId::A);
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let flat = rms(&render(&mut e, 24_000)[24_000..]);
+        h.control(ControlEvent::Eq {
+            deck: DeckId::A,
+            band: EqBand::Low,
+            gain_db: -26.0,
+        });
+        render(&mut e, 12_000);
+        let killed = rms(&render(&mut e, 24_000)[24_000..]);
+        assert!(
+            gain_to_db(killed / flat) < -20.0,
+            "{}",
+            gain_to_db(killed / flat)
+        );
+    }
+
+    #[test]
+    fn beat_match_sets_tempo_and_phase() {
+        let (mut e, h) = setup(); // A: 120 BPM, B: 125 BPM
+        h.control(ControlEvent::Seek {
+            deck: DeckId::B,
+            position_s: 0.48 * 2.25,
+        }); // 1/4 beat into B's grid
+        h.control(ControlEvent::Seek {
+            deck: DeckId::A,
+            position_s: 2.0,
+        }); // on the beat
+        h.control(ControlEvent::Sync {
+            deck: DeckId::A,
+            action: SyncAction::BeatMatchOnce,
+        });
+        render(&mut e, 64);
+        let s = h.snapshot();
+        assert!((s.decks[0].effective_bpm().unwrap() - 125.0).abs() < 1e-3);
+        // A (paused, on the beat) was shifted by +1/4 of its own beat (0.5 s).
+        let a_phase = (s.decks[0].position_s / 0.5).fract();
+        assert!((a_phase - 0.25).abs() < 1e-3, "phase {a_phase}");
+    }
+
+    #[test]
+    fn sync_lock_follows_leader_tempo_changes() {
+        let (mut e, h) = setup();
+        h.control(ControlEvent::Sync {
+            deck: DeckId::A,
+            action: SyncAction::Enable,
+        });
+        render(&mut e, 64);
+        h.control(ControlEvent::Pitch {
+            deck: DeckId::B,
+            position: 0.5,
+            range_pct: 8,
+        }); // B → 130 BPM
+        render(&mut e, 64);
+        let s = h.snapshot();
+        assert!(s.decks[0].sync_enabled);
+        assert!((s.decks[0].effective_bpm().unwrap() - 130.0).abs() < 1e-3);
+        // Touching A's pitch fader drops sync.
+        h.control(ControlEvent::Pitch {
+            deck: DeckId::A,
+            position: 0.0,
+            range_pct: 8,
+        });
+        render(&mut e, 64);
+        assert!(!h.snapshot().decks[0].sync_enabled);
+    }
+
+    #[test]
+    fn snapshot_and_garbage_flow() {
+        let (mut e, h) = setup();
+        play(&h, DeckId::A);
+        render(&mut e, 480);
+        let s = h.snapshot();
+        assert!(s.decks[0].playing);
+        assert_eq!(s.frames_rendered, 64 + 480);
+        assert!((s.decks[0].position_s - 0.01).abs() < 1e-9);
+        assert_eq!(h.track_meta(DeckId::B).unwrap().bpm, Some(125.0));
+        // Replacing a track hands the old buffer back for off-thread deallocation.
+        let t = const_track(0.1, 1.0, None);
+        h.load(DeckId::A, t);
+        render(&mut e, 64);
+        assert_eq!(e.shared.garbage_rx.len(), 1);
+        h.collect_garbage();
+        assert_eq!(e.shared.garbage_rx.len(), 0);
+        h.unload(DeckId::A);
+        render(&mut e, 64);
+        assert_eq!(h.snapshot().decks[0].track_id, None);
+    }
+
+    #[test]
+    fn invalid_values_are_clamped_or_ignored() {
+        let (mut e, h) = setup();
+        h.control(ControlEvent::Crossfader { position: f32::NAN });
+        h.control(ControlEvent::ChannelFader {
+            deck: DeckId::A,
+            value: 7.0,
+        });
+        h.control(ControlEvent::Eq {
+            deck: DeckId::A,
+            band: EqBand::Mid,
+            gain_db: -100.0,
+        });
+        render(&mut e, 64);
+        let m = h.snapshot().mixer;
+        assert_eq!(m.crossfader, 0.0);
+        assert_eq!(m.channels[0].fader, 1.0);
+        assert_eq!(m.channels[0].eq_db[1], -26.0);
+    }
+}

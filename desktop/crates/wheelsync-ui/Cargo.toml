@@ -1,0 +1,19 @@
+[package]
+name = "wheelsync-ui"
+description = "Wheelsync desktop UI (egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wheelsync-core.workspace = true
+wheelsync-audio.workspace = true
+wheelsync-library.workspace = true
+wheelsync-link.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# eframe/egui: immediate-mode, cross-platform (macOS/Windows/Linux) with a small
+# dependency surface. Only the glow (OpenGL) renderer + X11/Wayland backends are enabled.
+eframe.workspace = true

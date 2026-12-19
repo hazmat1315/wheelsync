@@ -1,0 +1,28 @@
+[package]
+name = "wheelsync"
+description = "Wheelsync desktop app: audio engine + library + Link server + UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["audio-device"]
+# Build without cpal (no audio device support; null output only).
+audio-device = ["wheelsync-audio/cpal"]
+
+[dependencies]
+wheelsync-core.workspace = true
+wheelsync-audio.workspace = true
+wheelsync-library.workspace = true
+wheelsync-link.workspace = true
+wheelsync-ui.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+clap.workspace = true
+# directories: per-OS data dir (~/Library/Application Support, %APPDATA%, XDG).
+directories.workspace = true
+tokio = { workspace = true, features = ["signal"] }
