@@ -89,7 +89,7 @@ pub enum AnalysisSource {
 
 impl AnalysisSource {
     /// The result always has `start_offset_s` set.
-    fn resolve(self, audio: &AudioBuffer) -> TrackAnalysis {
+    pub(crate) fn resolve(self, audio: &AudioBuffer) -> TrackAnalysis {
         let mut a = match self {
             AnalysisSource::Stored(a) => a,
             AnalysisSource::Detect { bpm, key } => {

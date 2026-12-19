@@ -3,8 +3,9 @@
 //! * **Conductor thread** — ticks every [`TICK`]: reads the engine snapshot and the
 //!   human-input counters, runs the state machine, sends its control events to the engine
 //!   (as automation), starts loads, forwards plan requests, publishes status.
-//! * **Planner thread** — library reads, scoring and the background energy pass (see
-//!   [`crate::planner`]); answers by channel.
+//! * **Planner thread** — library reads, scoring and the background feature pass (see
+//!   [`crate::planner`]); answers by channel. The background pass runs only while Auto-DJ
+//!   is on or its panel is open ([`AutoDj::set_panel_open`]).
 //! * **Loader threads** — one per track load (decode is blocking), reporting back by
 //!   channel.
 //!
@@ -15,7 +16,6 @@
 use crate::conductor::{Action, AutoDjStatus, Command, Conductor, DeckInfo, Phase, Tick};
 use crate::planner::{PlanReply, Planner, PlannerMsg};
 use crate::settings::AutoDjSettings;
-use crate::{energy, phrase};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -40,13 +40,14 @@ pub struct AutoDjConfig {
     pub library: Arc<Mutex<Library>>,
     /// `autodj.conf`; `None` = don't persist.
     pub settings_file: Option<PathBuf>,
-    /// Energy cache; `None` = don't persist.
-    pub energy_file: Option<PathBuf>,
     pub notify: Option<NoticeFn>,
+    /// Turn Auto-DJ on right away (`--autodj`, e.g. headless integration tests).
+    pub start_enabled: bool,
 }
 
 enum Inbox {
     Command(Command),
+    PanelOpen(bool),
     Loaded {
         deck: DeckId,
         track_id: i64,
@@ -83,7 +84,7 @@ impl AutoDj {
         let (alive_tx, alive_rx) = mpsc::channel::<()>();
         let (plan_tx, plan_rx) = mpsc::channel::<PlannerMsg>();
         let (reply_tx, reply_rx) = mpsc::channel::<PlanReply>();
-        let planner = Planner::new(cfg.library.clone(), cfg.energy_file.clone());
+        let planner = Planner::new(cfg.library.clone());
         std::thread::Builder::new()
             .name("wheelsync-autodj-planner".into())
             .spawn(move || planner.run(plan_rx, reply_tx))
@@ -98,8 +99,13 @@ impl AutoDj {
             plan_tx,
             reply_rx,
             published: published.clone(),
-            info: [None; NUM_DECKS],
+            info: std::array::from_fn(|_| None),
+            panel_open: false,
+            planner_active: false,
         };
+        if cfg.start_enabled {
+            let _ = tx.send(Inbox::Command(Command::Enable));
+        }
         std::thread::Builder::new()
             .name("wheelsync-autodj".into())
             .spawn(move || worker.run(rx, alive_rx))
@@ -113,6 +119,12 @@ impl AutoDj {
 
     pub fn send(&self, cmd: Command) {
         let _ = self.tx.send(Inbox::Command(cmd));
+    }
+
+    /// The Auto-DJ panel is (not) on screen. While it is, or while Auto-DJ is on, the
+    /// planner may decode tracks in the background to measure them; otherwise it doesn't.
+    pub fn set_panel_open(&self, open: bool) {
+        let _ = self.tx.send(Inbox::PanelOpen(open));
     }
 
     /// Changes whenever the status does.
@@ -146,6 +158,9 @@ struct Worker {
     reply_rx: Receiver<PlanReply>,
     published: Arc<Published>,
     info: [Option<DeckInfo>; NUM_DECKS],
+    panel_open: bool,
+    /// Last activity state sent to the planner.
+    planner_active: bool,
 }
 
 impl Worker {
@@ -168,6 +183,10 @@ impl Worker {
             {
                 let actions = match msg {
                     Inbox::Command(c) => self.conductor.command(c, &snap),
+                    Inbox::PanelOpen(open) => {
+                        self.panel_open = open;
+                        vec![]
+                    }
                     Inbox::Loaded {
                         deck,
                         track_id,
@@ -184,20 +203,31 @@ impl Worker {
             let tick = Tick {
                 snap: &snap,
                 input: self.engine.human_input(),
-                info: self.info,
+                info: self.info.clone(),
             };
             let actions = self.conductor.tick(&tick);
             self.perform(actions);
+            self.update_planner_activity();
             self.publish(&snap);
         }
     }
 
-    /// Audible bounds (and energy, for the planner) of newly loaded tracks.
+    /// Background measuring only while Auto-DJ is on or its panel is open; switched off
+    /// the moment both stop (the planner finishes at most the decode it is in).
+    fn update_planner_activity(&mut self) {
+        let active = self.panel_open || self.conductor.phase() != Phase::Off;
+        if active != self.planner_active {
+            self.planner_active = active;
+            let _ = self.plan_tx.send(PlannerMsg::Active(active));
+        }
+    }
+
+    /// Audible bounds, meter and per-bar energy of newly loaded tracks.
     fn refresh_info(&mut self, snap: &wheelsync_audio::EngineSnapshot) {
         for d in DeckId::ALL {
             let i = d.index();
             let id = snap.decks[i].track_id;
-            if self.info[i].map(|x| x.track_id) == id {
+            if self.info[i].as_ref().map(|x| x.track_id) == id {
                 continue;
             }
             self.info[i] = None;
@@ -205,19 +235,14 @@ impl Worker {
             let Some(meta) = self.engine.track_meta(d).filter(|m| m.track_id == id) else {
                 continue;
             };
-            let (start, end) =
-                phrase::audible_bounds(&meta.detail, meta.sample_rate, meta.duration_s);
-            self.info[i] = Some(DeckInfo {
-                track_id: id,
-                audible_start_s: start,
-                audible_end_s: end,
-            });
-            if let Some(e) = energy::energy_from_waveform(&meta.detail) {
-                let _ = self.plan_tx.send(PlannerMsg::Observed {
-                    track_id: id as i64,
-                    energy: e,
-                });
-            }
+            let features = self
+                .library
+                .lock()
+                .unwrap()
+                .track_features(id as i64)
+                .ok()
+                .flatten();
+            self.info[i] = Some(DeckInfo::from_meta(&meta, features.as_ref()));
         }
     }
 

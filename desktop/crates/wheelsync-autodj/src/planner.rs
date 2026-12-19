@@ -1,17 +1,19 @@
-//! The planner thread: reads candidate tracks from the library, ranks their energy, runs
-//! the selection engine and answers [`PlanRequest`]s by message. It never touches the
-//! engine. While idle it measures the energy of tracks it hasn't measured yet (one at a
-//! time), so energy-aware picks get better the longer Auto-DJ has been in use.
+//! The planner thread: reads candidate tracks and their analysed features from the
+//! library, ranks their energy, runs the selection engine and answers [`PlanRequest`]s by
+//! message. It never touches the engine.
+//!
+//! While **active** (Auto-DJ on, or its panel open — see [`PlannerMsg::Active`]) and idle,
+//! it backfills features (meter, energy) of pool tracks analysed before they existed, one
+//! track at a time. Inactive, it decodes nothing.
 
-use crate::energy::{self, EnergyCache};
+use crate::energy;
 use crate::select::{self, Candidate, Seed};
 use crate::settings::{AutoDjSettings, QueueSource};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use wheelsync_core::MusicalKey;
+use wheelsync_core::{MusicalKey, TrackFeatures};
 use wheelsync_library::{DownloadStatus, Library, Track};
 
 /// One upcoming track as shown in the queue.
@@ -53,6 +55,9 @@ pub struct PlanRequest {
     pub settings: AutoDjSettings,
     /// How far into the set the first planned track starts.
     pub elapsed_s: f64,
+    /// The last tracks played (at most [`crate::conductor::HISTORY_RING`]), oldest first:
+    /// their artists are avoided.
+    pub recent: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,18 +66,19 @@ pub struct PlanReply {
     pub items: Vec<QueueItem>,
     /// Candidate pool size (0 = nothing playable in the chosen source).
     pub pool_size: usize,
+    /// Fewer picks than asked although unplayed, unexcluded tracks remain: the limits
+    /// (the tempo window, without tempo jumps) kept them out.
+    pub limited: bool,
 }
 
 pub enum PlannerMsg {
     Plan(PlanRequest),
-    /// Energy measured from a deck's waveform (free: the deck already analysed it).
-    Observed {
-        track_id: i64,
-        energy: f32,
-    },
+    /// Whether background feature measurement may run (Auto-DJ on or its panel open).
+    /// Turned off, nothing more is decoded (a decode already running finishes).
+    Active(bool),
 }
 
-/// Pause between background energy measurements.
+/// Pause between background feature measurements.
 const SCAN_INTERVAL: Duration = Duration::from_millis(400);
 /// How long the pool read from the library stays fresh.
 const POOL_TTL: Duration = Duration::from_secs(10);
@@ -81,24 +87,48 @@ const MAX_POOL: u32 = 50_000;
 
 pub struct Planner {
     library: Arc<Mutex<Library>>,
-    cache: EnergyCache,
+    /// Stored features by track id (read with the pool).
+    features: HashMap<i64, TrackFeatures>,
     pool: Vec<Track>,
     pool_source: Option<QueueSource>,
     pool_read: Option<std::time::Instant>,
-    /// Tracks whose energy couldn't be measured (not retried this session).
+    /// Tracks whose features couldn't be measured (not retried this session).
     unmeasurable: HashSet<i64>,
+    active: bool,
+    /// Background measurements made (for tests and logs).
+    measured: usize,
 }
 
 impl Planner {
-    pub fn new(library: Arc<Mutex<Library>>, cache_file: Option<PathBuf>) -> Planner {
+    pub fn new(library: Arc<Mutex<Library>>) -> Planner {
         Planner {
             library,
-            cache: EnergyCache::load(cache_file),
+            features: HashMap::new(),
             pool: vec![],
             pool_source: None,
             pool_read: None,
             unmeasurable: HashSet::new(),
+            active: false,
+            measured: 0,
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn measured(&self) -> usize {
+        self.measured
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if active != self.active {
+            tracing::debug!(
+                "Auto-DJ background analysis {}",
+                if active { "on" } else { "off" }
+            );
+        }
+        self.active = active;
     }
 
     /// Run until `rx` disconnects.
@@ -111,23 +141,18 @@ impl Planner {
                     while let Ok(m) = rx.try_recv() {
                         match m {
                             PlannerMsg::Plan(r) => req = r,
-                            PlannerMsg::Observed { track_id, energy } => {
-                                self.cache.insert(track_id, energy)
-                            }
+                            PlannerMsg::Active(a) => self.set_active(a),
                         }
                     }
                     if reply.send(self.plan(&req)).is_err() {
                         break;
                     }
                 }
-                Ok(PlannerMsg::Observed { track_id, energy }) => {
-                    self.cache.insert(track_id, energy)
-                }
-                Err(RecvTimeoutError::Timeout) => self.measure_one(),
+                Ok(PlannerMsg::Active(a)) => self.set_active(a),
+                Err(RecvTimeoutError::Timeout) => self.idle(),
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        self.cache.save();
     }
 
     fn refresh_pool(&mut self, source: QueueSource) {
@@ -141,6 +166,10 @@ impl Planner {
             QueueSource::Library => lib.list_tracks(0, MAX_POOL),
             QueueSource::Crate(id) => lib.playlist_tracks(id, 0, MAX_POOL).map(|(t, _)| t),
         };
+        match lib.all_track_features() {
+            Ok(f) => self.features = f,
+            Err(e) => tracing::warn!("Auto-DJ: could not read track features: {e}"),
+        }
         drop(lib);
         self.pool = match tracks {
             Ok(t) => t,
@@ -158,41 +187,34 @@ impl Planner {
         self.pool_read = Some(std::time::Instant::now());
     }
 
-    /// Candidates with pool-relative energy ranks.
+    /// The stored features of `t`, if computed on its current grid.
+    fn current_features(&self, t: &Track) -> Option<&TrackFeatures> {
+        let f = self.features.get(&t.id)?;
+        let a = t.analysis?;
+        f.matches_grid(a.bpm, a.beat_offset_s).then_some(f)
+    }
+
+    /// Candidates with pool-relative energy ranks (`None` = not measured yet).
     fn candidates(&self) -> Vec<Candidate> {
-        let mut sorted_measured: Vec<f32> = self
+        let raw: Vec<Option<f32>> = self
             .pool
             .iter()
-            .filter_map(|t| self.cache.get(t.id))
+            .map(|t| self.current_features(t)?.energy.map(|e| e.energy))
             .collect();
-        sorted_measured.sort_by(f32::total_cmp);
-        // Unmeasured tracks: tempo percentile within the pool as a stand-in.
-        let bpms: Vec<f32> = self.pool.iter().filter_map(|t| t.bpm).collect();
-        let mut sorted_bpm = bpms.clone();
-        sorted_bpm.sort_by(f32::total_cmp);
-        let rank_in = |sorted: &[f32], v: f32| {
-            if sorted.len() <= 1 {
-                0.5
-            } else {
-                sorted.partition_point(|x| *x < v) as f32 / (sorted.len() - 1) as f32
-            }
-        };
+        let measured: Vec<f32> = raw.iter().flatten().copied().collect();
+        let ranks = energy::percentiles(&measured);
+        let mut ranks = ranks.into_iter();
         self.pool
             .iter()
-            .map(|t| {
-                let energy = match self.cache.get(t.id) {
-                    Some(e) => Some(rank_in(&sorted_measured, e)),
-                    None => t.bpm.map(|b| rank_in(&sorted_bpm, b)),
-                };
-                Candidate {
-                    id: t.id,
-                    title: t.title.clone(),
-                    artist: t.artist.clone(),
-                    bpm: t.analysis.and_then(|a| a.bpm).or(t.bpm),
-                    key: t.analysis.and_then(|a| a.key).or(t.key),
-                    energy,
-                    duration_s: t.duration_ms as f64 / 1000.0,
-                }
+            .zip(raw)
+            .map(|(t, e)| Candidate {
+                id: t.id,
+                title: t.title.clone(),
+                artist: t.artist.clone(),
+                bpm: t.analysis.and_then(|a| a.bpm).or(t.bpm),
+                key: t.analysis.and_then(|a| a.key).or(t.key),
+                energy: e.and_then(|_| ranks.next()),
+                duration_s: t.duration_ms as f64 / 1000.0,
             })
             .collect()
     }
@@ -228,6 +250,14 @@ impl Planner {
             energy: seed.as_ref().and_then(|c| c.energy),
         };
         let exclude: HashSet<i64> = req.exclude.iter().copied().collect();
+        let recent_artists: Vec<String> = req
+            .recent
+            .iter()
+            .filter_map(|id| match pool.iter().find(|c| c.id == *id) {
+                Some(c) => Some(c.artist.clone()),
+                None => Some(self.library.lock().unwrap().get_track(*id).ok()??.artist),
+            })
+            .collect();
         let planned = select::plan_chain(
             seed,
             &pool,
@@ -235,7 +265,13 @@ impl Planner {
             &req.settings,
             req.elapsed_s,
             req.count,
+            &recent_artists,
         );
+        let picked: HashSet<i64> = planned.iter().map(|p| p.candidate.id).collect();
+        let limited = planned.len() < req.count
+            && pool
+                .iter()
+                .any(|c| !exclude.contains(&c.id) && !picked.contains(&c.id));
         PlanReply {
             id: req.id,
             items: planned
@@ -253,35 +289,50 @@ impl Planner {
                 })
                 .collect(),
             pool_size: pool.len(),
+            limited,
         }
     }
 
-    /// Measure the energy of one pool track that hasn't been measured.
-    fn measure_one(&mut self) {
-        let Some(t) = self
-            .pool
-            .iter()
-            .find(|t| !self.cache.contains(t.id) && !self.unmeasurable.contains(&t.id))
-        else {
-            self.cache.save();
-            return;
+    /// Nothing to answer: backfill one track's features, only while active.
+    pub fn idle(&mut self) {
+        if self.active {
+            self.measure_one();
+        }
+    }
+
+    /// Compute the features of one pool track that is analysed but has none (or only
+    /// ones computed on an older grid). Returns whether there was one.
+    pub fn measure_one(&mut self) -> bool {
+        let Some(t) = self.pool.iter().find(|t| {
+            t.analysis.is_some()
+                && self.current_features(t).is_none()
+                && !self.unmeasurable.contains(&t.id)
+        }) else {
+            return false;
         };
-        let (id, path) = (t.id, t.path.clone());
-        match std::panic::catch_unwind(|| energy::measure_file(&path)) {
-            Ok(Some(e)) => self.cache.insert(id, e),
+        let (id, path, analysis) = (t.id, t.path.clone(), t.analysis.unwrap());
+        self.measured += 1;
+        match std::panic::catch_unwind(|| {
+            wheelsync_audio::features::features_of_file(&path, &analysis)
+        }) {
+            Ok(Ok(f)) => {
+                if let Err(e) = self.library.lock().unwrap().store_features(id, &f) {
+                    tracing::warn!("Auto-DJ: could not store features of track {id}: {e}");
+                }
+                self.features.insert(id, f);
+            }
             _ => {
                 self.unmeasurable.insert(id);
             }
         }
-        if self.cache.len().is_multiple_of(20) {
-            self.cache.save();
-        }
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use wheelsync_core::{TrackAnalysis, TrackSource};
     use wheelsync_library::NewTrack;
 
@@ -326,7 +377,7 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let planner = Planner::new(library, None);
+        let planner = Planner::new(library);
         let thread = std::thread::spawn(move || planner.run(rx, reply_tx));
         let mut req = PlanRequest {
             id: 1,
@@ -336,6 +387,7 @@ mod tests {
             count: 2,
             settings: AutoDjSettings::default(),
             elapsed_s: 0.0,
+            recent: vec![],
         };
         tx.send(PlannerMsg::Plan(req.clone())).unwrap();
         let r = reply_rx.recv().unwrap();
@@ -361,5 +413,84 @@ mod tests {
         assert_eq!(r.pool_size, 2);
         drop(tx);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn background_measurement_runs_only_while_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        // A real file (a kick every beat at 120 BPM) analysed before features existed.
+        let path = dir.path().join("kick.wav");
+        let sr = 22_050u32;
+        let samples: Vec<f32> = (0..sr as usize * 20)
+            .flat_map(|i| {
+                let t = (i % (sr as usize / 2)) as f32 / sr as f32;
+                let v = 0.8 * (-t / 0.05).exp() * (std::f32::consts::TAU * 55.0 * t).sin();
+                [v, v]
+            })
+            .collect();
+        wheelsync_audio::decode::write_wav_pcm16(
+            &path,
+            &wheelsync_audio::AudioBuffer {
+                sample_rate: sr,
+                samples,
+            },
+        )
+        .unwrap();
+        let id = lib
+            .add_track(&NewTrack {
+                title: "kick".into(),
+                artist: "A".into(),
+                duration_ms: 20_000,
+                bpm: Some(120.0),
+                key: None,
+                path,
+                source: TrackSource::Local,
+                source_id: None,
+            })
+            .unwrap();
+        let analysis = TrackAnalysis {
+            bpm: Some(120.0),
+            beat_offset_s: 0.0,
+            key: None,
+            start_offset_s: Some(0.0),
+        };
+        lib.update_analysis(id, &analysis).unwrap();
+        let library = Arc::new(Mutex::new(lib));
+        let mut p = Planner::new(library.clone());
+        let req = PlanRequest {
+            id: 1,
+            seed_track: None,
+            seed_bpm: None,
+            exclude: vec![],
+            count: 1,
+            settings: AutoDjSettings::default(),
+            elapsed_s: 0.0,
+            recent: vec![],
+        };
+        let r = p.plan(&req);
+        assert_eq!(r.items[0].energy, None, "not measured yet");
+        // Off (Auto-DJ off, panel closed): idle ticks decode nothing.
+        assert!(!p.is_active());
+        for _ in 0..5 {
+            p.idle();
+        }
+        assert_eq!(p.measured(), 0);
+        assert_eq!(library.lock().unwrap().track_features(id).unwrap(), None);
+        // On: one track per idle tick, stored in the library, then nothing left to do.
+        p.set_active(true);
+        p.idle();
+        assert_eq!(p.measured(), 1);
+        let f = library.lock().unwrap().track_features(id).unwrap().unwrap();
+        assert!(f.matches_grid(Some(120.0), 0.0) && f.energy.is_some());
+        assert_eq!(f.meter.unwrap().beats_per_bar, 4);
+        p.idle();
+        assert_eq!(p.measured(), 1, "nothing left to measure");
+        // Measured energy now ranks the track (a pool of one: the middle).
+        assert_eq!(p.plan(&req).items[0].energy, Some(0.5));
+        // Off again: stays off.
+        p.set_active(false);
+        p.idle();
+        assert_eq!(p.measured(), 1);
     }
 }

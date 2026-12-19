@@ -69,6 +69,8 @@ struct Rig {
     plans: Vec<PlanRequest>,
     notices: Vec<(String, bool)>,
     loads: Vec<(DeckId, i64)>,
+    /// Stored features per track (as the library would have them).
+    features: HashMap<i64, TrackFeatures>,
 }
 
 impl Rig {
@@ -86,6 +88,7 @@ impl Rig {
             plans: vec![],
             notices: vec![],
             loads: vec![],
+            features: HashMap::new(),
         };
         r.render(64);
         r
@@ -148,6 +151,7 @@ impl Rig {
             id,
             items,
             pool_size: ids.len(),
+            limited: false,
         });
         self.perform(a);
     }
@@ -156,12 +160,7 @@ impl Rig {
         DeckId::ALL.map(|d| {
             let id = snap.decks[d.index()].track_id?;
             let m = self.h.track_meta(d).filter(|m| m.track_id == id)?;
-            let (s, e) = phrase::audible_bounds(&m.detail, m.sample_rate, m.duration_s);
-            Some(DeckInfo {
-                track_id: id,
-                audible_start_s: s,
-                audible_end_s: e,
-            })
+            Some(DeckInfo::from_meta(&m, self.features.get(&(id as i64))))
         })
     }
 
@@ -484,6 +483,7 @@ fn stale_plan_replies_are_ignored() {
         id: stale,
         items: vec![item(&r.tracks[&1])],
         pool_size: 1,
+        limited: false,
     });
     assert!(a.is_empty());
     assert!(r.c.queue().is_empty());
@@ -502,8 +502,8 @@ fn service_runs_threads_and_reports_status() {
         engine: h,
         library,
         settings_file: Some(dir.path().join(crate::settings::SETTINGS_FILE)),
-        energy_file: None,
         notify: None,
+        start_enabled: false,
     });
     let mut seen = 0;
     assert!(dj.status_if_changed(&mut seen).is_some());
@@ -547,4 +547,215 @@ fn a_new_track_on_the_playing_deck_is_planned_around() {
         ((288.0 - a) / 4.0 - until as f64).abs() <= 1.0,
         "{until} bars from beat {a}"
     );
+}
+
+/// Like [`track`], with the tone's level following `level(beat)` (grid beats from 0).
+fn shaped_track(
+    id: i64,
+    bpm: f32,
+    seconds: f64,
+    key: &str,
+    level: impl Fn(f64) -> f32,
+) -> PreparedTrack {
+    let frames = (seconds * SR as f64) as usize;
+    let beat_s = 60.0 / bpm as f64;
+    let samples = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / SR as f64;
+            let v =
+                (i as f32 * 220.0 * std::f32::consts::TAU / SR as f32).sin() * level(t / beat_s);
+            [v, v]
+        })
+        .collect();
+    prepare_buffer(
+        AudioBuffer {
+            sample_rate: SR,
+            samples,
+        },
+        id as u64,
+        &format!("Track {id}"),
+        "Test",
+        AnalysisSource::Stored(TrackAnalysis {
+            bpm: Some(bpm),
+            beat_offset_s: 0.0,
+            key: MusicalKey::parse_camelot(key),
+            start_offset_s: Some(0.0),
+        }),
+    )
+}
+
+/// Features saying bar 1 is grid line `downbeat_line` (4/4).
+fn meter_features(bpm: f32, downbeat_line: f64) -> TrackFeatures {
+    TrackFeatures {
+        grid_bpm: Some(bpm),
+        grid_offset_s: 0.0,
+        meter: Some(Meter {
+            beats_per_bar: 4,
+            downbeat_offset_s: downbeat_line * 60.0 / bpm as f64,
+            confidence: 2.0,
+        }),
+        energy: None,
+    }
+}
+
+/// A playing on A, Auto-DJ on, `next` queued and loaded on B, armed.
+fn arm(mut r: Rig, next: i64) -> Rig {
+    r.human_plays(DeckId::A, 1);
+    r.command(Command::Enable);
+    r.answer(&[next]);
+    r.step();
+    r.until(1.0, |r| r.c.phase() == Phase::Armed);
+    r.apply();
+    r
+}
+
+#[test]
+fn mixes_land_on_real_downbeats_and_the_incoming_track_starts_on_its_bar_one() {
+    let mut r = Rig::new(
+        settings(Style::EqSwap),
+        vec![track(1, 120.0, 64.0, "8A"), track(2, 125.0, 64.0, "9A")],
+    );
+    // A's bar 1 is grid line 1 (the grid was phased a beat early); B's is grid line 2.
+    r.features.insert(1, meter_features(120.0, 1.0));
+    r.features.insert(2, meter_features(125.0, 2.0));
+    let mut r = arm(r, 2);
+    // B is cued on its first real downbeat: grid line 2 (0.96 s), not 0.
+    let b = r.snap().decks[1];
+    assert!(
+        (b.position_s - 0.96).abs() < 1e-3,
+        "cued at {}",
+        b.position_s
+    );
+    // Phrases of A now count from grid line 1: the last 8-bar phrase leaving room for the
+    // 4-bar blend before the end (beat 128) is 1 + 96 = 97, not 96.
+    r.until(60.0, |r| r.snap().decks[1].playing);
+    let a_beat = r.beat(DeckId::A);
+    assert!(
+        (97.0..97.4).contains(&a_beat),
+        "B started at A beat {a_beat}"
+    );
+    // The bass swap is half-way through the 16-beat blend counted from B's bar 1.
+    r.until(10.0, |r| r.beat(DeckId::B) > 2.0 + 8.5);
+    let m = r.snap().mixer;
+    assert_eq!(m.channels[1].eq_db[EqBand::Low as usize], 0.0);
+    r.until(20.0, |r| r.c.phase() == Phase::Playing);
+    // One toast for the whole transition (plus the one for turning Auto-DJ on).
+    let texts: Vec<&str> = r.notices.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].starts_with("Auto-DJ on") && texts[1].contains("mixing into"));
+}
+
+#[test]
+fn double_drop_guard_keeps_the_mix_away_from_a_rising_outgoing_track() {
+    // A: 64 s (128 beats) at 120 BPM, quiet until a drop at beat 100 — inside the blend
+    // the plain plan would start at beat 96 (16 beats long).
+    let a = shaped_track(1, 120.0, 64.0, "8A", |b| if b < 100.0 { 0.05 } else { 0.4 });
+    let mut r = Rig::new(
+        settings(Style::EqSwap),
+        vec![a, track(2, 121.0, 64.0, "8A")],
+    );
+    r.features.insert(1, meter_features(120.0, 0.0));
+    let mut r = arm(r, 2);
+    let bars = r.info(&r.snap())[0].clone().unwrap().bar_energy;
+    assert!(
+        bars[26] > 2.0 * bars[23],
+        "the drop shows in the bar levels: {bars:?}"
+    );
+    // Postponing past the drop would start in the last phrase only after the last bar
+    // (beat 128 > 124): the latest calm phrase before it is taken, beat 64.
+    r.until(60.0, |r| r.snap().decks[1].playing);
+    let a_beat = r.beat(DeckId::A);
+    assert!(
+        (64.0..64.4).contains(&a_beat),
+        "B started at A beat {a_beat}"
+    );
+}
+
+#[test]
+fn blend_is_capped_by_the_incoming_intro_and_shortened_for_tempo_jumps() {
+    let s = AutoDjSettings {
+        transition_bars: 16,
+        ..settings(Style::FilterBlend)
+    };
+    // B: an 8-bar intro (32 beats) at a quarter of its main level.
+    let b = shaped_track(2, 121.0, 120.0, "8A", |x| if x < 32.0 { 0.05 } else { 0.2 });
+    // C: no intro, but 5.5 % away in tempo.
+    let c = track(3, 127.0, 120.0, "8A");
+    let tracks = vec![track(1, 120.0, 150.0, "8A"), b, c];
+    let mut r = Rig::new(s.clone(), tracks.clone());
+    r.features.insert(2, meter_features(121.0, 0.0));
+    let r = arm(r, 2);
+    let mix = r.c.status(&r.snap()).mix.unwrap();
+    assert_eq!(mix.total_bars, 8, "intro of 8 bars caps the 16-bar setting");
+
+    let r = arm(Rig::new(s, tracks), 3);
+    let mix = r.c.status(&r.snap()).mix.unwrap();
+    assert_eq!(
+        mix.total_bars, 4,
+        "−5.5 % tempo change: a quarter of 16 bars"
+    );
+}
+
+#[test]
+fn service_can_start_enabled_for_headless_runs() {
+    use crate::service::{AutoDj, AutoDjConfig};
+    use std::sync::Mutex;
+    let (_engine, h) = Engine::new(SR);
+    let library = Arc::new(Mutex::new(
+        wheelsync_library::Library::open_in_memory().unwrap(),
+    ));
+    let dj = AutoDj::start(AutoDjConfig {
+        engine: h,
+        library,
+        settings_file: None,
+        notify: None,
+        start_enabled: true,
+    });
+    // No command from any UI: it turns itself on.
+    let t = std::time::Instant::now();
+    while dj.status().phase == Phase::Off {
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    dj.send(Command::Disable);
+    let t = std::time::Instant::now();
+    while dj.status().phase != Phase::Off {
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn an_empty_plan_says_why() {
+    let mut r = Rig::new(settings(Style::Cut), vec![track(1, 120.0, 30.0, "1A")]);
+    r.human_plays(DeckId::A, 1);
+    r.command(Command::Enable);
+    let id = r.plans.last().unwrap().id;
+    let a = r.c.planned(PlanReply {
+        id,
+        items: vec![],
+        pool_size: 5,
+        limited: true,
+    });
+    r.perform(a);
+    let msg = r.c.status(&r.snap()).message.unwrap();
+    assert!(
+        msg.contains("±6 % tempo") && msg.contains("tempo jumps"),
+        "{msg}"
+    );
+    // Played out instead (after a re-plan): a different reason, replacing the first.
+    r.command(Command::SetSettings(AutoDjSettings {
+        queue_len: 2,
+        ..r.c.settings().clone()
+    }));
+    let id = r.plans.last().unwrap().id;
+    let a = r.c.planned(PlanReply {
+        id,
+        items: vec![],
+        pool_size: 5,
+        limited: false,
+    });
+    r.perform(a);
+    let msg = r.c.status(&r.snap()).message.unwrap();
+    assert!(msg.contains("played recently"), "{msg}");
 }

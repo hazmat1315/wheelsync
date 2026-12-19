@@ -9,11 +9,16 @@
 //!   e.g. 8A → 9B). Unknown keys are neither rewarded nor excluded.
 //! * **Tempo**: the tempo change sync must make, as a percentage, within ±window; smaller
 //!   is better. No half/double-time matching (the sync engine doesn't do it either).
-//! * **Energy**: closeness to the set arc's target at the time the track would start.
-//! * **Recently played** tracks, and those already queued or skipped, are never picked.
+//! * **Energy**: closeness to the set arc's target at the time the track would start. The
+//!   energy is the analysed profile (loudness, brightness, onset density), ranked within
+//!   the pool; unmeasured tracks score neutral.
+//! * **Recently played** tracks (at least the last 20 this session), and those already
+//!   queued or skipped, are never picked. **Artists** heard recently are penalised: −0.2
+//!   within the last 4 tracks, −0.08 within the last 20 (played or planned before it).
 //!
-//! Relaxation order when no candidate passes: any key → double tempo window and unknown
-//! tempos → anything not excluded.
+//! Relaxation order when no candidate passes: any key → unknown tempos (and, only with
+//! *allow tempo jumps*, a doubled tempo window) → (only with tempo jumps) any tempo.
+//! Without tempo jumps a successor is never more than the tempo window away.
 
 use crate::settings::{AutoDjSettings, KeyStrictness, SetArc};
 use std::collections::HashSet;
@@ -55,6 +60,33 @@ pub struct Score {
     pub relaxed: u8,
     /// Whether the key is within the strictness setting.
     pub key_ok: bool,
+    /// Penalty applied for a recently heard artist (0 = none).
+    pub artist_penalty: f32,
+}
+
+/// Artists heard within this many tracks get [`ARTIST_PENALTY_NEAR`], within the ring
+/// ([`crate::conductor::HISTORY_RING`]) [`ARTIST_PENALTY_FAR`].
+pub const ARTIST_NEAR: usize = 4;
+pub const ARTIST_PENALTY_NEAR: f32 = 0.2;
+pub const ARTIST_PENALTY_FAR: f32 = 0.08;
+
+/// Penalty for `artist` given recently heard artists (oldest first).
+pub fn artist_penalty(artist: &str, recent_artists: &[String]) -> f32 {
+    let a = artist.trim();
+    if a.is_empty() {
+        return 0.0;
+    }
+    let ring = crate::conductor::HISTORY_RING;
+    let recent = &recent_artists[recent_artists.len().saturating_sub(ring)..];
+    match recent
+        .iter()
+        .rev()
+        .position(|r| r.trim().eq_ignore_ascii_case(a))
+    {
+        Some(i) if i < ARTIST_NEAR => ARTIST_PENALTY_NEAR,
+        Some(_) => ARTIST_PENALTY_FAR,
+        None => 0.0,
+    }
 }
 
 /// The key a track sounds in when played at `ratio` × its tempo (nearest semitone).
@@ -87,22 +119,26 @@ pub fn key_score(from: MusicalKey, to: MusicalKey, strictness: KeyStrictness) ->
 
 /// Score `c` as the track after `seed`, aiming at `target_energy`. `relax` is the
 /// relaxation stage (0..=3); `None` if the candidate is not admissible at that stage.
+/// `recent_artists`: artists heard before it, oldest first.
 pub fn score(
     seed: &Seed,
     c: &Candidate,
     target_energy: Option<f32>,
     s: &AutoDjSettings,
     relax: u8,
+    recent_artists: &[String],
 ) -> Option<Score> {
     let ratio = match (seed.bpm, c.bpm) {
         (Some(a), Some(b)) if a > 0.0 && b > 0.0 => Some(a / b),
         _ => None,
     };
-    let window = s.bpm_window_pct * if relax >= 2 { 2.0 } else { 1.0 };
+    let jumps = s.allow_tempo_jumps;
+    let window = s.bpm_window_pct * if relax >= 2 && jumps { 2.0 } else { 1.0 };
     let tempo = match ratio {
         Some(r) => {
             let delta = (r - 1.0).abs() * 100.0;
-            if delta > window && relax < 3 {
+            // The tempo-jump guard: past the window only when the owner allows jumps.
+            if delta > window && (relax < 3 || !jumps) {
                 return None;
             }
             (1.0 - delta / window).max(0.0)
@@ -126,8 +162,11 @@ pub fn score(
         _ => 0.5,
     };
     let wsum = (s.weight_key + s.weight_bpm + s.weight_energy).max(1e-6);
-    let total = (s.weight_key * key + s.weight_bpm * tempo + s.weight_energy * energy) / wsum;
+    let penalty = artist_penalty(&c.artist, recent_artists);
+    let total =
+        (s.weight_key * key + s.weight_bpm * tempo + s.weight_energy * energy) / wsum - penalty;
     Some(Score {
+        artist_penalty: penalty,
         total,
         key,
         tempo,
@@ -146,12 +185,15 @@ pub fn pick_next<'a>(
     exclude: &HashSet<i64>,
     target_energy: Option<f32>,
     s: &AutoDjSettings,
+    recent_artists: &[String],
 ) -> Option<(&'a Candidate, Score)> {
     for relax in 0..=3u8 {
         let best = pool
             .iter()
             .filter(|c| !exclude.contains(&c.id))
-            .filter_map(|c| score(seed, c, target_energy, s, relax).map(|sc| (c, sc)))
+            .filter_map(|c| {
+                score(seed, c, target_energy, s, relax, recent_artists).map(|sc| (c, sc))
+            })
             .max_by(|(a, sa), (b, sb)| sa.total.total_cmp(&sb.total).then(b.id.cmp(&a.id)));
         if best.is_some() {
             return best;
@@ -206,6 +248,7 @@ pub struct Planned {
 
 /// Plan `count` tracks after `seed`, greedily: each pick seeds the next. `elapsed_s` is
 /// how far into the set the first one starts; the arc target advances with each track.
+/// `recent_artists`: artists played before the seed's successor, oldest first.
 pub fn plan_chain(
     seed: Seed,
     pool: &[Candidate],
@@ -213,18 +256,21 @@ pub fn plan_chain(
     s: &AutoDjSettings,
     elapsed_s: f64,
     count: usize,
+    recent_artists: &[String],
 ) -> Vec<Planned> {
     let set_s = s.set_minutes.max(1) as f64 * 60.0;
     let mut out = vec![];
     let mut exclude = exclude.clone();
+    let mut artists = recent_artists.to_vec();
     let mut seed = seed;
     let mut t = elapsed_s;
     for _ in 0..count {
         let target = target_energy(s, t / set_s, seed.energy);
-        let Some((c, sc)) = pick_next(&seed, pool, &exclude, target, s) else {
+        let Some((c, sc)) = pick_next(&seed, pool, &exclude, target, s, &artists) else {
             break;
         };
         exclude.insert(c.id);
+        artists.push(c.artist.clone());
         out.push(Planned {
             why: explain(&seed, c, &sc, target),
             candidate: c.clone(),
@@ -277,6 +323,9 @@ fn explain(seed: &Seed, c: &Candidate, sc: &Score, target: Option<f32>) -> Strin
     }
     if let (Some(t), Some(e)) = (target, c.energy) {
         parts.push(format!("energy {e:.2} (aim {t:.2})"));
+    }
+    if sc.artist_penalty > 0.0 {
+        parts.push("artist heard recently".into());
     }
     if sc.relaxed > 0 {
         parts.push("limits relaxed".into());
@@ -360,7 +409,10 @@ mod tests {
 
     #[test]
     fn tempo_window_and_relaxation() {
-        let s = AutoDjSettings::default(); // ±6 %
+        let s = AutoDjSettings {
+            allow_tempo_jumps: true, // ±6 %, relaxations may go past it
+            ..Default::default()
+        };
         let seed = Seed {
             bpm: Some(124.0),
             key: Some(k("8A")),
@@ -368,15 +420,15 @@ mod tests {
         };
         let near = cand(1, 125.0, "8A", 0.5);
         let far = cand(2, 150.0, "8A", 0.5); // −17 %: outside even the doubled window
-        assert!(score(&seed, &near, Some(0.5), &s, 0).unwrap().tempo > 0.8);
-        assert!(score(&seed, &far, Some(0.5), &s, 0).is_none());
-        assert!(score(&seed, &far, Some(0.5), &s, 3).is_some());
+        assert!(score(&seed, &near, Some(0.5), &s, 0, &[]).unwrap().tempo > 0.8);
+        assert!(score(&seed, &far, Some(0.5), &s, 0, &[]).is_none());
+        assert!(score(&seed, &far, Some(0.5), &s, 3, &[]).is_some());
         // Only the far one is available: it's picked, marked as relaxed.
         let pool = [far.clone()];
-        let (c, sc) = pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s).unwrap();
+        let (c, sc) = pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s, &[]).unwrap();
         assert_eq!((c.id, sc.relaxed), (2, 3));
         // Excluded (recently played) tracks are never picked, whatever the relaxation.
-        assert!(pick_next(&seed, &pool, &HashSet::from([2]), None, &s).is_none());
+        assert!(pick_next(&seed, &pool, &HashSet::from([2]), None, &s, &[]).is_none());
     }
 
     #[test]
@@ -389,7 +441,7 @@ mod tests {
             key: start.key,
             energy: start.energy,
         };
-        let chain = plan_chain(seed, &pool, &HashSet::from([start.id]), &s, 0.0, 30);
+        let chain = plan_chain(seed, &pool, &HashSet::from([start.id]), &s, 0.0, 30, &[]);
         assert_eq!(chain.len(), 30);
         // Every transition in the chain is harmonic (as heard) and within the tempo window.
         let mut prev = (start.key.unwrap(), start.bpm.unwrap());
@@ -421,7 +473,7 @@ mod tests {
         let ids: HashSet<i64> = chain.iter().map(|p| p.candidate.id).collect();
         assert_eq!(ids.len(), 30);
         // Deterministic.
-        let again = plan_chain(seed, &pool, &HashSet::from([start.id]), &s, 0.0, 30);
+        let again = plan_chain(seed, &pool, &HashSet::from([start.id]), &s, 0.0, 30, &[]);
         assert_eq!(chain, again);
     }
 
@@ -438,7 +490,7 @@ mod tests {
         let mut s = AutoDjSettings::default();
         let pick_at = |s: &AutoDjSettings, progress: f64| {
             let t = target_energy(s, progress, seed.energy);
-            pick_next(&seed, &pool, &HashSet::new(), t, s)
+            pick_next(&seed, &pool, &HashSet::new(), t, s, &[])
                 .unwrap()
                 .0
                 .energy
@@ -457,5 +509,105 @@ mod tests {
         assert_eq!(pick_at(&s, 0.0), 0.1);
         assert_eq!(pick_at(&s, 1.0), 0.9);
         assert_eq!(curve_at(&[0.0, 1.0, 0.0], 0.25), Some(0.5));
+    }
+
+    #[test]
+    fn tempo_jump_guard_never_exceeds_the_window_unless_allowed() {
+        let mut s = AutoDjSettings::default(); // ±6 %, no jumps
+        let seed = Seed {
+            bpm: Some(124.0),
+            key: Some(k("8A")),
+            energy: Some(0.5),
+        };
+        // Only far tracks: 7 % and 20 % away, perfect key and energy.
+        let pool = [cand(1, 133.3, "8A", 0.5), cand(2, 155.0, "8A", 0.5)];
+        for relax in 0..=3 {
+            assert!(score(&seed, &pool[0], Some(0.5), &s, relax, &[]).is_none());
+        }
+        assert!(pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s, &[]).is_none());
+        assert!(plan_chain(seed, &pool, &HashSet::new(), &s, 0.0, 3, &[]).is_empty());
+        // The owner's window is what counts: widen it and the 7 % one qualifies.
+        s.bpm_window_pct = 8.0;
+        // (Synced 7 % faster it sounds a semitone higher: a key clash, so the key limit is
+        // the one relaxed — never the tempo window.)
+        let (c, sc) = pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s, &[]).unwrap();
+        assert_eq!((c.id, sc.relaxed, sc.key_ok), (1, 1, false));
+        // With jumps allowed, relaxation may go past it.
+        s.bpm_window_pct = 6.0;
+        s.allow_tempo_jumps = true;
+        let (c, sc) = pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s, &[]).unwrap();
+        assert_eq!((c.id, sc.relaxed), (1, 2));
+        // Unknown tempos are allowed (they can't be checked) only after known ones fail.
+        let mut unknown = cand(3, 0.0, "8A", 0.5);
+        unknown.bpm = None;
+        let pool = [unknown, cand(4, 126.0, "3B", 0.1)];
+        s.allow_tempo_jumps = false;
+        let (c, _) = pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s, &[]).unwrap();
+        assert_eq!(
+            c.id, 4,
+            "a known tempo in the window (key relaxed) beats an unknown one"
+        );
+    }
+
+    #[test]
+    fn recent_artists_are_avoided_and_picks_stay_deterministic() {
+        let s = AutoDjSettings::default();
+        let seed = Seed {
+            bpm: Some(124.0),
+            key: Some(k("8A")),
+            energy: Some(0.5),
+        };
+        let mut a = cand(1, 124.0, "8A", 0.5);
+        a.artist = "Same Artist".into();
+        let mut b = cand(2, 124.5, "8A", 0.48);
+        b.artist = "Other".into();
+        let pool = [a, b];
+        // Without history the closer match (1) wins; heard just before, 2 wins.
+        let pick = |recent: &[String]| {
+            pick_next(&seed, &pool, &HashSet::new(), Some(0.5), &s, recent)
+                .unwrap()
+                .0
+                .id
+        };
+        assert_eq!(pick(&[]), 1);
+        assert_eq!(pick(&["same artist ".into()]), 2, "case and spaces ignored");
+        assert_eq!(
+            artist_penalty("Same Artist", &["Same Artist".into()]),
+            ARTIST_PENALTY_NEAR
+        );
+        let far: Vec<String> = std::iter::once("Same Artist".to_string())
+            .chain((0..10).map(|i| format!("X{i}")))
+            .collect();
+        assert_eq!(artist_penalty("Same Artist", &far), ARTIST_PENALTY_FAR);
+        let gone: Vec<String> = std::iter::once("Same Artist".to_string())
+            .chain((0..20).map(|i| format!("X{i}")))
+            .collect();
+        assert_eq!(
+            artist_penalty("Same Artist", &gone),
+            0.0,
+            "out of the 20-track ring"
+        );
+        assert_eq!(artist_penalty("", &["".into()]), 0.0);
+
+        // A chain over a library where artists repeat: no artist twice within 4 tracks
+        // when there is a choice, deterministic, and history exclusions hold.
+        let pool = synthetic_library(200, 9);
+        let start = &pool[0];
+        let seed = Seed {
+            bpm: start.bpm,
+            key: start.key,
+            energy: start.energy,
+        };
+        let played: HashSet<i64> = (1..=20).collect();
+        let recent: Vec<String> = pool[..20].iter().map(|c| c.artist.clone()).collect();
+        let chain = plan_chain(seed, &pool, &played, &s, 0.0, 12, &recent);
+        assert_eq!(chain.len(), 12);
+        assert!(chain.iter().all(|p| !played.contains(&p.candidate.id)));
+        let again = plan_chain(seed, &pool, &played, &s, 0.0, 12, &recent);
+        assert_eq!(chain, again);
+        let artists: Vec<&str> = chain.iter().map(|p| p.candidate.artist.as_str()).collect();
+        for w in artists.windows(2) {
+            assert_ne!(w[0], w[1], "{artists:?}");
+        }
     }
 }

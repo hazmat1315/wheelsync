@@ -32,6 +32,10 @@ pub(crate) struct AutoDjView {
     custom_text: String,
     crates: Vec<(i64, String)>,
     crates_read: Option<Instant>,
+    /// The panel was drawn since the last [`Self::refresh`].
+    drawn: bool,
+    /// Panel visibility last reported to the service.
+    open_sent: Option<bool>,
 }
 
 impl AutoDjView {
@@ -48,6 +52,8 @@ impl AutoDjView {
             draft,
             crates: vec![],
             crates_read: None,
+            drawn: false,
+            open_sent: None,
         }
     }
 
@@ -64,6 +70,15 @@ impl AutoDjView {
 
     /// Pick up a new status, if any. `editing`: a pointer is down, keep the draft.
     pub fn refresh(&mut self, editing: bool) {
+        // Was the panel on screen last frame? The service measures tracks in the
+        // background only while it is (or Auto-DJ is on).
+        let open = std::mem::take(&mut self.drawn);
+        if self.open_sent != Some(open)
+            && let Some(h) = &self.handle
+        {
+            h.set_panel_open(open);
+            self.open_sent = Some(open);
+        }
         let Some(h) = &self.handle else { return };
         if let Some(s) = h.status_if_changed(&mut self.seen) {
             if !editing && s.settings != self.draft {
@@ -140,6 +155,7 @@ impl AutoDjView {
     // ------------------------------------------------------------------ panel
 
     pub fn panel(&mut self, ui: &mut Ui, theme: &Theme, library: &Mutex<Library>) {
+        self.drawn = true;
         let p = theme.p;
         if self.handle.is_none() && self.status.is_none() {
             ui.vertical_centered(|ui| {
@@ -394,6 +410,16 @@ impl AutoDjView {
                         .step_by(0.5),
                 );
                 changed |= slider_done(&r);
+                ui.end_row();
+
+                row(
+                    ui,
+                    "TEMPO JUMPS",
+                    "Go past the tempo window when nothing fits (else the queue runs dry)",
+                );
+                changed |= ui
+                    .checkbox(&mut self.draft.allow_tempo_jumps, "Allow")
+                    .changed();
                 ui.end_row();
 
                 row(ui, "SOURCE", "Where Auto-DJ picks tracks from");
