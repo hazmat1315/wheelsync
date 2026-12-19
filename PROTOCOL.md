@@ -78,7 +78,7 @@ All multi-byte values are **little-endian**.
 | `opt_time` | 8 | `f64` seconds. **`-1.0` means "none"** (any negative value decodes as none). |
 | `track_id` | 8 | `u64`. Library ids start at 1. **`0` means "none / empty deck"**. |
 | `bpm` | 4 | `f32`. **`0.0` means unknown.** |
-| `key` | 1 | `u8` Camelot index `(number − 1) × 2 + (B ? 1 : 0)`, so `0` = 1A, `1` = 1B, … `14` = 8A, `23` = 12B. **`0xFF` = unknown.** v1 desktop does not detect key yet, so expect `0xFF`. |
+| `key` | 1 | `u8` Camelot index `(number − 1) × 2 + (B ? 1 : 0)`, so `0` = 1A, `1` = 1B, … `14` = 8A, `23` = 12B. **`0xFF` = unknown.** The desktop detects the key when a track is first loaded, so tracks that were never loaded, and tracks without a clear key, have `0xFF`. |
 
 Times are in **seconds of track time** unless stated otherwise. A position of 10.0 always means 10 s into the file, whatever the tempo.
 
@@ -341,7 +341,7 @@ Without a detected BPM, tempo-synced effects assume 120 BPM.
 
 ### 7.9 HotCue `0x0130`
 `deck`, `u8 index` (0…7; ≥ 8 is malformed), `u8 action`: `0` Set (store the current position), `1` Jump (go there and keep the play state; **if the slot is empty, Jump sets it**), `2` Clear.
-Hot cues are per loaded track and reset when a new track loads. They are not persisted in v1.
+Hot cues belong to the track. The desktop stores them in its library within about 100 ms and restores them whenever the track is loaded, on either deck. If the same track is on both decks, an edit on one deck shows up on the other only after a reload.
 
 ### 7.10 Loop `0x0131`
 `deck`, `u8 action`, `f32 beats`
@@ -391,7 +391,7 @@ Every word in `query` must prefix-match the title or artist. Matching ignores ca
 **PlaylistTracksRequest `0x0204`**: `u32 request_id`, `u64 playlist_id`, `u32 offset`, `u16 limit`. The reply is a **LibraryResults** with the same `request_id`, in playlist order. A playlist may contain the same track more than once.
 
 ### 8.3 LoadTrack `0x0210`
-`deck`, `u64 track_id`. The server decodes and analyses the track (BPM and beat grid), which takes about 0.2–2 s, then loads it. The deck stops, and its cue point, hot cues and loops reset.
+`deck`, `u64 track_id`. The server decodes the track, which takes about 0.2–2 s, then loads it. The first load also analyses BPM, beat grid and key; the results are stored and reused. The deck stops, its cue point and loops reset, and the track's stored hot cues are restored (they are already in the first `DeckState` with the new `track_id`).
 * Success: `DeckState` with the new `track_id`, then `TrackInfo`.
 * Failure: `Error(TrackNotFound | LoadFailed | Busy, ref_seq)`.
 
@@ -498,30 +498,100 @@ When a new update arrives, snap to it if the jump is more than 50 ms; otherwise 
 
 ## 10. Headphone cue stream (iPad monitoring)
 
-The iPad can monitor the **headphone cue bus**: the channels with HeadphoneCue enabled, taken pre-fader and blended with master by HeadphoneMix. The usual setup is to cue the deck that isn't playing on the master, so the DJ can beat-match on iPad headphones while the desktop drives the speakers.
+The iPad can monitor the **headphone cue bus**: the channels with HeadphoneCue enabled, taken pre-fader and blended with master by HeadphoneMix. The usual setup is to cue the deck that isn't playing on the master, so the DJ can beat-match on iPad headphones while the desktop drives the speakers. If no channel has HeadphoneCue enabled (and HeadphoneMix is 0), the stream carries silence.
 
-**CueStreamRequest `0x0400`** (C→S): `bool enable`, `u8 codec` (`0` AAC-LC, `1` PCM s16le), `u32 sample_rate`, `u8 channels`, `u16 bitrate_kbps`.
-The recommended request is AAC-LC, 48000 Hz, 2 ch, 192 kbps. Send `enable = false` to stop.
+### 10.1 Codecs
+
+| `codec` | Name | CueAudio payload | `codec_config` | Desktop status |
+|---|---|---|---|---|
+| `0` | AAC-LC | One raw access unit, no ADTS header | AudioSpecificConfig (ISO 14496-3) | Declined (no encoder) |
+| `1` | PCM s16le | Interleaved signed 16-bit little-endian samples | Empty | **Streams** |
+| `2` | Opus | One Opus packet (§10.3) | `OpusHead`, 19 bytes (§10.3) | Declined (encoder planned) |
+
+PCM is the baseline: every server that streams at all can send it. Other values are reserved and make the frame malformed.
+
+### 10.2 Messages
+
+**CueStreamRequest `0x0400`** (C→S)
+
+| Type | Field | Notes |
+|---|---|---|
+| `bool` | `enable` | `false` stops the stream. The other fields are then ignored but must be valid. |
+| `u8` | `codec` | Preferred codec (§10.1) |
+| `u32` | `sample_rate` | Preferred rate in Hz. Recommended: 48000 |
+| `u8` | `channels` | `1` = mono downmix, anything else = stereo |
+| `u16` | `bitrate_kbps` | Target for compressed codecs. Ignored for PCM. |
+| `u8` | `accept_codecs` | Codecs the client can also play: bit *n* set = codec *n* (so `0x02` = PCM). **Appended field; default `0`** (only `codec`) if the client doesn't send it. |
+
+The server uses `codec` if it can, otherwise a codec from `accept_codecs`, otherwise it declines. It **never** answers `accepted = true` with a codec the client did not name. A request while a stream is running replaces that stream (new `stream_id`).
+
+Requests by use case:
+* PCM only: `codec = 1`. About 1.5 Mbit/s for 48 kHz stereo.
+* Opus, or PCM if the desktop can't encode it: `codec = 2`, 48000 Hz, 2 ch, 128 kbps, `accept_codecs = 0x02`.
+
+Desktops released before Opus was assigned answer `codec = 2` with `Error(Malformed, ref_seq)` and keep the connection. Retry with `codec = 1` when that happens.
 
 **CueStreamConfig `0x0401`** (S→C)
 
 | Type | Field | Notes |
 |---|---|---|
 | `bool` | `accepted` | |
-| `u32` | `stream_id` | Identifies CueAudio frames |
-| `u8` | `codec` | Codec actually used |
-| `u32` | `sample_rate` | |
-| `u8` | `channels` | |
-| `u16` | `bitrate_kbps` | |
-| `u16` | `frames_per_packet` | 1024 for AAC-LC |
-| `u16` + n bytes | `codec_config` | AAC: the AudioSpecificConfig (ISO 14496-3), e.g. `11 90` for 48 kHz stereo LC. PCM: empty. |
-| `str` | `reason` | Why the request was rejected, if it was |
+| `u32` | `stream_id` | Identifies CueAudio frames. Never 0 for an accepted stream. |
+| `u8` | `codec` | Codec actually used (the requested one when declined) |
+| `u32` | `sample_rate` | **Actual rate. It may differ from the request**, so configure the decoder from this field. |
+| `u8` | `channels` | Actual channel count |
+| `u16` | `bitrate_kbps` | Actual bitrate (PCM: `sample_rate × channels × 16 / 1000`) |
+| `u16` | `frames_per_packet` | Sample frames per CueAudio: 1024 for AAC-LC, 480 for PCM, see §10.3 for Opus |
+| `u16` + n bytes | `codec_config` | See §10.1. AAC example: `11 90` for 48 kHz stereo LC. |
+| `str` | `reason` | Why there is no stream, if `accepted` is false |
 
-**CueAudio `0x0402`** (S→C): `u32 stream_id`, `u32 seq` (per-stream packet counter, to detect loss), `u64 pts_samples` (stream timeline in samples), `u32 n`, `n` bytes payload. AAC payloads are **one raw access unit, without an ADTS header**. Feed them to `AVAudioConverter` / `AudioConverter` using the AudioSpecificConfig as the magic cookie. PCM payloads are interleaved `s16le`.
+The server sends it in reply to every CueStreamRequest, always before the first CueAudio of the stream. The reply to `enable = false` has `accepted = false`. The server may also send `accepted = false` on its own later, which means the running stream has ended.
 
-Client guidance: keep a jitter buffer of about 40–60 ms and conceal gaps on `seq` with silence. Expect headphone latency of roughly 60–90 ms. That works for cueing and pre-listening. It is too slow for scratching on headphones, and that is expected.
+**CueAudio `0x0402`** (S→C)
 
-> **Desktop v1 status:** the negotiation is implemented, but streaming is not yet. The server always answers `accepted = false` with a `reason`. Clients must handle this by hiding or disabling headphone monitoring. The wire format above is final, so a future desktop can start streaming without a protocol bump.
+| Type | Field | Notes |
+|---|---|---|
+| `u32` | `stream_id` | Drop frames of other streams |
+| `u32` | `seq` | Packet counter, starts at 0 per stream, wraps |
+| `u64` | `pts_samples` | Position of the packet's first frame on the stream timeline, in sample frames at `sample_rate`. Starts at 0. |
+| `u32` + n bytes | `payload` | One packet in the stream's codec |
+
+**PCM payload:** exactly `frames_per_packet × channels × 2` bytes. Each frame is left then right, each sample is little-endian two's complement: L = 0.5, R = −1.0 is `00 40 01 80`. The desktop does not resample PCM: it sends the audio engine's own rate, which is that of its sound card (48000 or 44100 Hz on most machines).
+
+**Gaps:** the transport is TCP, so packets are never lost or reordered on the way. If the client or the network is too slow, the server drops audio and skips `seq` by about the number of packets missing (at least 1). `pts_samples` gives the exact gap, which need not be a multiple of `frames_per_packet`.
+
+**AAC payload:** feed the access units to `AVAudioConverter` / `AudioConverter` with the AudioSpecificConfig as the magic cookie.
+
+Client guidance: keep a jitter buffer of about 40–60 ms and conceal gaps on `seq` with silence (or the codec's loss concealment). The desktop's clock and the iPad's drift apart slowly, so trim or stretch the buffer now and then. Expect headphone latency of roughly 60–90 ms. That works for cueing and pre-listening. It is too slow for scratching on headphones, and that is expected.
+
+### 10.3 Opus (codec `2`)
+
+> Status: wire format assigned and final. The desktop has no Opus encoder yet and declines this codec, or falls back to PCM if `accept_codecs` allows it.
+
+* **Packing:** each CueAudio payload is exactly **one Opus packet** as defined in RFC 6716 §3, starting with its TOC byte. No Ogg, RTP or length prefix, and not the self-delimiting framing of RFC 6716 appendix B. The packet length is CueAudio's `n`. A packet holds exactly one Opus frame (TOC code 0), so it is 2 to 1276 bytes: the TOC byte plus 1 to 1275 bytes of frame data.
+* **Byte order:** the Opus packet is an opaque byte string. Copy it unchanged and do not swap bytes. All fields around it (`stream_id`, `seq`, `pts_samples`, `n`) and the multi-byte fields in `OpusHead` are little-endian.
+* **Rate:** `sample_rate` is always **48000**, which is Opus's own clock. `pts_samples` and `frames_per_packet` count 48 kHz frames, whatever bandwidth the encoder picks. A server whose engine runs at another rate resamples before encoding.
+* **Channels:** 1 or 2, matching `OpusHead`.
+* **Frame size:** constant for the stream and declared in `frames_per_packet`: `240` (5 ms), `480` (10 ms, recommended), or `960` (20 ms). `pts_samples` advances by this amount per packet.
+* **Bitrate:** 32–256 kbps. Recommended: 128 for stereo. VBR is allowed, so payload sizes vary.
+* **No DTX:** the server sends a packet for every frame, including silence, so a jump in `seq` always means missing audio.
+* **Gaps:** for each missing packet call the decoder's loss concealment once (`opus_decode` with a null packet). For more than 5 missing packets, reset the decoder and output silence instead.
+* **Decoder start:** each stream starts with a freshly reset encoder. Discard the first `pre_skip` decoded frames.
+
+`codec_config` is the 19-byte identification header of RFC 7845 §5.1 with channel mapping family 0:
+
+| Off | Type | Field | Value |
+|---|---|---|---|
+| 0 | 8 bytes | magic | ASCII `OpusHead` |
+| 8 | `u8` | version | `1` |
+| 9 | `u8` | channel count | `1` or `2` |
+| 10 | `u16` | `pre_skip` | Encoder delay in 48 kHz frames, e.g. 312 |
+| 12 | `u32` | input sample rate | The engine's rate before resampling. Information only. |
+| 16 | `i16` | output gain | `0` |
+| 18 | `u8` | channel mapping family | `0` |
+
+Example for 48 kHz stereo with `pre_skip` = 312:
+`4F 70 75 73 48 65 61 64 | 01 | 02 | 38 01 | 80 BB 00 00 | 00 00 | 00`
 
 ---
 
@@ -529,7 +599,7 @@ Client guidance: keep a jitter buffer of about 40–60 ms and conceal gaps on `s
 
 * `protocol_version` is a single integer. This document describes **1**.
 * **Additive changes do not bump the version:** new message types, new fields **appended** to the end of a payload, new enum values in *new* messages, and new flag bits. Section 3.3 (ignore unknown types and trailing bytes) is what makes this safe. When a field is appended, the spec gives its default for peers that don't send it.
-* **Breaking changes bump the version.** These are: changing or removing an existing field, changing a field's meaning or units, or adding a value to an existing enum that old peers would reject. The server keeps supporting `[pmin, pv]` for at least one desktop release after a bump.
+* **Breaking changes bump the version.** These are: changing or removing an existing field, changing a field's meaning or units, or adding a value to an existing enum that old peers would reject. One exception: a new `codec` value in §10 is not breaking, because the server never uses a codec the client did not name, and an old server's `Error(Malformed)` is a defined answer. The server keeps supporting `[pmin, pv]` for at least one desktop release after a bump.
 * Clients must not assume message ordering beyond what this document guarantees.
 
 ---
@@ -578,6 +648,10 @@ These byte strings are asserted by `wheelsync-core` tests.
   `02 01 | 00 00 | 02 00 00 00 | 00 | 01 | 00 00 00 BF`
 * PairPin `"123456"`, `seq = 3`:
   `03 00 | 00 00 | 03 00 00 00 | 06 00 | 31 32 33 34 35 36`
+* CueStreamRequest for Opus, 48 kHz stereo, 128 kbps, PCM also accepted, `seq = 4`:
+  `00 04 | 00 00 | 04 00 00 00 | 01 | 02 | 80 BB 00 00 | 02 | 80 00 | 02`
+* CueStreamConfig accepting it as stream 1 with 480-frame packets, `seq = 5`:
+  `01 04 | 00 00 | 05 00 00 00 | 01 | 01 00 00 00 | 02 | 80 BB 00 00 | 02 | 80 00 | E0 01 | 13 00 | <19-byte OpusHead from §10.3> | 00 00`
 
 ## 15. Minimal client checklist
 

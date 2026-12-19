@@ -5,7 +5,7 @@ A two-device virtual DJ setup:
 * **Desktop app** (this repo, `desktop/`). Holds the song library, which you build by searching and downloading from YouTube with `yt-dlp`. Runs the two-deck audio engine and mixer, and plays the master output on the computer's sound card.
 * **iPad app** (`ipad/`). A touch controller with jog wheels, faders, EQ/FX pads and library browsing. It connects to the desktop over the local Wi-Fi.
 
-The desktop always produces the audio. The iPad is a remote control and, later, a headphone-cue monitor. They talk over **Wheelsync Link**, a small binary WebSocket protocol on the LAN with mDNS discovery. The protocol is fully specified in **[PROTOCOL.md](PROTOCOL.md)**.
+The desktop always produces the audio. The iPad is a remote control and a headphone-cue monitor. They talk over **Wheelsync Link**, a small binary WebSocket protocol on the LAN with mDNS discovery. The protocol is fully specified in **[PROTOCOL.md](PROTOCOL.md)**.
 
 > Status: the protocol spec, the desktop core and the first version of the iPad app are in place. See [ipad/README.md](ipad/README.md) for the iPad app.
 
@@ -30,8 +30,8 @@ The desktop always produces the audio. The iPad is a remote control and, later, 
 │     Deck A/B: in-RAM track · Hermite resampler · CDJ cue · loops · hot cues  │
 │     strip: trim → 3-band EQ → DJ filter → FX (echo/reverb/sweep) → fader     │
 │     crossfader (smooth/linear/sharp) → master → soft limiter ──▶ cpal device │
-│     cue bus (pre-fader) ──▶ headphone mix (for the iPad stream, later)       │
-│   decode: symphonia (pure Rust) · analysis: BPM + beat phase, waveforms      │
+│     cue bus (pre-fader) ──▶ headphone mix ──▶ PCM stream to the iPad         │
+│   decode: symphonia (pure Rust) · analysis: BPM, beat phase, key, waveforms  │
 │                                                                              │
 │  wheelsync-library ── SQLite (FTS5 search, playlists) ⇄ yt-dlp + ffmpeg      │
 │  wheelsync-core ───── shared types + Link binary codec (golden-byte tests)   │
@@ -43,9 +43,9 @@ The desktop always produces the audio. The iPad is a remote control and, later, 
 | Crate | What it does |
 |---|---|
 | `wheelsync-core` | Deck/mixer state model, `ControlEvent`, BPM and Camelot key types, and the hand-written binary codec for every Link message. Round-trip, truncation-fuzz and golden-byte tests. |
-| `wheelsync-audio` | `decode` (symphonia → stereo f32), `deck` (sample-accurate playhead, CDJ cue, loops, hot cues, scratch/bend jog, sync), `dsp` (RBJ biquads, isolator-style EQ, one-knob filter, crossfader curves, smoothing, soft clip), `fx` (tempo-synced echo, Freeverb-style reverb, LFO filter sweep), `analysis` (onset-autocorrelation BPM, comb-filter phase, 3-band waveforms), `engine` (mixer, cue bus, lock-free command queue, snapshot), `output` (in-memory sink, paced null output, cpal). |
-| `wheelsync-library` | SQLite schema (tracks, playlists, FTS5 index kept in sync by triggers), CRUD and search, the `YouTubeBackend` trait, the `YtDlp` subprocess backend (search, metadata, download with progress, M4A extraction), and import with artist/title cleanup and de-duplication. |
-| `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), 30 Hz state diffing, mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track` service. |
+| `wheelsync-audio` | `decode` (symphonia → stereo f32), `deck` (sample-accurate playhead, CDJ cue, loops, hot cues, scratch/bend jog, sync), `dsp` (RBJ biquads, isolator-style EQ, one-knob filter, crossfader curves, smoothing, soft clip), `fx` (tempo-synced echo, Freeverb-style reverb, LFO filter sweep), `analysis` (onset-autocorrelation BPM, comb-filter phase, 3-band waveforms), `key` (chroma + key-profile key detection), `engine` (mixer, cue bus, lock-free command queue, snapshot), `output` (in-memory sink, paced null output, cpal). |
+| `wheelsync-library` | SQLite schema with versioned migrations (tracks with beat grid and key, hot cues, playlists, FTS5 index kept in sync by triggers), CRUD and search, the `YouTubeBackend` trait, the `YtDlp` subprocess backend (search, metadata, download with progress, M4A extraction), and import with artist/title cleanup and de-duplication. |
+| `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), 30 Hz state diffing, the PCM headphone cue stream, mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track` and `HotCueSaver` services. |
 | `wheelsync-ui` | egui shell: library list and search, YouTube search and download with progress, two deck panels (overview waveform, transport, pitch, hot cues, loops, FX), mixer, and Link status with the pairing PIN. |
 | `wheelsync` | Binary: CLI, data directory, audio device selection with null fallback, Link server, UI or `--headless`. |
 
@@ -100,10 +100,10 @@ cargo test -p wheelsync-library -- --ignored real_yt_dlp   # opt-in: real YouTub
 The tests cover:
 * Mixer maths: constant-power crossfader, curves, ramps, EQ and filter magnitude responses, time-domain EQ kill, soft-clip bounds.
 * Deck logic: rate and sample-rate conversion, loops, CDJ cue, hot cues, scratch, bend, end of track.
-* FX impulse responses, BPM and phase detection on synthetic click tracks, WAV and AAC/M4A decoding.
+* FX impulse responses, BPM and phase detection on synthetic click tracks, key detection on synthetic chord progressions, WAV and AAC/M4A decoding.
 * Codec round-trips, golden bytes, and truncation/garbage handling.
-* Library CRUD, FTS search, playlists, the fake yt-dlp backend, and a scripted stand-in yt-dlp binary.
-* Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, reconnect and replace.
+* Library CRUD, schema migration, hot cue and beat grid storage, FTS search, playlists, the fake yt-dlp backend, and a scripted stand-in yt-dlp binary.
+* Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM cue stream, stored hot cues, reconnect and replace.
 
 ## Design notes
 
@@ -121,9 +121,9 @@ The tests cover:
 ## Roadmap
 
 1. **iPad app** (SwiftUI) implementing PROTOCOL.md: first version done, see `ipad/`.
-2. **Headphone cue stream**: encode the existing cue bus (`Engine::render_with_cue`) and send it as `CueAudio` frames. The wire format is already specified; the codec choice is an open question below.
-3. **Key-lock / time-stretch** (replace the resampler in `Deck::read_frame`) and **musical key detection** (the `MusicalKey` type is already plumbed through the library, protocol and UI).
-4. Persist hot cues, beat grids and user BPM corrections per track. Add beat-grid editing.
+2. **Opus headphone cue stream**: the stream works as PCM today. The Opus wire format is specified (PROTOCOL.md §10.3) and needs an encoder on the desktop and a decoder on the iPad.
+3. **Key-lock / time-stretch** (replace the resampler in `Deck::read_frame`).
+4. Beat-grid editing and user BPM/key corrections (the library already stores both). Analyse tracks on import instead of on first load.
 5. Better analysis: spectral-flux onsets, octave-error handling, and variable-tempo grids.
 6. Library: drag-and-drop or folder import, tags and metadata editing, crate management in the UI.
 7. Desktop UX: scrolling zoomed waveforms, keyboard and MIDI mapping, recording the master to file.
@@ -131,7 +131,7 @@ The tests cover:
 
 ## Open questions (for the owner)
 
-1. **Headphone-cue codec.** The spec says AAC-LC, as requested. There is no mature pure-Rust AAC *encoder*. The options are platform encoders (AudioToolbox on macOS, Media Foundation on Windows, nothing built into Linux), linking `fdk-aac` (C, with a restrictive licence), or switching the stream to Opus (libopus is BSD; Apple platforms decode Opus natively on recent iOS). The protocol already supports codec negotiation plus a PCM fallback.
+1. **AAC-LC cue codec.** Opus now has a codec number and is the planned compressed format, with PCM as the fallback. AAC-LC stays in the spec but has no encoder (no mature pure-Rust one exists, and `fdk-aac` has a restrictive licence). Keep it reserved, or drop it?
 2. **Download format.** Should we keep transcoding to M4A/AAC (simple, decodable today, but Opus sources lose a generation of quality), or add an Opus decoder and keep YouTube's original Opus streams?
 3. **Link encryption.** v1 uses plain `ws://` with PIN pairing. Should a later version add TLS with a certificate pinned at pairing time?
 4. **Multiple controllers.** Several paired iPads can currently control the same engine at once, and the last write wins. Keep that, or allow one active controller with others read-only?

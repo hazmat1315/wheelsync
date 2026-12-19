@@ -99,10 +99,19 @@ wire_enum!(
     CueCodec {
         /// AAC-LC, raw access units (no ADTS); AudioSpecificConfig sent in CueStreamConfig.
         AacLc = 0,
-        /// Signed 16-bit little-endian interleaved PCM (debug / fallback).
+        /// Signed 16-bit little-endian interleaved PCM (fallback every server can send).
         PcmS16 = 1,
+        /// Opus (RFC 6716), one bare packet per CueAudio; OpusHead in CueStreamConfig.
+        Opus = 2,
     }
 );
+
+impl CueCodec {
+    /// This codec's bit in `CueStreamRequest::accept_codecs`.
+    pub fn accept_bit(self) -> u8 {
+        1 << self as u8
+    }
+}
 
 wire_enum!(
     NoticeLevel { Info = 0, Warning = 1 }
@@ -322,6 +331,9 @@ pub enum Message {
         sample_rate: u32,
         channels: u8,
         bitrate_kbps: u16,
+        /// Other codecs the client can play, as [`CueCodec::accept_bit`]s. Appended after
+        /// the first v1 release: 0 (only `codec`) when the peer doesn't send it.
+        accept_codecs: u8,
     },
     CueStreamConfig(CueStreamConfig),
     CueAudio {
@@ -418,6 +430,10 @@ struct R<'a> {
 }
 
 impl<'a> R<'a> {
+    /// True when an appended (optional) field was not sent.
+    fn at_end(&self) -> bool {
+        self.pos == self.b.len()
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], CodecError> {
         let end = self.pos.checked_add(n).ok_or(CodecError::Truncated)?;
         let s = self.b.get(self.pos..end).ok_or(CodecError::Truncated)?;
@@ -896,12 +912,14 @@ fn encode_payload(w: &mut W, m: &Message) -> Result<(), CodecError> {
             sample_rate,
             channels,
             bitrate_kbps,
+            accept_codecs,
         } => {
             w.bool(*enable);
             w.u8(*codec as u8);
             w.u32(*sample_rate);
             w.u8(*channels);
             w.u16(*bitrate_kbps);
+            w.u8(*accept_codecs);
         }
         M::CueStreamConfig(c) => {
             w.bool(c.accepted);
@@ -1328,6 +1346,7 @@ fn decode_payload(ty: u16, r: &mut R) -> Result<Message, CodecError> {
             sample_rate: r.u32()?,
             channels: r.u8()?,
             bitrate_kbps: r.u16()?,
+            accept_codecs: if r.at_end() { 0 } else { r.u8()? },
         },
         msg::CUE_STREAM_CONFIG => M::CueStreamConfig(CueStreamConfig {
             accepted: r.bool()?,
@@ -1636,6 +1655,7 @@ mod tests {
                 sample_rate: 48000,
                 channels: 2,
                 bitrate_kbps: 192,
+                accept_codecs: CueCodec::PcmS16.accept_bit(),
             },
             Message::CueStreamConfig(CueStreamConfig {
                 accepted: false,
@@ -1701,7 +1721,11 @@ mod tests {
         for m in all_messages() {
             let bytes = encode(1, &m).unwrap();
             for cut in 0..bytes.len() {
-                // All v1 fields are mandatory, so any strict prefix must fail cleanly.
+                // Optional appended field: the frame without it is valid (tested below).
+                if matches!(m, Message::CueStreamRequest { .. }) && cut == bytes.len() - 1 {
+                    continue;
+                }
+                // Everything else is mandatory, so any strict prefix must fail cleanly.
                 if let Ok(f) = decode(&bytes[..cut]) {
                     panic!(
                         "truncated frame ({cut}/{}) decoded as {:?}",
@@ -1790,6 +1814,53 @@ mod tests {
                 0x03, 0x00, 0, 0, 3, 0, 0, 0, 6, 0, b'1', b'2', b'3', b'4', b'5', b'6'
             ]
         );
+    }
+
+    #[test]
+    fn golden_bytes_cue_stream_request() {
+        let opus = |accept_codecs| Message::CueStreamRequest {
+            enable: true,
+            codec: CueCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 128,
+            accept_codecs,
+        };
+        let b = encode(4, &opus(CueCodec::PcmS16.accept_bit())).unwrap();
+        assert_eq!(
+            b,
+            vec![
+                0x00, 0x04, 0, 0, 4, 0, 0, 0, 1, 2, 0x80, 0xBB, 0, 0, 2, 0x80, 0, 0x02
+            ]
+        );
+        // Clients that predate `accept_codecs` send one byte less.
+        assert_eq!(decode(&b[..b.len() - 1]).unwrap().msg, opus(0));
+    }
+
+    /// PROTOCOL.md §10.3 example: Opus config with its 19-byte OpusHead.
+    #[test]
+    fn golden_bytes_opus_config() {
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0]);
+        let cfg = Message::CueStreamConfig(CueStreamConfig {
+            accepted: true,
+            stream_id: 1,
+            codec: CueCodec::Opus,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 128,
+            frames_per_packet: 480,
+            codec_config: head.clone(),
+            reason: String::new(),
+        });
+        let mut want = vec![
+            0x01, 0x04, 0, 0, 5, 0, 0, 0, 1, 1, 0, 0, 0, 2, 0x80, 0xBB, 0, 0, 2, 0x80, 0, 0xE0,
+            0x01, 0x13, 0,
+        ];
+        want.extend_from_slice(&head);
+        want.extend_from_slice(&[0, 0]);
+        assert_eq!(encode(5, &cfg).unwrap(), want);
+        assert_eq!(decode(&want).unwrap().msg, cfg);
     }
 
     #[test]

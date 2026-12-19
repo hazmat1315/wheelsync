@@ -17,6 +17,7 @@ use wheelsync_audio::output::NullOutput;
 use wheelsync_audio::{EngineHandle, decode_file};
 use wheelsync_core::{DEFAULT_LINK_PORT, TrackSource};
 use wheelsync_library::{Library, NewTrack, YtDlp};
+use wheelsync_link::services::HotCueSaver;
 use wheelsync_link::{LinkConfig, LinkContext, LinkServer};
 
 #[derive(Parser, Debug)]
@@ -200,6 +201,7 @@ fn main() -> Result<()> {
 
     let (engine, _audio, audio_status) = start_audio(args.no_audio);
     tracing::info!("audio: {audio_status}");
+    let hot_cue_saver = HotCueSaver::start(engine.clone(), library.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -285,6 +287,7 @@ fn main() -> Result<()> {
     if let Some(l) = link {
         rt.block_on(l.shutdown());
     }
+    drop(hot_cue_saver); // saves the last edits
     tracing::info!("bye");
     Ok(())
 }

@@ -1,10 +1,10 @@
 //! SQLite storage. Schema versioning uses `PRAGMA user_version`.
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use wheelsync_core::{MusicalKey, TrackSource, TrackSummary};
+use wheelsync_core::{MusicalKey, NUM_HOT_CUES, TrackAnalysis, TrackSource, TrackSummary};
 
 #[derive(Debug, Error)]
 pub enum LibraryError {
@@ -14,6 +14,10 @@ pub enum LibraryError {
     NotFound,
     #[error("invalid input: {0}")]
     Invalid(&'static str),
+    #[error(
+        "library was written by a newer Wheelsync (schema v{0}, this version supports v{SCHEMA_VERSION})"
+    )]
+    NewerSchema(i32),
 }
 
 pub type Result<T> = std::result::Result<T, LibraryError>;
@@ -32,6 +36,9 @@ pub struct Track {
     pub source: TrackSource,
     /// e.g. YouTube video id.
     pub source_id: Option<String>,
+    /// Beat grid and key, if this track has been analysed by the current algorithms.
+    /// When `None`, `bpm` and `key` may still hold values from elsewhere.
+    pub analysis: Option<TrackAnalysis>,
 }
 
 impl Track {
@@ -67,7 +74,11 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
+
+/// Version of the analysis stored per track. Raise it when the algorithms improve enough
+/// that tracks should be analysed again (known BPM and key values are kept).
+const ANALYSIS_VERSION: i32 = 1;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE tracks (
@@ -115,7 +126,24 @@ CREATE TRIGGER tracks_au AFTER UPDATE OF title, artist ON tracks BEGIN
 END;
 "#;
 
-const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id";
+/// v2: beat grid (with `tracks.bpm`), analysis marker, hot cues. Only adds to v1.
+const SCHEMA_V2: &str = r#"
+ALTER TABLE tracks ADD COLUMN beat_offset_s REAL NOT NULL DEFAULT 0;
+-- 0 = never analysed, otherwise the ANALYSIS_VERSION that produced the values.
+ALTER TABLE tracks ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE hot_cues (
+    track_id   INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    slot       INTEGER NOT NULL CHECK (slot BETWEEN 0 AND 7),
+    position_s REAL NOT NULL CHECK (position_s >= 0),
+    PRIMARY KEY (track_id, slot)
+) WITHOUT ROWID;
+"#;
+
+/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2];
+
+const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version";
 
 fn source_str(s: TrackSource) -> &'static str {
     match s {
@@ -128,13 +156,17 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
     let key: Option<String> = r.get(5)?;
     let source: String = r.get(8)?;
     let path: String = r.get(6)?;
+    let bpm = r.get::<_, Option<f64>>(4)?.map(|b| b as f32);
+    let key = key.and_then(|k| MusicalKey::parse_camelot(&k));
+    let beat_offset_s = r.get(10)?;
+    let analysed = r.get::<_, i32>(11)? == ANALYSIS_VERSION;
     Ok(Track {
         id: r.get(0)?,
         title: r.get(1)?,
         artist: r.get(2)?,
         duration_ms: r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
-        bpm: r.get::<_, Option<f64>>(4)?.map(|b| b as f32),
-        key: key.and_then(|k| MusicalKey::parse_camelot(&k)),
+        bpm,
+        key,
         path: PathBuf::from(path),
         added_at: r.get(7)?,
         source: if source == "youtube" {
@@ -143,6 +175,11 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
             TrackSource::Local
         },
         source_id: r.get(9)?,
+        analysis: analysed.then_some(TrackAnalysis {
+            bpm,
+            beat_offset_s,
+            key,
+        }),
     })
 }
 
@@ -179,17 +216,34 @@ impl Library {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Library> {
+    fn init(mut conn: Connection) -> Result<Library> {
         conn.pragma_update(None, "foreign_keys", true)?;
         // WAL lets the UI read while the link server writes. In-memory DBs ignore it.
         let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version < 1 {
-            conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA_V1} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-        }
+        Self::migrate(&mut conn)?;
         Ok(Library { conn })
+    }
+
+    /// Bring the schema up to date, all or nothing. The write lock is taken before reading
+    /// the version, so two processes opening the same library can't both migrate it.
+    fn migrate(conn: &mut Connection) -> Result<()> {
+        let version = |c: &Connection| -> rusqlite::Result<i32> {
+            c.query_row("PRAGMA user_version", [], |r| r.get(0))
+        };
+        if version(conn)? == SCHEMA_VERSION {
+            return Ok(());
+        }
+        let tx = Transaction::new(conn, TransactionBehavior::Immediate)?;
+        let from = version(&tx)?;
+        if from > SCHEMA_VERSION {
+            return Err(LibraryError::NewerSchema(from));
+        }
+        for sql in &MIGRATIONS[from.max(0) as usize..] {
+            tx.execute_batch(sql)?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Insert a track, or update the metadata of the track already stored at that path.
@@ -203,6 +257,8 @@ impl Library {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(path) DO UPDATE SET
                 title = excluded.title, artist = excluded.artist, duration_ms = excluded.duration_ms,
+                analysis_version = CASE WHEN excluded.bpm IS NULL AND excluded.musical_key IS NULL
+                    THEN analysis_version ELSE 0 END,
                 bpm = COALESCE(excluded.bpm, bpm), musical_key = COALESCE(excluded.musical_key, musical_key),
                 source = excluded.source, source_id = excluded.source_id
              RETURNING id",
@@ -246,16 +302,65 @@ impl Library {
             .optional()?)
     }
 
-    /// Store analysis results (BPM / key).
-    pub fn update_analysis(
-        &self,
-        id: i64,
-        bpm: Option<f32>,
-        key: Option<MusicalKey>,
-    ) -> Result<()> {
+    /// Store analysis results (beat grid and key) and mark the track as analysed.
+    pub fn update_analysis(&self, id: i64, a: &TrackAnalysis) -> Result<()> {
+        if !a.beat_offset_s.is_finite() {
+            return Err(LibraryError::Invalid("beat offset must be finite"));
+        }
         let n = self.conn.execute(
-            "UPDATE tracks SET bpm = ?2, musical_key = ?3 WHERE id = ?1",
-            params![id, bpm.map(|b| b as f64), key.map(|k| k.camelot())],
+            "UPDATE tracks SET bpm = ?2, musical_key = ?3, beat_offset_s = ?4, analysis_version = ?5
+             WHERE id = ?1",
+            params![
+                id,
+                a.bpm.map(|b| b as f64),
+                a.key.map(|k| k.camelot()),
+                a.beat_offset_s,
+                ANALYSIS_VERSION
+            ],
+        )?;
+        if n == 0 {
+            Err(LibraryError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Stored hot cues of a track, seconds. All empty for unknown tracks.
+    pub fn hot_cues(&self, track_id: i64) -> Result<[Option<f64>; NUM_HOT_CUES]> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT slot, position_s FROM hot_cues WHERE track_id = ?1")?;
+        let mut cues = [None; NUM_HOT_CUES];
+        for row in st.query_map([track_id], |r| Ok((r.get::<_, u8>(0)?, r.get(1)?)))? {
+            let (slot, position_s) = row?;
+            if let Some(c) = cues.get_mut(slot as usize) {
+                *c = Some(position_s);
+            }
+        }
+        Ok(cues)
+    }
+
+    /// Store (or, with `None`, clear) one hot cue slot.
+    pub fn set_hot_cue(&self, track_id: i64, slot: u8, position_s: Option<f64>) -> Result<()> {
+        if slot as usize >= NUM_HOT_CUES {
+            return Err(LibraryError::Invalid("hot cue slot out of range"));
+        }
+        let Some(p) = position_s else {
+            self.conn.execute(
+                "DELETE FROM hot_cues WHERE track_id = ?1 AND slot = ?2",
+                params![track_id, slot],
+            )?;
+            return Ok(());
+        };
+        if !(p.is_finite() && p >= 0.0) {
+            return Err(LibraryError::Invalid("hot cue position must be >= 0"));
+        }
+        // SELECT from tracks so a track deleted meanwhile is "not found", not an FK error.
+        let n = self.conn.execute(
+            "INSERT INTO hot_cues (track_id, slot, position_s)
+             SELECT id, ?2, ?3 FROM tracks WHERE id = ?1
+             ON CONFLICT(track_id, slot) DO UPDATE SET position_s = excluded.position_s",
+            params![track_id, slot, p],
         )?;
         if n == 0 {
             Err(LibraryError::NotFound)
@@ -485,7 +590,13 @@ mod tests {
             id
         );
 
-        lib.update_analysis(id, Some(126.5), None).unwrap();
+        assert_eq!(got.analysis, None, "a BPM alone is not an analysis");
+        let analysis = TrackAnalysis {
+            bpm: Some(126.5),
+            beat_offset_s: 0.125,
+            key: None,
+        };
+        lib.update_analysis(id, &analysis).unwrap();
         lib.update_metadata(id, "New", "Person").unwrap();
         let got = lib.get_track(id).unwrap().unwrap();
         assert_eq!(
@@ -493,7 +604,7 @@ mod tests {
             ("New", "Person", Some(126.5), None)
         );
         assert!(matches!(
-            lib.update_analysis(999, None, None),
+            lib.update_analysis(999, &analysis),
             Err(LibraryError::NotFound)
         ));
 
@@ -501,7 +612,14 @@ mod tests {
         let id2 = lib.add_track(&nt("Renamed", "Artist", "/x/a.m4a")).unwrap();
         assert_eq!(id, id2);
         assert_eq!(lib.count_tracks().unwrap(), 1);
-        assert_eq!(lib.get_track(id).unwrap().unwrap().bpm, Some(126.5));
+        let got = lib.get_track(id).unwrap().unwrap();
+        assert_eq!((got.bpm, got.analysis), (Some(126.5), Some(analysis)));
+        // …unless the import brings its own BPM: the old grid no longer fits.
+        let mut t = nt("Renamed", "Artist", "/x/a.m4a");
+        t.bpm = Some(63.25);
+        lib.add_track(&t).unwrap();
+        let got = lib.get_track(id).unwrap().unwrap();
+        assert_eq!((got.bpm, got.analysis), (Some(63.25), None));
 
         assert!(lib.delete_track(id).unwrap());
         assert!(!lib.delete_track(id).unwrap());
@@ -603,6 +721,115 @@ mod tests {
         }
         let lib = Library::open(&path).unwrap();
         assert_eq!(lib.search("keep", 0, 5).unwrap().1, 1);
+    }
+
+    #[test]
+    fn hot_cues_and_grid_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        let analysis = TrackAnalysis {
+            bpm: Some(174.02),
+            beat_offset_s: 0.0987654321,
+            key: MusicalKey::parse_camelot("11B"),
+        };
+        let (a, b) = {
+            let lib = Library::open(&path).unwrap();
+            let a = lib.add_track(&nt("A", "", "/a.m4a")).unwrap();
+            let b = lib.add_track(&nt("B", "", "/b.m4a")).unwrap();
+            lib.update_analysis(a, &analysis).unwrap();
+            for slot in 0..NUM_HOT_CUES as u8 {
+                lib.set_hot_cue(a, slot, Some(slot as f64 * 1.5)).unwrap();
+            }
+            lib.set_hot_cue(a, 2, Some(77.123456789)).unwrap(); // overwrite
+            lib.set_hot_cue(a, 5, None).unwrap();
+            lib.set_hot_cue(a, 5, None).unwrap(); // clearing an empty slot is fine
+            (a, b)
+        };
+        let lib = Library::open(&path).unwrap();
+        assert_eq!(lib.get_track(a).unwrap().unwrap().analysis, Some(analysis));
+        assert_eq!(
+            lib.hot_cues(a).unwrap(),
+            [
+                Some(0.0),
+                Some(1.5),
+                Some(77.123456789),
+                Some(4.5),
+                Some(6.0),
+                None,
+                Some(9.0),
+                Some(10.5)
+            ]
+        );
+        assert_eq!(lib.hot_cues(b).unwrap(), [None; NUM_HOT_CUES]);
+
+        for (slot, pos) in [(8, 1.0), (0, -1.0), (0, f64::NAN)] {
+            assert!(matches!(
+                lib.set_hot_cue(a, slot, Some(pos)),
+                Err(LibraryError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            lib.set_hot_cue(999, 0, Some(1.0)),
+            Err(LibraryError::NotFound)
+        ));
+        lib.delete_track(a).unwrap();
+        assert_eq!(lib.hot_cues(a).unwrap(), [None; NUM_HOT_CUES]);
+    }
+
+    #[test]
+    fn migrates_a_v1_library_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        {
+            // Exactly what the first release wrote.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V1} PRAGMA user_version = 1; COMMIT;
+                 INSERT INTO tracks (title, artist, duration_ms, bpm, path, added_at, source)
+                 VALUES ('Old Song', 'Someone', 1000, 99.5, '/old.m4a', 1700000001, 'local');
+                 INSERT INTO playlists (name, created_at) VALUES ('Crate', 1);
+                 INSERT INTO playlist_tracks VALUES (1, 1, 0);"
+            ))
+            .unwrap();
+        }
+        for _ in 0..2 {
+            // Second pass: opening an already migrated library changes nothing.
+            let lib = Library::open(&path).unwrap();
+            let t = &lib.search("old", 0, 5).unwrap().0[0];
+            assert_eq!((t.bpm, t.analysis), (Some(99.5), None));
+            assert_eq!(lib.playlist_tracks(1, 0, 5).unwrap().1, 1);
+            lib.set_hot_cue(t.id, 0, Some(1.0)).unwrap();
+            let v: i32 = lib
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_and_newer_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        let c = Connection::open(&path).unwrap();
+        // `hot_cues` already exists, so v2 fails after it has added the columns.
+        c.execute_batch(&format!(
+            "{SCHEMA_V1} PRAGMA user_version = 1; CREATE TABLE hot_cues (x);"
+        ))
+        .unwrap();
+        assert!(matches!(Library::open(&path), Err(LibraryError::Sql(_))));
+        let version: i32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        c.execute_batch("DROP TABLE hot_cues").unwrap();
+        Library::open(&path).unwrap();
+
+        c.pragma_update(None, "user_version", 99).unwrap();
+        assert!(matches!(
+            Library::open(&path),
+            Err(LibraryError::NewerSchema(99))
+        ));
     }
 
     #[test]

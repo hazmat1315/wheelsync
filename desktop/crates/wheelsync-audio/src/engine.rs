@@ -12,6 +12,7 @@
 //!   non-real-time thread.
 
 use crate::analysis::{self, Waveform};
+use crate::cue_tap::{CueSender, CueTap, cue_tap};
 use crate::deck::{Deck, DeckTrack};
 use crate::decode::{AudioBuffer, DecodeError, decode_file};
 use crate::dsp::{
@@ -27,6 +28,9 @@ use wheelsync_core::*;
 pub const MAX_BLOCK: usize = 512;
 const COMMAND_QUEUE: usize = 1024;
 const GARBAGE_QUEUE: usize = 16;
+const HOT_CUE_QUEUE: usize = 256;
+/// Simultaneous cue-bus listeners (one per streaming controller).
+const MAX_CUE_TAPS: usize = 8;
 const MAX_COMMANDS_PER_BLOCK: usize = 256;
 /// Parameter ramp time for gains.
 const RAMP_SECONDS: f32 = 0.005;
@@ -46,28 +50,75 @@ pub struct TrackMeta {
     pub overview: Waveform,
 }
 
+impl TrackMeta {
+    pub fn analysis(&self) -> TrackAnalysis {
+        TrackAnalysis {
+            bpm: self.bpm,
+            beat_offset_s: self.beat_offset_s,
+            key: self.key,
+        }
+    }
+}
+
 /// A decoded + analysed track ready to hand to a deck.
 #[derive(Debug, Clone)]
 pub struct PreparedTrack {
     pub meta: Arc<TrackMeta>,
     pub audio: Arc<AudioBuffer>,
+    /// Hot cues to restore on load, seconds.
+    pub hot_cues: [Option<f64>; NUM_HOT_CUES],
 }
 
-/// Decode and analyse a file (blocking; run on a worker thread). `known_bpm` (e.g. from the
-/// library, possibly user-corrected) overrides the detected tempo; the beat phase is
-/// always taken from analysis.
+/// Where a track's beat grid and key come from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnalysisSource {
+    /// Analyse the audio. A known tempo or key (e.g. user-corrected) overrides the
+    /// detected one; the beat phase is always taken from analysis.
+    Detect {
+        bpm: Option<f32>,
+        key: Option<MusicalKey>,
+    },
+    /// Use a stored result as is.
+    Stored(TrackAnalysis),
+}
+
+impl AnalysisSource {
+    fn resolve(self, audio: &AudioBuffer) -> TrackAnalysis {
+        match self {
+            AnalysisSource::Stored(a) => a,
+            AnalysisSource::Detect { bpm, key } => {
+                let beats = analysis::estimate_beats(audio);
+                TrackAnalysis {
+                    bpm: bpm
+                        .filter(|b| Bpm(*b).is_plausible())
+                        .or(beats.map(|b| b.bpm)),
+                    beat_offset_s: beats.map_or(0.0, |b| b.beat_offset_s),
+                    key: key.or_else(|| crate::key::detect_key(audio)),
+                }
+            }
+        }
+    }
+}
+
+/// A hot cue was stored, moved or cleared by a control event (not by loading a track).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HotCueChange {
+    pub track_id: u64,
+    pub index: u8,
+    /// Seconds; `None` = cleared.
+    pub position_s: Option<f64>,
+}
+
+/// Decode and analyse a file (blocking; run on a worker thread).
 pub fn prepare_track(
     path: &Path,
     track_id: u64,
     title: &str,
     artist: &str,
-    known_bpm: Option<f32>,
-    key: Option<MusicalKey>,
+    source: AnalysisSource,
 ) -> Result<PreparedTrack, DecodeError> {
     let audio = decode_file(path)?;
-    Ok(prepare_buffer(
-        audio, track_id, title, artist, known_bpm, key,
-    ))
+    Ok(prepare_buffer(audio, track_id, title, artist, source))
 }
 
 /// Same as [`prepare_track`] for already-decoded audio.
@@ -76,10 +127,9 @@ pub fn prepare_buffer(
     track_id: u64,
     title: &str,
     artist: &str,
-    known_bpm: Option<f32>,
-    key: Option<MusicalKey>,
+    source: AnalysisSource,
 ) -> PreparedTrack {
-    let beats = analysis::estimate_beats(&audio);
+    let grid = source.resolve(&audio);
     let detail = analysis::detail_waveform(&audio);
     let overview = analysis::overview_waveform(&detail);
     let meta = TrackMeta {
@@ -88,17 +138,16 @@ pub fn prepare_buffer(
         artist: artist.to_owned(),
         duration_s: audio.duration_s(),
         sample_rate: audio.sample_rate,
-        bpm: known_bpm
-            .filter(|b| Bpm(*b).is_plausible())
-            .or(beats.map(|b| b.bpm)),
-        beat_offset_s: beats.map_or(0.0, |b| b.beat_offset_s),
-        key,
+        bpm: grid.bpm,
+        beat_offset_s: grid.beat_offset_s,
+        key: grid.key,
         detail,
         overview,
     };
     PreparedTrack {
         meta: Arc::new(meta),
         audio: Arc::new(audio),
+        hot_cues: [None; NUM_HOT_CUES],
     }
 }
 
@@ -106,6 +155,14 @@ pub enum EngineCommand {
     Control(ControlEvent),
     Load { deck: DeckId, track: DeckTrack },
     Unload(DeckId),
+    AddCueTap(CueSender),
+}
+
+/// Things the audio thread is done with, sent back so they are freed elsewhere.
+#[allow(dead_code)] // the payloads exist only to be dropped
+enum Garbage {
+    Track(DeckTrack),
+    Tap(CueSender),
 }
 
 /// Everything the UI / link needs to mirror, `Copy` so publishing never allocates.
@@ -121,7 +178,8 @@ pub struct EngineSnapshot {
 struct Shared {
     snapshot: Mutex<EngineSnapshot>,
     loaded: Mutex<[Option<Arc<TrackMeta>>; NUM_DECKS]>,
-    garbage_rx: Receiver<DeckTrack>,
+    garbage_rx: Receiver<Garbage>,
+    hot_cue_rx: Receiver<HotCueChange>,
     sample_rate: u32,
 }
 
@@ -158,6 +216,7 @@ impl EngineHandle {
             bpm: m.bpm,
             beat_offset_s: m.beat_offset_s,
             key: m.key,
+            hot_cues: track.hot_cues,
         };
         self.shared.loaded.lock().unwrap()[deck.index()] = Some(track.meta.clone());
         self.send(EngineCommand::Load {
@@ -186,7 +245,26 @@ impl EngineHandle {
         self.shared.sample_rate
     }
 
-    /// Free audio buffers the engine has released.
+    /// Start listening to the headphone cue mix (the same signal as
+    /// [`Engine::render_with_cue`]). Drop the tap to stop. If the engine has no room for
+    /// another listener the tap reports `TapClosed`. `None` if the engine's
+    /// command queue is full.
+    pub fn tap_cue(&self) -> Option<CueTap> {
+        let (tx, tap) = cue_tap();
+        self.send(EngineCommand::AddCueTap(tx)).then_some(tap)
+    }
+
+    pub fn has_hot_cue_changes(&self) -> bool {
+        !self.shared.hot_cue_rx.is_empty()
+    }
+
+    /// Next hot-cue edit that has not been consumed yet. Each edit is delivered once,
+    /// whichever handle asks, so one component should own saving them.
+    pub fn next_hot_cue_change(&self) -> Option<HotCueChange> {
+        self.shared.hot_cue_rx.try_recv().ok()
+    }
+
+    /// Free audio buffers and cue taps the engine has released.
     pub fn collect_garbage(&self) {
         while self.shared.garbage_rx.try_recv().is_ok() {}
     }
@@ -209,7 +287,9 @@ pub struct Engine {
     deck_buf: [Vec<f32>; NUM_DECKS],
     cue_buf: Vec<f32>,
     rx: Receiver<EngineCommand>,
-    garbage_tx: Sender<DeckTrack>,
+    garbage_tx: Sender<Garbage>,
+    hot_cue_tx: Sender<HotCueChange>,
+    cue_taps: Vec<CueSender>,
     shared: Arc<Shared>,
     frames_rendered: u64,
     meters: Meters,
@@ -219,6 +299,7 @@ impl Engine {
     pub fn new(sample_rate: u32) -> (Engine, EngineHandle) {
         let (tx, rx) = bounded(COMMAND_QUEUE);
         let (garbage_tx, garbage_rx) = bounded(GARBAGE_QUEUE);
+        let (hot_cue_tx, hot_cue_rx) = bounded(HOT_CUE_QUEUE);
         let mixer = MixerState::default();
         let decks = DeckId::ALL.map(|d| Deck::new(d, sample_rate));
         let snapshot = EngineSnapshot {
@@ -232,6 +313,7 @@ impl Engine {
             snapshot: Mutex::new(snapshot),
             loaded: Mutex::new([None, None]),
             garbage_rx,
+            hot_cue_rx,
             sample_rate,
         });
         let ramp = (RAMP_SECONDS * sample_rate as f32) as u32;
@@ -252,6 +334,8 @@ impl Engine {
             cue_buf: vec![0.0; MAX_BLOCK * 2],
             rx,
             garbage_tx,
+            hot_cue_tx,
+            cue_taps: Vec::with_capacity(MAX_CUE_TAPS),
             shared: shared.clone(),
             frames_rendered: 0,
             meters: Meters::default(),
@@ -282,12 +366,20 @@ impl Engine {
                     let d = &mut self.decks[deck.index()];
                     d.sync_enabled = false;
                     if let Some(old) = d.load(track) {
-                        let _ = self.garbage_tx.try_send(old);
+                        let _ = self.garbage_tx.try_send(Garbage::Track(old));
                     }
                 }
                 EngineCommand::Unload(deck) => {
                     if let Some(old) = self.decks[deck.index()].unload() {
-                        let _ = self.garbage_tx.try_send(old);
+                        let _ = self.garbage_tx.try_send(Garbage::Track(old));
+                    }
+                }
+                EngineCommand::AddCueTap(tap) => {
+                    // Never grow the Vec here: that would allocate on the audio thread.
+                    if self.cue_taps.len() < MAX_CUE_TAPS {
+                        self.cue_taps.push(tap);
+                    } else {
+                        let _ = self.garbage_tx.try_send(Garbage::Tap(tap));
                     }
                 }
             }
@@ -346,8 +438,20 @@ impl Engine {
             | C::Pitch { deck, .. }
             | C::Seek { deck, .. }
             | C::Fx { deck, .. }
-            | C::HotCue { deck, .. }
             | C::Loop { deck, .. } => self.decks[deck.index()].apply(&ev),
+            C::HotCue { deck, index, .. } => {
+                let d = &mut self.decks[deck.index()];
+                let before = d.hot_cue_s(index as usize);
+                d.apply(&ev);
+                let position_s = d.hot_cue_s(index as usize);
+                if let (true, Some(t)) = (position_s != before, d.track()) {
+                    let _ = self.hot_cue_tx.try_send(HotCueChange {
+                        track_id: t.track_id,
+                        index,
+                        position_s,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -468,10 +572,22 @@ impl Engine {
             pl = pl.max(fr[0].abs());
             pr = pr.max(fr[1].abs());
         }
-        if let Some(cue_out) = cue_out {
+        if cue_out.is_some() || !self.cue_taps.is_empty() {
             let mix = self.mixer.headphone_mix;
-            for ((c, b), m) in cue_out.iter_mut().zip(cue_buf.iter()).zip(out.iter()) {
-                *c = soft_clip(*b * (1.0 - mix) + *m * mix);
+            for (c, m) in cue_buf.iter_mut().zip(out.iter()) {
+                *c = soft_clip(*c * (1.0 - mix) + *m * mix);
+            }
+            if let Some(cue_out) = cue_out {
+                cue_out.copy_from_slice(cue_buf);
+            }
+            let mut i = 0;
+            while i < self.cue_taps.len() {
+                if self.cue_taps[i].push(self.frames_rendered, cue_buf) {
+                    i += 1;
+                } else {
+                    let gone = self.cue_taps.swap_remove(i);
+                    let _ = self.garbage_tx.try_send(Garbage::Tap(gone));
+                }
             }
         }
         self.meters = Meters {
@@ -520,6 +636,7 @@ mod tests {
         PreparedTrack {
             meta: Arc::new(meta),
             audio: Arc::new(audio),
+            hot_cues: [None; NUM_HOT_CUES],
         }
     }
 
@@ -656,6 +773,97 @@ mod tests {
         h.control(ControlEvent::HeadphoneMix { value: 1.0 });
         e.render_with_cue(&mut master, Some(&mut cue));
         assert_eq!(cue[cue.len() - 2], master[master.len() - 2]);
+    }
+
+    #[test]
+    fn cue_tap_delivers_the_cue_mix_with_positions() {
+        let (mut e, h) = setup();
+        play(&h, DeckId::A);
+        play(&h, DeckId::B);
+        h.control(ControlEvent::HeadphoneCue {
+            deck: DeckId::B,
+            enabled: true,
+        });
+        h.control(ControlEvent::Crossfader { position: -1.0 }); // B is off-air
+        render(&mut e, 512);
+        let tap = h.tap_cue().unwrap();
+        let (mut master, mut cue) = (vec![0.0; 1300 * 2], vec![0.0; 1300 * 2]);
+        e.render_with_cue(&mut master, Some(&mut cue));
+        let (mut tapped, mut next) = (vec![], 64 + 512);
+        while let Ok(Some(b)) = tap.try_next() {
+            assert_eq!(b.start_frame, next);
+            next += b.samples().len() as u64 / 2;
+            tapped.extend_from_slice(b.samples());
+        }
+        assert_eq!(tapped, cue);
+        assert!((tapped[tapped.len() - 1] - 0.5).abs() < 1e-6, "deck B only");
+
+        // Dropping the tap frees its slot, off the audio thread.
+        drop(tap);
+        render(&mut e, 64);
+        assert!(e.cue_taps.is_empty());
+        assert_eq!(e.shared.garbage_rx.len(), 1);
+
+        // Listeners beyond the limit are turned away without disturbing the others.
+        let taps: Vec<_> = (0..=MAX_CUE_TAPS).map(|_| h.tap_cue().unwrap()).collect();
+        render(&mut e, 64);
+        h.collect_garbage();
+        let got = |t: &CueTap| t.try_next().map(|b| b.is_some());
+        assert!(taps[..MAX_CUE_TAPS].iter().all(|t| got(t) == Ok(true)));
+        assert!(got(&taps[MAX_CUE_TAPS]).is_err());
+    }
+
+    #[test]
+    fn hot_cues_are_restored_and_edits_reported() {
+        let (mut e, h) = Engine::new(SR);
+        let mut t = const_track(0.1, 10.0, None);
+        t.hot_cues[1] = Some(2.5);
+        t.hot_cues[7] = Some(99.0); // past the end (file replaced by a shorter one)
+        h.load(DeckId::A, t);
+        render(&mut e, 64);
+        let cues = h.snapshot().decks[0].hot_cues;
+        assert_eq!((cues[0], cues[1], cues[7]), (None, Some(2.5), Some(10.0)));
+        assert!(!h.has_hot_cue_changes(), "loading is not an edit");
+
+        let hot_cue = |index, action| {
+            h.control(ControlEvent::HotCue {
+                deck: DeckId::A,
+                index,
+                action,
+            })
+        };
+        hot_cue(1, HotCueAction::Jump); // stored → plain jump
+        hot_cue(3, HotCueAction::Jump); // empty → stores 2.5 s
+        hot_cue(1, HotCueAction::Clear);
+        hot_cue(1, HotCueAction::Clear); // no change
+        render(&mut e, 64);
+        let change = |index, position_s| HotCueChange {
+            track_id: 1,
+            index,
+            position_s,
+        };
+        assert_eq!(h.next_hot_cue_change(), Some(change(3, Some(2.5))));
+        assert_eq!(h.next_hot_cue_change(), Some(change(1, None)));
+        assert_eq!(h.next_hot_cue_change(), None);
+    }
+
+    #[test]
+    fn stored_analysis_is_used_verbatim() {
+        let stored = TrackAnalysis {
+            bpm: Some(101.5),
+            beat_offset_s: 0.321,
+            key: MusicalKey::parse_camelot("3A"),
+        };
+        let audio = || analysis::tests::click_track(128.0, 0.25, 20.0, 44_100);
+        let p = prepare_buffer(audio(), 1, "t", "a", AnalysisSource::Stored(stored));
+        assert_eq!(p.meta.analysis(), stored);
+        let known = AnalysisSource::Detect {
+            bpm: Some(64.0),
+            key: stored.key,
+        };
+        let p = prepare_buffer(audio(), 1, "t", "a", known);
+        assert_eq!((p.meta.bpm, p.meta.key), (Some(64.0), stored.key));
+        assert!(p.meta.beat_offset_s > 0.0, "phase still detected");
     }
 
     #[test]

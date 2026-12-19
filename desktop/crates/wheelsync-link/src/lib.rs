@@ -2,6 +2,7 @@
 //! itself via mDNS (`_wheelsync._tcp`), handles PIN pairing, forwards controls to the
 //! audio engine and streams state back. Protocol: `PROTOCOL.md` at the repo root.
 
+mod cue_stream;
 mod mdns;
 pub mod pairing;
 pub mod services;

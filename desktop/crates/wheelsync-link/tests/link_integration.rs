@@ -16,6 +16,7 @@ use wheelsync_core::protocol::*;
 use wheelsync_core::*;
 use wheelsync_library::youtube::watch_url;
 use wheelsync_library::*;
+use wheelsync_link::services::HotCueSaver;
 use wheelsync_link::{LinkConfig, LinkContext, LinkServer};
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -35,6 +36,32 @@ fn click_wav(path: &Path, bpm: f64, seconds: f64) {
             samples[(start + i) * 2 + 1] = v;
         }
     }
+    write_wav_pcm16(
+        path,
+        &AudioBuffer {
+            sample_rate: sr,
+            samples,
+        },
+    )
+    .unwrap();
+}
+
+/// C major triad in the octave above middle C, each note at amplitude [`CHORD_AMP`].
+const CHORD_HZ: [f64; 3] = [523.251, 659.255, 783.991];
+const CHORD_AMP: f64 = 0.2;
+
+fn chord_wav(path: &Path, seconds: f64) {
+    let sr = 44_100u32;
+    let samples = (0..(seconds * sr as f64) as usize)
+        .flat_map(|i| {
+            let t = i as f64 / sr as f64;
+            let v: f64 = CHORD_HZ
+                .iter()
+                .map(|f| CHORD_AMP * (std::f64::consts::TAU * f * t).sin())
+                .sum();
+            [v as f32, v as f32]
+        })
+        .collect();
     write_wav_pcm16(
         path,
         &AudioBuffer {
@@ -97,7 +124,10 @@ struct Harness {
     engine: wheelsync_audio::EngineHandle,
     _audio: NullOutput,
     track_id: u64,
-    _dir: tempfile::TempDir,
+    chord_id: u64,
+    library: Arc<Mutex<Library>>,
+    _saver: HotCueSaver,
+    dir: tempfile::TempDir,
 }
 
 async fn start() -> Harness {
@@ -117,6 +147,21 @@ async fn start() -> Harness {
             source_id: None,
         })
         .unwrap() as u64;
+    let wav = dir.path().join("chord.wav");
+    chord_wav(&wav, 30.0);
+    let chord_id = lib
+        .add_track(&NewTrack {
+            title: "Chord".into(),
+            artist: "Test".into(),
+            duration_ms: 30_000,
+            bpm: None,
+            key: None,
+            path: wav,
+            source: TrackSource::Local,
+            source_id: None,
+        })
+        .unwrap() as u64;
+    let library = Arc::new(Mutex::new(lib));
     let (engine, handle) = Engine::new(48_000);
     let audio = NullOutput::start(engine, 256);
     let cfg = LinkConfig {
@@ -132,17 +177,20 @@ async fn start() -> Harness {
     };
     let ctx = LinkContext {
         engine: handle.clone(),
-        library: Arc::new(Mutex::new(lib)),
+        library: library.clone(),
         youtube: Arc::new(FakeYt),
         music_dir: dir.path().join("music"),
     };
     let server = LinkServer::start(cfg, ctx).await.unwrap();
     Harness {
         server,
+        _saver: HotCueSaver::start(handle.clone(), library.clone()),
         engine: handle,
         _audio: audio,
         track_id,
-        _dir: dir,
+        chord_id,
+        library,
+        dir,
     }
 }
 
@@ -516,7 +564,7 @@ async fn full_session_controls_the_engine() {
     })
     .await;
 
-    // --- Cue stream negotiation is answered (declined in v0).
+    // --- A client that only takes AAC is declined (the desktop has no encoder).
     send(
         &mut c,
         16,
@@ -526,6 +574,7 @@ async fn full_session_controls_the_engine() {
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 192,
+            accept_codecs: 0,
         },
     )
     .await;
@@ -815,5 +864,243 @@ async fn silent_client_times_out_and_lockout_after_wrong_pins() {
         .then_some(())
     })
     .await;
+    h.server.shutdown().await;
+}
+
+/// Load a track on `deck` and wait until the engine reports it.
+async fn load(c: &mut Client, seq: u32, deck: DeckId, track_id: u64) -> DeckState {
+    send(c, seq, Message::LoadTrack { deck, track_id }).await;
+    until(c, |m| match m {
+        Message::DeckState(s) if s.deck == deck && s.track_id == Some(track_id) => Some(*s),
+        Message::Error { message, .. } => panic!("load failed: {message}"),
+        _ => None,
+    })
+    .await
+}
+
+async fn control(c: &mut Client, seq: u32, ev: ControlEvent) {
+    send(c, seq, Message::Control(ev)).await;
+}
+
+async fn request_cue(
+    c: &mut Client,
+    seq: u32,
+    codec: CueCodec,
+    channels: u8,
+    accept_codecs: u8,
+) -> CueStreamConfig {
+    let request = Message::CueStreamRequest {
+        enable: true,
+        codec,
+        sample_rate: 48_000,
+        channels,
+        bitrate_kbps: 1536,
+        accept_codecs,
+    };
+    send(c, seq, request).await;
+    until(c, |m| match m {
+        Message::CueStreamConfig(cfg) => Some(cfg.clone()),
+        Message::Error { message, .. } => panic!("cue request failed: {message}"),
+        _ => None,
+    })
+    .await
+}
+
+/// Receive `packets` CueAudio messages, checking their headers; returns the PCM bytes.
+async fn collect_cue(c: &mut Client, cfg: &CueStreamConfig, packets: u32) -> Vec<u8> {
+    let frames = cfg.frames_per_packet as usize;
+    let (mut pcm, mut next) = (vec![], 0u32);
+    until(c, |m| {
+        if let Message::CueAudio {
+            stream_id,
+            seq,
+            pts_samples,
+            payload,
+        } = m
+        {
+            assert_eq!(*stream_id, cfg.stream_id);
+            assert_eq!(*seq, next, "no packet lost");
+            assert_eq!(*pts_samples, next as u64 * frames as u64);
+            assert_eq!(payload.len(), frames * cfg.channels as usize * 2);
+            pcm.extend_from_slice(payload);
+            next += 1;
+        }
+        (next == packets).then_some(())
+    })
+    .await;
+    pcm
+}
+
+/// Amplitude of the `hz` component of `x`.
+fn amplitude(x: &[f64], hz: f64, rate: f64) -> f64 {
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, v) in x.iter().enumerate() {
+        let (s, c) = (std::f64::consts::TAU * hz * i as f64 / rate).sin_cos();
+        re += v * c;
+        im += v * s;
+    }
+    2.0 * re.hypot(im) / x.len() as f64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pcm_cue_stream_carries_the_cued_deck() {
+    let h = start().await;
+    let (mut c, _) = pair(&h, 1).await;
+
+    // Deck A (clicks) is on air; deck B (chord) is cued with the crossfader fully on A.
+    load(&mut c, 10, DeckId::A, h.track_id).await;
+    load(&mut c, 11, DeckId::B, h.chord_id).await;
+    control(&mut c, 12, ControlEvent::Crossfader { position: -1.0 }).await;
+    let cue_b = ControlEvent::HeadphoneCue {
+        deck: DeckId::B,
+        enabled: true,
+    };
+    control(&mut c, 13, cue_b).await;
+    for deck in DeckId::ALL {
+        let action = TransportAction::Play;
+        control(&mut c, 14, ControlEvent::Transport { deck, action }).await;
+    }
+    until(&mut c, |m| {
+        matches!(m, Message::DeckPosition { deck: DeckId::B, position_s, .. } if *position_s > 0.1)
+            .then_some(())
+    })
+    .await;
+
+    // Codecs the desktop can't encode are declined unless the client also takes PCM.
+    let cfg = request_cue(&mut c, 20, CueCodec::Opus, 2, 0).await;
+    assert!(!cfg.accepted && !cfg.reason.is_empty());
+    assert_eq!(cfg.codec, CueCodec::Opus, "echoes the request");
+
+    let started = std::time::Instant::now();
+    let pcm_bit = CueCodec::PcmS16.accept_bit();
+    let cfg = request_cue(&mut c, 21, CueCodec::Opus, 2, pcm_bit).await;
+    assert!(cfg.accepted, "{}", cfg.reason);
+    assert_eq!(cfg.codec, CueCodec::PcmS16);
+    assert_eq!((cfg.sample_rate, cfg.channels), (48_000, 2));
+    assert_eq!((cfg.bitrate_kbps, cfg.frames_per_packet), (1536, 480));
+    assert!(cfg.codec_config.is_empty() && cfg.stream_id != 0);
+
+    // One second of audio is exactly rate × channels × 2 bytes and takes about a second.
+    let pcm = collect_cue(&mut c, &cfg, 100).await;
+    assert_eq!(pcm.len(), 48_000 * 2 * 2);
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!((0.7..3.0).contains(&elapsed), "1 s took {elapsed} s");
+
+    // It is deck B's chord at the declared rate, and nothing of deck A.
+    let left: Vec<f64> = pcm
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| i16::from_le_bytes([f[0], f[1]]) as f64 / 32767.0)
+        .collect();
+    for hz in CHORD_HZ {
+        let a = amplitude(&left, hz, 48_000.0);
+        assert!((a - CHORD_AMP).abs() < 0.01, "{hz} Hz amplitude {a}");
+    }
+    let power = left.iter().map(|x| x * x).sum::<f64>() / left.len() as f64;
+    let chord_power = 3.0 * CHORD_AMP * CHORD_AMP / 2.0;
+    assert!((power / chord_power - 1.0).abs() < 0.02, "power {power}");
+
+    // A plain PCM request, as the iPad app sends it, replaces the stream. Mono works too.
+    let mono = request_cue(&mut c, 22, CueCodec::PcmS16, 1, 0).await;
+    assert!(mono.accepted && mono.stream_id != cfg.stream_id);
+    assert_eq!((mono.channels, mono.bitrate_kbps), (1, 768));
+    let pcm = collect_cue(&mut c, &mono, 10).await;
+    assert!(pcm.iter().any(|b| *b != 0));
+
+    // Stop: confirmed, and no audio follows.
+    let stop = Message::CueStreamRequest {
+        enable: false,
+        codec: CueCodec::PcmS16,
+        sample_rate: 48_000,
+        channels: 2,
+        bitrate_kbps: 0,
+        accept_codecs: 0,
+    };
+    send(&mut c, 23, stop).await;
+    until(&mut c, |m| {
+        matches!(m, Message::CueStreamConfig(cfg) if !cfg.accepted).then_some(())
+    })
+    .await;
+    let mut positions = 0;
+    until(&mut c, |m| {
+        assert!(!matches!(m, Message::CueAudio { .. }), "audio after stop");
+        positions += matches!(m, Message::DeckPosition { .. }) as u32;
+        (positions == 10).then_some(())
+    })
+    .await;
+    h.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_cues_grid_and_key_are_stored_and_reloaded() {
+    let h = start().await;
+    let (mut c, _) = pair(&h, 1).await;
+    let first = load(&mut c, 10, DeckId::A, h.chord_id).await;
+    assert_eq!(first.key.map(|k| k.camelot()).as_deref(), Some("8B"));
+    assert_eq!(first.hot_cues, [None; NUM_HOT_CUES]);
+
+    let hot_cue = |index, action| ControlEvent::HotCue {
+        deck: DeckId::A,
+        index,
+        action,
+    };
+    for (index, position_s) in [(2, 3.0), (7, 12.5), (4, 20.0)] {
+        let deck = DeckId::A;
+        control(&mut c, 11, ControlEvent::Seek { deck, position_s }).await;
+        control(&mut c, 12, hot_cue(index, HotCueAction::Set)).await;
+    }
+    control(&mut c, 13, hot_cue(4, HotCueAction::Clear)).await;
+    until(&mut c, |m| match m {
+        Message::DeckState(s) => (s.hot_cues[7].is_some() && s.hot_cues[4].is_none()).then_some(()),
+        _ => None,
+    })
+    .await;
+
+    // Loading right away on the other deck already sees the cues, grid and key.
+    let mut want = [None; NUM_HOT_CUES];
+    (want[2], want[7]) = (Some(3.0), Some(12.5));
+    let again = load(&mut c, 14, DeckId::B, h.chord_id).await;
+    assert_eq!(again.hot_cues, want);
+    assert_eq!(
+        (again.original_bpm, again.beat_offset_s, again.key),
+        (first.original_bpm, first.beat_offset_s, first.key)
+    );
+
+    // The stored grid is what gets used, not a new analysis.
+    let edited = TrackAnalysis {
+        bpm: Some(93.0),
+        beat_offset_s: 0.456,
+        key: MusicalKey::parse_camelot("2A"),
+    };
+    let id = h.chord_id as i64;
+    h.library
+        .lock()
+        .unwrap()
+        .update_analysis(id, &edited)
+        .unwrap();
+    send(
+        &mut c,
+        15,
+        Message::LoadTrack {
+            deck: DeckId::A,
+            track_id: h.chord_id,
+        },
+    )
+    .await;
+    until(&mut c, |m| match m {
+        Message::DeckState(s) if s.deck == DeckId::A && s.original_bpm == Some(93.0) => {
+            assert_eq!((s.beat_offset_s, s.key), (0.456, edited.key));
+            assert_eq!(s.hot_cues, want);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // A fresh connection (as after an app restart) finds everything on disk.
+    let lib = Library::open(&h.dir.path().join("lib.sqlite")).unwrap();
+    assert_eq!(lib.hot_cues(id).unwrap(), want);
+    assert_eq!(lib.get_track(id).unwrap().unwrap().analysis, Some(edited));
     h.server.shutdown().await;
 }

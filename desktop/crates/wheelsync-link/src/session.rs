@@ -1,5 +1,6 @@
 //! One controller connection: handshake → (pairing) → command loop with periodic state push.
 
+use crate::cue_stream::{self, CueStream};
 use crate::pairing::PinOutcome;
 use crate::{ClientInfo, ServerShared, services};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -44,6 +45,9 @@ struct Session {
     last_track: [Option<Option<u64>>; NUM_DECKS],
     last_mixer: Option<MixerState>,
     last_meters: Option<Meters>,
+    cue: Option<CueStream>,
+    /// Id of the most recent cue stream; ids are never reused within a session.
+    last_stream_id: u32,
 }
 
 impl Session {
@@ -141,6 +145,8 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
         last_track: [None; NUM_DECKS],
         last_mixer: None,
         last_meters: None,
+        cue: None,
+        last_stream_id: 0,
     };
 
     // ---- Handshake -------------------------------------------------------------------
@@ -233,6 +239,8 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
     let mut tick =
         tokio::time::interval(Duration::from_secs_f64(1.0 / sh.cfg.state_hz.max(1) as f64));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cue_tick = tokio::time::interval(cue_stream::POLL_INTERVAL);
+    cue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_rx = Instant::now();
     let mut shutdown = sh.shutdown.clone();
     let mut alive = ok;
@@ -261,6 +269,7 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
                     alive = s.push_state().await;
                 }
             }
+            _ = cue_tick.tick(), if s.cue.is_some() => alive = s.pump_cue().await,
             _ = replaced.notified() => {
                 s.goodbye(GoodbyeReason::Replaced, "same device connected again").await;
                 break;
@@ -535,14 +544,32 @@ impl Session {
                 sample_rate,
                 channels,
                 bitrate_kbps,
+                accept_codecs,
             } => {
-                let reason = if enable {
-                    "headphone cue streaming is not implemented in desktop v0"
+                // Any request replaces the stream that was running.
+                self.cue = None;
+                let started = if !enable {
+                    Err("cue stream stopped")
+                } else if !cue_stream::pcm_acceptable(codec, accept_codecs) {
+                    Err("this desktop can only stream PCM (codec 1)")
                 } else {
-                    "cue stream stopped"
+                    self.sh
+                        .ctx
+                        .engine
+                        .tap_cue()
+                        .ok_or("the audio engine is busy; try again")
                 };
-                let ok = self
-                    .send(Message::CueStreamConfig(CueStreamConfig {
+                let config = match started {
+                    Ok(tap) => {
+                        self.last_stream_id += 1;
+                        let engine_rate = self.sh.ctx.engine.sample_rate();
+                        let stream =
+                            CueStream::new(self.last_stream_id, tap, engine_rate, channels);
+                        let config = stream.config();
+                        self.cue = Some(stream);
+                        config
+                    }
+                    Err(reason) => CueStreamConfig {
                         accepted: false,
                         stream_id: 0,
                         codec,
@@ -552,8 +579,9 @@ impl Session {
                         frames_per_packet: 0,
                         codec_config: vec![],
                         reason: reason.into(),
-                    }))
-                    .await;
+                    },
+                };
+                let ok = self.send(Message::CueStreamConfig(config)).await;
                 flow(ok)
             }
             // Server → client messages are not valid from a client.
@@ -714,6 +742,29 @@ impl Session {
             };
             let _ = tx.send(msg).await;
         });
+    }
+
+    /// Send the cue audio rendered since the last call.
+    async fn pump_cue(&mut self) -> bool {
+        let Some(stream) = self.cue.as_mut() else {
+            return true;
+        };
+        let mut packets = vec![];
+        if stream.poll(&mut packets).is_err() {
+            let config = CueStreamConfig {
+                accepted: false,
+                reason: "too many headphone streams, or the audio engine stopped".into(),
+                ..stream.config()
+            };
+            self.cue = None;
+            return self.send(Message::CueStreamConfig(config)).await;
+        }
+        for p in packets {
+            if !self.send(p).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Diff the engine snapshot against what this client last saw and send changes.

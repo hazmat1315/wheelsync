@@ -285,7 +285,7 @@ mod cpal_out {
 mod tests {
     use super::*;
     use crate::decode::AudioBuffer;
-    use crate::engine::prepare_buffer;
+    use crate::engine::{AnalysisSource, prepare_buffer};
     use wheelsync_core::*;
 
     #[test]
@@ -295,7 +295,8 @@ mod tests {
             sample_rate: 48_000,
             samples: vec![0.5; 48_000 * 2],
         };
-        h.load(DeckId::A, prepare_buffer(audio, 1, "t", "a", None, None));
+        let none = AnalysisSource::Stored(TrackAnalysis::default());
+        h.load(DeckId::A, prepare_buffer(audio, 1, "t", "a", none));
         h.control(ControlEvent::Transport {
             deck: DeckId::A,
             action: TransportAction::Play,

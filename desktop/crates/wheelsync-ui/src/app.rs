@@ -320,11 +320,12 @@ impl WheelsyncApp {
             .show(ui, |ui| {
                 egui::Grid::new("tracks")
                     .striped(true)
-                    .num_columns(5)
+                    .num_columns(6)
                     .show(ui, |ui| {
                         ui.strong("Title");
                         ui.strong("Artist");
                         ui.strong("BPM");
+                        ui.strong("Key");
                         ui.strong("Time");
                         ui.strong("Load");
                         ui.end_row();
@@ -332,6 +333,7 @@ impl WheelsyncApp {
                             ui.label(&t.title);
                             ui.label(&t.artist);
                             ui.label(t.bpm.map_or("–".into(), |b| format!("{b:.1}")));
+                            ui.label(t.key.map_or("–".into(), |k| k.camelot()));
                             ui.label(format_time(t.duration_ms as f64 / 1000.0));
                             ui.horizontal(|ui| {
                                 for d in DeckId::ALL {

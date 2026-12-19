@@ -170,8 +170,6 @@ impl Bpm {
 /// Musical key in Camelot notation: number 1..=12, `minor` = "A" column, major = "B".
 ///
 /// Wire encoding (`u8`): `(number - 1) * 2 + (major as u8)`, i.e. 0..=23; 0xFF = unknown.
-/// Key detection is not implemented in v0 (always unknown); the type exists so the
-/// library, protocol and UI are already plumbed for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MusicalKey {
     number: u8,
@@ -185,6 +183,17 @@ impl MusicalKey {
         (1..=12)
             .contains(&number)
             .then_some(MusicalKey { number, major })
+    }
+    /// Key from its tonic pitch class (0 = C, 1 = C♯ … 11 = B).
+    ///
+    /// Each Camelot step is a fifth (7 semitones) with C major at 8B; a minor key shares
+    /// the number of its relative major, three semitones up.
+    pub fn from_tonic(pitch_class: u8, major: bool) -> Self {
+        let relative_major = (pitch_class % 12 + if major { 0 } else { 3 }) % 12;
+        MusicalKey {
+            number: (7 + 7 * relative_major) % 12 + 1,
+            major,
+        }
     }
     pub fn number(self) -> u8 {
         self.number
@@ -375,6 +384,16 @@ pub struct WaveBin {
     pub high: u8,
 }
 
+/// Stored result of analysing a track: constant-tempo beat grid and key. `None` means the
+/// analysis ran and found nothing (e.g. beatless or atonal material).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrackAnalysis {
+    pub bpm: Option<f32>,
+    /// Time of a beat-grid line, seconds; grid = offset + k·60/bpm.
+    pub beat_offset_s: f64,
+    pub key: Option<MusicalKey>,
+}
+
 /// Library track summary as exposed to controllers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackSummary {
@@ -493,6 +512,24 @@ mod tests {
                 .unwrap()
                 .is_compatible(MusicalKey::parse_camelot("1A").unwrap())
         );
+    }
+
+    #[test]
+    fn camelot_from_tonic() {
+        for (pc, major, code) in [
+            (0, true, "8B"),   // C
+            (7, true, "9B"),   // G
+            (5, true, "7B"),   // F
+            (4, true, "12B"),  // E
+            (9, false, "8A"),  // Am
+            (4, false, "9A"),  // Em
+            (0, false, "5A"),  // Cm
+            (8, false, "1A"),  // G♯m
+            (11, true, "1B"),  // B
+            (1, false, "12A"), // C♯m
+        ] {
+            assert_eq!(MusicalKey::from_tonic(pc, major).camelot(), code);
+        }
     }
 
     #[test]

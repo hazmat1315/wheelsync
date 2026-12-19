@@ -1,5 +1,5 @@
 //! Offline track analysis: tempo + beat phase, and waveform summaries.
-//! Key detection is not implemented in v0 (see README roadmap).
+//! Key detection lives in [`crate::key`].
 
 use crate::decode::AudioBuffer;
 use wheelsync_core::WaveBin;

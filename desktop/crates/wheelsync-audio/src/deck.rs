@@ -32,6 +32,8 @@ pub struct DeckTrack {
     pub bpm: Option<f32>,
     pub beat_offset_s: f64,
     pub key: Option<MusicalKey>,
+    /// Stored hot cues to restore, seconds.
+    pub hot_cues: [Option<f64>; NUM_HOT_CUES],
 }
 
 pub struct Deck {
@@ -89,12 +91,14 @@ impl Deck {
 
     /// Load a track; returns the previous one so the caller can free it off the audio thread.
     pub fn load(&mut self, track: DeckTrack) -> Option<DeckTrack> {
+        let hot_cues = track.hot_cues;
         let old = self.track.replace(track);
         self.pos = 0.0;
         self.playing = false;
         self.cue_point = 0.0;
         self.cue_preview = false;
-        self.hot_cues = [None; NUM_HOT_CUES];
+        let (sr, total) = (self.src_sr(), self.frames_total());
+        self.hot_cues = hot_cues.map(|c| c.map(|s| (s * sr).clamp(0.0, total)));
         self.loop_in = None;
         self.loop_out = None;
         self.loop_active = false;
@@ -131,6 +135,10 @@ impl Deck {
     }
     pub fn track(&self) -> Option<&DeckTrack> {
         self.track.as_ref()
+    }
+    /// Hot cue position in seconds of track time.
+    pub fn hot_cue_s(&self, index: usize) -> Option<f64> {
+        self.hot_cues.get(index)?.map(|f| f / self.src_sr())
     }
 
     fn src_sr(&self) -> f64 {
@@ -541,6 +549,7 @@ mod tests {
             bpm,
             beat_offset_s: 0.0,
             key: None,
+            hot_cues: [None; NUM_HOT_CUES],
         }
     }
 
