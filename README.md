@@ -103,6 +103,10 @@ install -Dm644 wheelsync/wheelsync.desktop ~/.local/share/applications/wheelsync
 install -Dm644 wheelsync/wheelsync.png ~/.local/share/icons/hicolor/1024x1024/apps/wheelsync.png
 ```
 
+### Release notes
+
+Each release page says what changed since the previous release of the same kind (desktop or IPA), followed by the install notes. The notes are written automatically when the build is published: `tools/release-notes.sh` turns the commit messages that touched that app into a short list. If a build has nothing new for that app (for example, an IPA rebuilt after a desktop-only change), the notes say so. To preview the notes for a commit, run `tools/release-notes.sh desktop <commit>` or `tools/release-notes.sh ipa <commit>` in a checkout.
+
 ### Troubleshooting: yt-dlp or ffmpeg not found
 
 The app looks for `yt-dlp`, `ffmpeg` and `ffprobe` itself, in this order, and uses the first it finds:
