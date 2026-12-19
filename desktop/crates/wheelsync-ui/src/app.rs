@@ -1,3 +1,4 @@
+use crate::autodj_view::AutoDjView;
 use crate::icons::{self, Icon};
 use crate::library::{DownloadRow, DownloadState, Row, Sort, SortKey, sort_rows};
 use crate::settings_view::{DeviceLister, SettingsView};
@@ -67,6 +68,8 @@ pub struct UiDeps {
     /// The settings file (`tools.conf` in the data directory).
     pub settings_file: PathBuf,
     pub list_audio_devices: DeviceLister,
+    /// The Auto-DJ service; `None` hides its controls behind a notice.
+    pub autodj: Option<wheelsync_autodj::AutoDj>,
 }
 
 enum UiEvent {
@@ -97,6 +100,7 @@ enum DownloadUpdate {
 enum Tab {
     Library,
     YouTube,
+    AutoDj,
 }
 
 /// How often the track list is read again while listed tracks are being analysed.
@@ -123,6 +127,7 @@ pub struct WheelsyncApp {
     theme: Theme,
     applied_accents: Option<crate::theme::Accents>,
     settings: SettingsView,
+    autodj: AutoDjView,
 
     tab: Tab,
     search: String,
@@ -176,7 +181,9 @@ impl WheelsyncApp {
         let (tx, rx) = channel();
         let snap = deps.engine.snapshot();
         let settings = SettingsView::new(deps.settings_file.clone());
+        let autodj = AutoDjView::new(deps.autodj.clone());
         let mut app = WheelsyncApp {
+            autodj,
             tx,
             rx,
             theme: Theme::default(),
@@ -250,6 +257,13 @@ impl WheelsyncApp {
     #[doc(hidden)]
     pub fn preview_settings(&mut self) {
         self.settings.open();
+    }
+
+    /// Open the Auto-DJ tab showing a fixed status.
+    #[doc(hidden)]
+    pub fn preview_autodj(&mut self, status: wheelsync_autodj::AutoDjStatus) {
+        self.tab = Tab::AutoDj;
+        self.autodj.preview(status);
     }
 
     #[doc(hidden)]
@@ -584,6 +598,7 @@ impl WheelsyncApp {
         self.drain_events();
         let snap = self.deps.engine.snapshot();
         let dragging = ctx.input(|i| i.pointer.any_down());
+        self.autodj.refresh(dragging);
         self.sync_from_engine(&snap, dragging);
         self.update_meters(&snap);
         self.refresh_library(false);
@@ -674,6 +689,12 @@ impl WheelsyncApp {
             );
             divider(ui, &theme);
             self.connection_status(ui, link);
+            if self.autodj.status().is_some_and(|s| s.enabled()) {
+                divider(ui, &theme);
+                if self.autodj.top_bar_chip(ui, &theme) {
+                    self.tab = Tab::AutoDj;
+                }
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
@@ -1751,7 +1772,11 @@ impl WheelsyncApp {
                 ui,
                 &theme,
                 &mut tab,
-                &[(Tab::Library, "LIBRARY"), (Tab::YouTube, "YOUTUBE")],
+                &[
+                    (Tab::Library, "LIBRARY"),
+                    (Tab::YouTube, "YOUTUBE"),
+                    (Tab::AutoDj, "AUTO-DJ"),
+                ],
                 92.0,
             );
             self.tab = tab;
@@ -1839,6 +1864,16 @@ impl WheelsyncApp {
                         ui.spinner();
                     }
                 }
+                Tab::AutoDj => {
+                    ui.label(
+                        RichText::new(
+                            "Mixes by itself: harmonic picks, beatmatched, on the phrase. \
+                             Touch a deck and it hands over.",
+                        )
+                        .size(12.0)
+                        .color(p.text_faint),
+                    );
+                }
             }
         });
 
@@ -1850,6 +1885,10 @@ impl WheelsyncApp {
         match self.tab {
             Tab::Library => self.track_table(ui, snap),
             Tab::YouTube => self.youtube_results(ui, ctx),
+            Tab::AutoDj => {
+                let theme = self.theme;
+                self.autodj.panel(ui, &theme, &self.deps.library);
+            }
         }
     }
 

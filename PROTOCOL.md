@@ -297,7 +297,7 @@ More codes may be added. Treat an unknown code as a generic error.
 
 Errors never close the session by themselves, except during handshake and pairing as described above.
 
-**Notice `0x0F01`** (S→C): `u8 level` (`0` info, `1` warning), `str message`. Informational toast. v1 servers don't send it yet, but clients must accept it.
+**Notice `0x0F01`** (S→C): `u8 level` (`0` info, `1` warning), `str message`. Informational toast. Clients must accept it. Desktop servers send it for app status worth a glance, currently Auto-DJ (on/off, next track, mix start, paused by a manual takeover, resumed). Only the latest notice is delivered, on the next state push, to sessions that were connected when it was posted. Added without a version bump: the message and its encoding were already part of v1.
 
 ---
 

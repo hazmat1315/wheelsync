@@ -403,7 +403,29 @@ fn run(has_terminal: bool) -> Result<()> {
         tracing::info!("headless mode: '{server_name}' running, Ctrl-C to stop");
         run_headless(None)?;
     } else {
+        // Auto-DJ status reaches controllers as Notice toasts (PROTOCOL.md §6.3).
+        let notify: Option<wheelsync_autodj::NoticeFn> = link.as_ref().map(|l| {
+            let status = l.status_handle();
+            let f: wheelsync_autodj::NoticeFn = Arc::new(move |text: &str, warning: bool| {
+                use wheelsync_core::protocol::NoticeLevel;
+                let level = if warning {
+                    NoticeLevel::Warning
+                } else {
+                    NoticeLevel::Info
+                };
+                status.post_notice(level, text);
+            });
+            f
+        });
+        let autodj = wheelsync_autodj::AutoDj::start(wheelsync_autodj::AutoDjConfig {
+            engine: engine.clone(),
+            library: library.clone(),
+            settings_file: Some(data_dir.join(wheelsync_autodj::settings::SETTINGS_FILE)),
+            energy_file: Some(data_dir.join(wheelsync_autodj::energy::CACHE_FILE)),
+            notify,
+        });
         let deps = wheelsync_ui::UiDeps {
+            autodj: Some(autodj),
             engine: engine.clone(),
             library: library.clone(),
             youtube,

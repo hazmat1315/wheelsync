@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
 use wheelsync_audio::EngineHandle;
 use wheelsync_core::DEFAULT_LINK_PORT;
+use wheelsync_core::protocol::{Message, NoticeLevel};
 use wheelsync_library::{Library, YouTubeBackend};
 
 pub use pairing::Pairing;
@@ -129,6 +130,9 @@ pub(crate) struct ServerShared {
     /// Live sessions by client id, used to replace a stale session on reconnect.
     pub sessions: Mutex<HashMap<ClientId, LiveSession>>,
     pub shutdown: watch::Receiver<bool>,
+    /// Latest app notice (e.g. Auto-DJ status) and its sequence number; each paired session
+    /// sends a notice once, on its next state push. `(0, None)` until the first one.
+    pub notice: Mutex<(u64, Option<Message>)>,
 }
 
 impl ServerShared {
@@ -160,6 +164,18 @@ impl LinkStatusHandle {
 
     pub fn current_pin(&self) -> String {
         self.0.pairing.lock().unwrap().current_pin().to_owned()
+    }
+
+    /// Show `text` as a toast on connected controllers (PROTOCOL.md §6.3 Notice). Only the
+    /// latest notice is kept: one posted while a session is between pushes replaces the
+    /// previous one, and devices that connect later don't get old notices.
+    pub fn post_notice(&self, level: NoticeLevel, text: impl Into<String>) {
+        let mut n = self.0.notice.lock().unwrap();
+        n.0 += 1;
+        n.1 = Some(Message::Notice {
+            level,
+            message: text.into(),
+        });
     }
 
     /// Forget all paired devices (they must enter a PIN again).
@@ -211,6 +227,7 @@ impl LinkServer {
             next_session: AtomicU32::new(1),
             sessions: Mutex::new(HashMap::new()),
             shutdown: shutdown_rx.clone(),
+            notice: Mutex::new((0, None)),
         });
         let sh = shared.clone();
         let mut shutdown = shutdown_rx;

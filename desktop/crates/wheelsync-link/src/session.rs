@@ -51,6 +51,8 @@ struct Session {
     cue: Option<CueStream>,
     /// Id of the most recent cue stream; ids are never reused within a session.
     last_stream_id: u32,
+    /// Sequence number of the last app notice this client got (see `ServerShared::notice`).
+    last_notice: u64,
 }
 
 impl Session {
@@ -146,6 +148,7 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
         last_meters: None,
         cue: None,
         last_stream_id: 0,
+        last_notice: sh.notice.lock().unwrap().0,
     };
 
     // ---- Handshake -------------------------------------------------------------------
@@ -844,6 +847,18 @@ impl Session {
         if self.last_meters != Some(snap.meters) {
             self.last_meters = Some(snap.meters);
             if !self.send(Message::Meters(snap.meters)).await {
+                return false;
+            }
+        }
+        let notice = {
+            let n = self.sh.notice.lock().unwrap();
+            (n.0 != self.last_notice).then(|| (n.0, n.1.clone()))
+        };
+        if let Some((seq, msg)) = notice {
+            self.last_notice = seq;
+            if let Some(msg) = msg
+                && !self.send(msg).await
+            {
                 return false;
             }
         }

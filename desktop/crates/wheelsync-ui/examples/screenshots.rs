@@ -79,6 +79,15 @@ fn main() {
         &shoot(&mut app, &mut off, 6),
     );
 
+    // 5. Auto-DJ mid-transition.
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = demo::app(&d, &off.ctx);
+    app.preview_autodj(demo::autodj_status());
+    write_png(
+        &out_dir.join("05-autodj.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+
     // 4. First run: empty library, nothing connected.
     let first = demo::build(Scene::FirstRun, conf);
     let mut off = Offscreen::new(w, h, 1.0);

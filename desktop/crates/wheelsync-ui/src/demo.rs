@@ -496,8 +496,80 @@ pub fn build(scene: Scene, settings_file: PathBuf) -> Demo {
                 "AirPods Pro".into(),
             ]
         }),
+        autodj: None,
     };
     Demo { deps, engine, link }
+}
+
+/// Auto-DJ in the middle of an EQ-swap blend, with a planned queue.
+pub fn autodj_status() -> wheelsync_autodj::AutoDjStatus {
+    use wheelsync_autodj::{AutoDjSettings, AutoDjStatus, MixStatus, Phase, QueueItem, Style};
+    let q =
+        |id, title: &str, artist: &str, bpm: f32, key: &str, energy: f32, why: &str| QueueItem {
+            id,
+            title: title.into(),
+            artist: artist.into(),
+            bpm: Some(bpm),
+            key: MusicalKey::parse_camelot(key),
+            energy: Some(energy),
+            duration_s: 360.0,
+            why: why.into(),
+            pinned: id == 12,
+        };
+    AutoDjStatus {
+        phase: Phase::Mixing,
+        main: Some(DeckId::B),
+        mix: Some(MixStatus {
+            title: "Kerri Chandler – Rain".into(),
+            style: Some(Style::EqSwap),
+            total_bars: 16,
+            bars_until_start: None,
+            bars_left: Some(9),
+            progress_pct: 44,
+            on_phrase: true,
+        }),
+        queue: vec![
+            q(
+                12,
+                "Strings of Life",
+                "Rhythim Is Rhythim",
+                125.0,
+                "9A",
+                0.71,
+                "8A→9A · tempo +0.8% · energy 0.71 (aim 0.68)",
+            ),
+            q(
+                7,
+                "Spastik",
+                "Plastikman",
+                126.0,
+                "9A",
+                0.84,
+                "9A→9A · tempo +0.8% · energy 0.84 (aim 0.72)",
+            ),
+            q(
+                31,
+                "Can You Feel It",
+                "Mr. Fingers",
+                122.0,
+                "10A",
+                0.55,
+                "9A→10A · tempo −3.2% · energy 0.55 (aim 0.74)",
+            ),
+            q(
+                4,
+                "Night Drive (Extended Mix)",
+                "Lumen",
+                124.0,
+                "10B",
+                0.62,
+                "10A→10B · tempo +1.6% · energy 0.62 (aim 0.76)",
+            ),
+        ],
+        message: None,
+        settings: AutoDjSettings::default(),
+        played: 6,
+    }
 }
 
 /// The app for a scene, with its pretend Link status applied.
