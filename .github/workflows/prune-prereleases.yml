@@ -1,8 +1,8 @@
 name: Prune prereleases
 
 # Every push publishes prereleases. Once a day this keeps the newest few of each kind and deletes the
-# rest with their assets and tags (a tag only repeats the commit hash). Only prereleases tagged ipa-*
-# or desktop-* are ever deleted.
+# rest with their assets. Their git tags stay. Only prereleases tagged ipa-* or desktop-* are ever
+# deleted.
 
 on:
   schedule:
@@ -43,7 +43,7 @@ jobs:
             while read -r tag; do
               echo "  $tag"
               if [ "$DRY_RUN" != true ]; then
-                gh release delete "$tag" --yes --cleanup-tag < /dev/null
+                gh release delete "$tag" --yes < /dev/null
               fi
             done < old.txt
           done
