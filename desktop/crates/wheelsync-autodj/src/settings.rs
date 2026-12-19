@@ -161,6 +161,9 @@ pub struct AutoDjSettings {
     pub key_strictness: KeyStrictness,
     /// Largest tempo change (percent) the picker will ask the sync engine to make.
     pub bpm_window_pct: f32,
+    /// When nothing fits [`Self::bpm_window_pct`], may the picker go further (doubled
+    /// window, then any tempo)? Off: never — the queue runs dry instead.
+    pub allow_tempo_jumps: bool,
     /// Don't pick any of the last this-many tracks played.
     pub recent_tracks: u32,
     /// Upcoming tracks to keep planned.
@@ -186,6 +189,7 @@ impl Default for AutoDjSettings {
             style: StyleChoice::default(),
             key_strictness: KeyStrictness::default(),
             bpm_window_pct: 6.0,
+            allow_tempo_jumps: false,
             recent_tracks: 50,
             queue_len: 5,
             source: QueueSource::default(),
@@ -251,6 +255,13 @@ impl AutoDjSettings {
                     s.key_strictness = KeyStrictness::parse(v).unwrap_or(s.key_strictness)
                 }
                 "bpm_window_pct" => s.bpm_window_pct = num(s.bpm_window_pct),
+                "allow_tempo_jumps" => {
+                    s.allow_tempo_jumps = match v.to_ascii_lowercase().as_str() {
+                        "true" | "yes" | "on" | "1" => true,
+                        "false" | "no" | "off" | "0" => false,
+                        _ => s.allow_tempo_jumps,
+                    }
+                }
                 "recent_tracks" => s.recent_tracks = int(s.recent_tracks),
                 "queue_len" => s.queue_len = int(s.queue_len),
                 "source" => {
@@ -279,8 +290,8 @@ impl AutoDjSettings {
             "# Wheelsync Auto-DJ settings (edited from the Auto-DJ panel)\n\
              arc = {}\ncustom_arc = {curve}\nset_minutes = {}\ntransition_bars = {}\n\
              phrase_bars = {}\nstyle = {}\nkey_strictness = {}\nbpm_window_pct = {}\n\
-             recent_tracks = {}\nqueue_len = {}\nsource = {source}\nweight_key = {}\n\
-             weight_bpm = {}\nweight_energy = {}\ntempo_return_bars = {}\n",
+             allow_tempo_jumps = {}\nrecent_tracks = {}\nqueue_len = {}\nsource = {source}\n\
+             weight_key = {}\nweight_bpm = {}\nweight_energy = {}\ntempo_return_bars = {}\n",
             self.arc.name(),
             self.set_minutes,
             self.transition_bars,
@@ -288,6 +299,7 @@ impl AutoDjSettings {
             self.style.name(),
             self.key_strictness.name(),
             self.bpm_window_pct,
+            self.allow_tempo_jumps,
             self.recent_tracks,
             self.queue_len,
             self.weight_key,
@@ -352,6 +364,7 @@ mod tests {
             style: StyleChoice::Fixed(Style::EchoOut),
             key_strictness: KeyStrictness::Loose,
             bpm_window_pct: 4.5,
+            allow_tempo_jumps: true,
             recent_tracks: 20,
             queue_len: 8,
             source: QueueSource::Crate(42),
@@ -372,7 +385,7 @@ mod tests {
     fn junk_falls_back_to_defaults_and_values_are_clamped() {
         let s = AutoDjSettings::parse(
             "arc = sideways\nphrase_bars = 12\nbpm_window_pct = NaN\nqueue_len = 999\n\
-             custom_arc = a, b\nweight_key = -3\nsource = crate:x\n",
+             custom_arc = a, b\nweight_key = -3\nsource = crate:x\nallow_tempo_jumps = maybe\n",
         );
         let d = AutoDjSettings::default();
         assert_eq!(s.arc, d.arc);
@@ -382,5 +395,6 @@ mod tests {
         assert_eq!(s.custom_arc, d.custom_arc);
         assert_eq!(s.weight_key, 0.0);
         assert_eq!(s.source, QueueSource::Library);
+        assert!(!s.allow_tempo_jumps);
     }
 }

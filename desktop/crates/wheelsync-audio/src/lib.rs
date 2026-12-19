@@ -19,6 +19,7 @@ pub mod deck;
 pub mod decode;
 pub mod dsp;
 pub mod engine;
+pub mod features;
 pub mod fx;
 pub mod key;
 pub mod output;

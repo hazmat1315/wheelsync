@@ -4,6 +4,7 @@
 //! wheelsync                 # UI + audio + Link server
 //! wheelsync --headless      # audio + Link server only (no window), Ctrl-C to quit
 //! wheelsync --headless --no-audio --no-mdns --port 0   # CI / test box
+//! wheelsync --headless --autodj   # headless with Auto-DJ on (or WHEELSYNC_AUTODJ=1)
 //! wheelsync doctor          # print version, OS and where yt-dlp/ffmpeg were found
 //! ```
 
@@ -73,6 +74,10 @@ struct Args {
     /// Add local audio files to the library at startup.
     #[arg(long, value_name = "FILE")]
     import: Vec<PathBuf>,
+    /// Turn Auto-DJ on at startup, also with --headless (integration tests, unattended
+    /// sets). Same as WHEELSYNC_AUTODJ=1.
+    #[arg(long)]
+    autodj: bool,
     /// Fixed pairing PIN (testing only — do not use on shared networks).
     #[arg(long, hide = true)]
     pin: Option<String>,
@@ -89,7 +94,22 @@ enum Cmd {
 /// Settings screen's audio and colour choices.
 const TOOLS_CONF: &str = wheelsync_library::settings::SETTINGS_FILE;
 
+/// Is an environment flag (`WHEELSYNC_AUTODJ`) set to a true value?
+fn env_flag(v: Option<&str>) -> bool {
+    v.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 impl Args {
+    /// `--autodj` or `WHEELSYNC_AUTODJ=1`.
+    fn autodj_at_start(&self, env: Option<&str>) -> bool {
+        self.autodj || env_flag(env)
+    }
+
     fn data_dir(&self) -> Result<PathBuf> {
         Ok(match &self.data_dir {
             Some(d) => d.clone(),
@@ -399,11 +419,9 @@ fn run(has_terminal: bool) -> Result<()> {
         Ok(())
     };
 
-    if args.headless {
-        tracing::info!("headless mode: '{server_name}' running, Ctrl-C to stop");
-        run_headless(None)?;
-    } else {
-        // Auto-DJ status reaches controllers as Notice toasts (PROTOCOL.md §6.3).
+    // Auto-DJ status reaches controllers as Notice toasts (PROTOCOL.md §6.3).
+    let autodj_on = args.autodj_at_start(std::env::var("WHEELSYNC_AUTODJ").ok().as_deref());
+    let start_autodj = || {
         let notify: Option<wheelsync_autodj::NoticeFn> = link.as_ref().map(|l| {
             let status = l.status_handle();
             let f: wheelsync_autodj::NoticeFn = Arc::new(move |text: &str, warning: bool| {
@@ -417,13 +435,27 @@ fn run(has_terminal: bool) -> Result<()> {
             });
             f
         });
-        let autodj = wheelsync_autodj::AutoDj::start(wheelsync_autodj::AutoDjConfig {
+        wheelsync_autodj::AutoDj::start(wheelsync_autodj::AutoDjConfig {
             engine: engine.clone(),
             library: library.clone(),
             settings_file: Some(data_dir.join(wheelsync_autodj::settings::SETTINGS_FILE)),
-            energy_file: Some(data_dir.join(wheelsync_autodj::energy::CACHE_FILE)),
             notify,
+            start_enabled: autodj_on,
+        })
+    };
+
+    if args.headless {
+        tracing::info!("headless mode: '{server_name}' running, Ctrl-C to stop");
+        // Without a window there is nothing to turn Auto-DJ on with: only `--autodj`.
+        let _autodj = autodj_on.then(|| {
+            tracing::info!("Auto-DJ on (--autodj)");
+            start_autodj()
         });
+        run_headless(None)?;
+    } else {
+        let autodj = start_autodj();
+        // If there is no display after all, a `--autodj` set carries on headless.
+        let _keep_autodj = autodj_on.then(|| autodj.clone());
         let deps = wheelsync_ui::UiDeps {
             autodj: Some(autodj),
             engine: engine.clone(),
@@ -465,6 +497,12 @@ mod tests {
             Args::try_parse_from(["wheelsync", "--headless", "--no-audio", "--port", "0"]).unwrap();
         assert!(a.headless && a.no_audio);
         assert_eq!(a.port, 0);
+        assert!(!a.autodj_at_start(None));
+        let a = Args::try_parse_from(["wheelsync", "--headless", "--autodj"]).unwrap();
+        assert!(a.headless && a.autodj_at_start(None));
+        let a = Args::try_parse_from(["wheelsync", "--headless"]).unwrap();
+        assert!(a.autodj_at_start(Some("1")) && a.autodj_at_start(Some(" TRUE ")));
+        assert!(!a.autodj_at_start(Some("0")) && !a.autodj_at_start(Some("")));
         let a = Args::try_parse_from(["wheelsync", "--ffmpeg", "/x/ffmpeg", "doctor"]).unwrap();
         assert!(matches!(a.command, Some(Cmd::Doctor)));
         assert_eq!(a.ffmpeg, Some(PathBuf::from("/x/ffmpeg")));

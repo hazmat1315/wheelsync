@@ -4,9 +4,11 @@
 //! This crate is deliberately dependency-light (no serde, no async) so the codec can be
 //! reasoned about byte-for-byte against the spec.
 
+pub mod features;
 pub mod protocol;
 pub mod types;
 
+pub use features::{EnergyProfile, Meter, TrackFeatures};
 pub use types::*;
 
 /// Wire protocol version implemented by this build (see PROTOCOL.md §Versioning).

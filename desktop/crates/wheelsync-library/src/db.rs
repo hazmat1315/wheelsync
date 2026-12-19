@@ -1,10 +1,14 @@
 //! SQLite storage. Schema versioning uses `PRAGMA user_version`.
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use wheelsync_core::{MusicalKey, NUM_HOT_CUES, TrackAnalysis, TrackSource, TrackSummary};
+use wheelsync_core::{
+    EnergyProfile, Meter, MusicalKey, NUM_HOT_CUES, TrackAnalysis, TrackFeatures, TrackSource,
+    TrackSummary,
+};
 
 #[derive(Debug, Error)]
 pub enum LibraryError {
@@ -110,11 +114,15 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
 const ANALYSIS_VERSION: i32 = 1;
+
+/// Version of the stored [`TrackFeatures`] algorithms. Rows of another version are
+/// ignored (and so recomputed lazily, see `track_features`).
+const FEATURES_VERSION: i32 = 1;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE tracks (
@@ -196,9 +204,75 @@ const SCHEMA_V5: &str = r#"
 ALTER TABLE tracks ADD COLUMN start_offset_s REAL;
 "#;
 
+/// v6: per-track features for the Auto-DJ — meter / downbeat (`beats_per_bar`,
+/// `downbeat_offset_s`) and an energy profile — with the grid they were computed on. No
+/// row (or a stale one) = not computed yet: filled lazily by analysis of new tracks, deck
+/// loads and the Auto-DJ planner while it is active. A separate table so the `tracks`
+/// row stays as it was.
+const SCHEMA_V6: &str = r#"
+CREATE TABLE track_features (
+    track_id            INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    version             INTEGER NOT NULL,
+    grid_bpm            REAL,
+    grid_offset_s       REAL NOT NULL,
+    beats_per_bar       INTEGER CHECK (beats_per_bar IN (3, 4, 6)),
+    downbeat_offset_s   REAL,
+    downbeat_confidence REAL,
+    energy              REAL,
+    loudness_db         REAL,
+    centroid            REAL,
+    onset_rate          REAL,
+    band_low            REAL,
+    band_mid            REAL,
+    band_high           REAL
+);
+"#;
+
 /// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] =
-    [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+];
+
+const FEATURE_COLS: &str = "track_id, grid_bpm, grid_offset_s, beats_per_bar, downbeat_offset_s, downbeat_confidence, energy, loudness_db, centroid, onset_rate, band_low, band_mid, band_high";
+
+fn row_to_features(r: &Row) -> rusqlite::Result<(i64, TrackFeatures)> {
+    let f32_of = |i: usize| -> rusqlite::Result<Option<f32>> {
+        Ok(r.get::<_, Option<f64>>(i)?.map(|v| v as f32))
+    };
+    let meter = match (r.get::<_, Option<u8>>(3)?, r.get::<_, Option<f64>>(4)?) {
+        (Some(bpb), Some(off)) => Some(Meter {
+            beats_per_bar: bpb,
+            downbeat_offset_s: off,
+            confidence: f32_of(5)?.unwrap_or(0.0),
+        }),
+        _ => None,
+    };
+    let energy = match (f32_of(6)?, f32_of(7)?, f32_of(8)?, f32_of(9)?) {
+        (Some(energy), Some(loudness_db), Some(centroid), Some(onset_rate)) => {
+            Some(EnergyProfile {
+                energy,
+                loudness_db,
+                centroid,
+                onset_rate,
+                bands: [
+                    f32_of(10)?.unwrap_or(0.0),
+                    f32_of(11)?.unwrap_or(0.0),
+                    f32_of(12)?.unwrap_or(0.0),
+                ],
+            })
+        }
+        _ => None,
+    };
+    Ok((
+        r.get(0)?,
+        TrackFeatures {
+            grid_bpm: f32_of(1)?,
+            grid_offset_s: r.get(2)?,
+            meter,
+            energy,
+        },
+    ))
+}
 
 const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version, t.analysis_status, t.download_status, t.start_offset_s";
 
@@ -529,6 +603,80 @@ impl Library {
              ORDER BY t.added_at DESC, t.id DESC LIMIT 1"
         ))?;
         Ok(st.query_row([ANALYSIS_VERSION], row_to_track).optional()?)
+    }
+
+    /// Store a track's features (replacing any). Non-finite values are refused.
+    pub fn store_features(&self, id: i64, f: &TrackFeatures) -> Result<()> {
+        let finite = f.grid_offset_s.is_finite()
+            && f.grid_bpm.is_none_or(f32::is_finite)
+            && f.meter.is_none_or(|m| {
+                m.downbeat_offset_s.is_finite()
+                    && m.confidence.is_finite()
+                    && matches!(m.beats_per_bar, 3 | 4 | 6)
+            })
+            && f.energy.is_none_or(|e| {
+                [e.energy, e.loudness_db, e.centroid, e.onset_rate]
+                    .iter()
+                    .chain(&e.bands)
+                    .all(|v| v.is_finite())
+            });
+        if !finite {
+            return Err(LibraryError::Invalid("features must be finite"));
+        }
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracks WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(LibraryError::NotFound);
+        }
+        let m = f.meter;
+        let e = f.energy;
+        self.conn.execute(
+            &format!(
+                "INSERT OR REPLACE INTO track_features ({FEATURE_COLS}, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            ),
+            params![
+                id,
+                f.grid_bpm.map(|b| b as f64),
+                f.grid_offset_s,
+                m.map(|m| m.beats_per_bar),
+                m.map(|m| m.downbeat_offset_s),
+                m.map(|m| m.confidence as f64),
+                e.map(|e| e.energy as f64),
+                e.map(|e| e.loudness_db as f64),
+                e.map(|e| e.centroid as f64),
+                e.map(|e| e.onset_rate as f64),
+                e.map(|e| e.bands[0] as f64),
+                e.map(|e| e.bands[1] as f64),
+                e.map(|e| e.bands[2] as f64),
+                FEATURES_VERSION,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A track's stored features (current algorithm version only). They may have been
+    /// computed on an older grid: check [`TrackFeatures::matches_grid`].
+    pub fn track_features(&self, id: i64) -> Result<Option<TrackFeatures>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {FEATURE_COLS} FROM track_features WHERE track_id = ?1 AND version = ?2"
+        ))?;
+        Ok(st
+            .query_row(params![id, FEATURES_VERSION], row_to_features)
+            .optional()?
+            .map(|(_, f)| f))
+    }
+
+    /// Every stored feature row of the current version, by track id.
+    pub fn all_track_features(&self) -> Result<HashMap<i64, TrackFeatures>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {FEATURE_COLS} FROM track_features WHERE version = ?1"
+        ))?;
+        let rows = st.query_map([FEATURES_VERSION], row_to_features)?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
     /// Stored hot cues of a track, seconds. All empty for unknown tracks.
@@ -1019,6 +1167,74 @@ mod tests {
     }
 
     #[test]
+    fn v6_track_features_round_trip_and_migrate_from_v5() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "BEGIN; {SCHEMA_V1} {SCHEMA_V2} {SCHEMA_V3} {SCHEMA_V4} {SCHEMA_V5}
+                 PRAGMA user_version = 5; COMMIT;
+                 INSERT INTO tracks (title, path, added_at, source) VALUES ('T', '/t', 1, 'local');"
+            ))
+            .unwrap();
+        let lib = Library::open(&path).unwrap();
+        assert_eq!(lib.track_features(1).unwrap(), None, "nothing computed yet");
+        let f = TrackFeatures {
+            grid_bpm: Some(124.0),
+            grid_offset_s: 0.125,
+            meter: Some(Meter {
+                beats_per_bar: 3,
+                downbeat_offset_s: 1.5,
+                confidence: 1.25,
+            }),
+            energy: Some(EnergyProfile {
+                energy: 0.5,
+                loudness_db: -9.5,
+                centroid: 0.25,
+                onset_rate: 4.0,
+                bands: [0.5, 0.375, 0.125],
+            }),
+        };
+        lib.store_features(1, &f).unwrap();
+        assert_eq!(lib.track_features(1).unwrap(), Some(f));
+        let none = TrackFeatures {
+            grid_bpm: None,
+            grid_offset_s: 0.0,
+            meter: None,
+            energy: None,
+        };
+        lib.store_features(1, &none).unwrap();
+        assert_eq!(lib.all_track_features().unwrap().get(&1), Some(&none));
+        assert!(matches!(
+            lib.store_features(99, &f),
+            Err(LibraryError::NotFound)
+        ));
+        let bad = TrackFeatures {
+            grid_offset_s: f64::NAN,
+            ..f
+        };
+        assert!(matches!(
+            lib.store_features(1, &bad),
+            Err(LibraryError::Invalid(_))
+        ));
+        // Rows of another algorithm version are ignored; deleting the track drops them.
+        lib.store_features(1, &f).unwrap();
+        lib.conn
+            .execute("UPDATE track_features SET version = 0", [])
+            .unwrap();
+        assert_eq!(lib.track_features(1).unwrap(), None);
+        assert!(lib.all_track_features().unwrap().is_empty());
+        lib.store_features(1, &f).unwrap();
+        lib.delete_track(1).unwrap();
+        let n: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM track_features", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
     fn v2_analysis_results_migrate_as_done() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.sqlite");
@@ -1201,7 +1417,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, SCHEMA_VERSION);
         let old = lib.get_track(1).unwrap().unwrap();
         // Still analysed (not re-queued), grid intact, start unknown until the next load.
         assert_eq!(old.analysis_status, AnalysisStatus::Done);

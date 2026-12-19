@@ -5,9 +5,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use thiserror::Error;
-use wheelsync_audio::{
-    AnalysisSource, DecodeError, EngineHandle, TrackMeta, analyse_file, prepare_track,
-};
+use wheelsync_audio::features::{self, analyse_file_with_features};
+use wheelsync_audio::{AnalysisSource, DecodeError, EngineHandle, TrackMeta, prepare_track};
 use wheelsync_core::DeckId;
 use wheelsync_library::{Library, LibraryError};
 
@@ -122,7 +121,8 @@ fn analyse_next(library: &Mutex<Library>) -> Result<bool, LibraryError> {
     };
     // The library stays unlocked while this runs. A decoder panic on a broken file must not
     // end the queue.
-    let result = catch_unwind(|| analyse_file(&track.path, track.bpm, track.key));
+    // One decode gives the grid, key and the Auto-DJ features (meter, energy).
+    let result = catch_unwind(|| analyse_file_with_features(&track.path, track.bpm, track.key));
     let lib = library.lock().unwrap();
     if lib.get_track(track.id)?.as_ref() != Some(&track) {
         // Deleted, edited or analysed by a deck load meanwhile. If it is still pending, it
@@ -130,8 +130,14 @@ fn analyse_next(library: &Mutex<Library>) -> Result<bool, LibraryError> {
         return Ok(true);
     }
     let reason = match result {
-        Ok(Ok(analysis)) => match lib.update_analysis(track.id, &analysis) {
+        Ok(Ok((analysis, feats))) => match lib.update_analysis(track.id, &analysis) {
             Err(LibraryError::Invalid(e)) => e.to_owned(),
+            Ok(()) => {
+                if let Err(e) = lib.store_features(track.id, &feats) {
+                    tracing::warn!("could not store features of {}: {e}", track.path.display());
+                }
+                return Ok(true);
+            }
             stored => return stored.map(|()| true),
         },
         Ok(Err(e)) => e.to_string(),
@@ -163,11 +169,23 @@ pub fn load_library_track(
         },
         AnalysisSource::Stored,
     );
+    let stored_features = library.lock().unwrap().track_features(track.id)?;
     let mut prepared = prepare_track(&track.path, track_id, &track.title, &track.artist, source)?;
+    // Meter / energy for the Auto-DJ, if missing or computed on another grid: the audio is
+    // decoded already, so this is the cheap moment (lazy backfill).
+    let analysis = prepared.meta.analysis();
+    let new_features = stored_features
+        .is_none_or(|f| !f.matches_grid(analysis.bpm, analysis.beat_offset_s))
+        .then(|| features::compute(&prepared.audio, &analysis));
     // Cues may have been edited (on the other deck, say) while we were decoding.
     save_hot_cues(engine, library);
     {
         let lib = library.lock().unwrap();
+        if let Some(f) = &new_features
+            && let Err(e) = lib.store_features(track.id, f)
+        {
+            tracing::warn!("could not store features of track {}: {e}", track.id);
+        }
         match track.analysis {
             None => lib.update_analysis(track.id, &prepared.meta.analysis())?,
             // Analysed before start offsets existed (or the grid was edited since): keep
@@ -246,6 +264,17 @@ mod tests {
         let good = get(&library, good);
         assert_eq!(good.analysis_status, AnalysisStatus::Done);
         assert_eq!((good.bpm, good.key), (Some(100.0), None));
+        // The same decode stored the Auto-DJ features, on the stored grid (silence: no
+        // energy, and a meter only from the grid).
+        let f = library
+            .lock()
+            .unwrap()
+            .track_features(good.id)
+            .unwrap()
+            .unwrap();
+        let a = good.analysis.unwrap();
+        assert!(f.matches_grid(a.bpm, a.beat_offset_s));
+        assert_eq!(f.energy, None);
     }
 
     #[test]
@@ -326,6 +355,26 @@ mod tests {
         let stored = get(&library, id).analysis.unwrap();
         assert_eq!(stored.start_offset_s, Some(meta.start_offset_s));
         assert_eq!((stored.bpm, stored.beat_offset_s), (Some(120.0), 0.25));
+        // Features were backfilled on load, on the stored grid, with bar 1 on a grid line.
+        let f = library.lock().unwrap().track_features(id).unwrap().unwrap();
+        assert!(f.matches_grid(Some(120.0), 0.25));
+        let m = f.meter.unwrap();
+        assert_eq!(m.beats_per_bar, 4);
+        assert!((((m.downbeat_offset_s - 0.25) / 0.5).fract()).abs() < 1e-9);
+        assert!(f.energy.is_some());
+        // A grid edit makes them stale: the next load recomputes them on the new grid.
+        let edited = TrackAnalysis {
+            beat_offset_s: 0.0,
+            ..stored
+        };
+        library
+            .lock()
+            .unwrap()
+            .update_analysis(id, &edited)
+            .unwrap();
+        load_library_track(&handle, &library, DeckId::A, id as u64).unwrap();
+        let f = library.lock().unwrap().track_features(id).unwrap().unwrap();
+        assert!(f.matches_grid(Some(120.0), 0.0));
 
         // The deck is parked on the start; JumpToStart returns to it, Seek 0 still reaches 0.
         let pos = |engine: &mut wheelsync_audio::Engine| {

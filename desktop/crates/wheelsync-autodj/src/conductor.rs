@@ -28,7 +28,7 @@
 //! (a half-finished mix), the conductor settles it: crossfader to the main deck over two
 //! bars from the next bar line, then stops the other deck.
 
-use crate::phrase::{self, Grid, Window};
+use crate::phrase::{self, Grid, Window, adapt_blend_bars};
 use crate::planner::{PlanReply, PlanRequest, QueueItem};
 use crate::script::{
     self, BEATS_PER_BAR, Compiled, Style, TimedEvent, crossfader_role_value, pick_style,
@@ -73,13 +73,11 @@ pub enum Action {
     SaveSettings(AutoDjSettings),
 }
 
-/// Facts about a loaded track the snapshot doesn't carry.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DeckInfo {
-    pub track_id: u64,
-    pub audible_start_s: f64,
-    pub audible_end_s: f64,
-}
+pub use crate::phrase::DeckInfo;
+
+/// Tracks played this session that are never picked again, at least (the
+/// `recent_tracks` setting can make it more), and that artist repeats are checked against.
+pub const HISTORY_RING: usize = 20;
 
 pub struct Tick<'a> {
     pub snap: &'a EngineSnapshot,
@@ -243,11 +241,12 @@ impl Mix {
     fn status(&self, snap: &EngineSnapshot) -> MixStatus {
         let c = self.clock(snap).floor();
         let total = self.pre_beats + self.post_beats;
-        let until = (!self.started && self.item.is_some())
-            .then(|| (-c / BEATS_PER_BAR).ceil().max(0.0) as u32);
+        let bar = self.out_grid.bar_beats();
+        let until =
+            (!self.started && self.item.is_some()).then(|| (-c / bar).ceil().max(0.0) as u32);
         let left = self
             .started
-            .then(|| ((self.post_beats - c) / BEATS_PER_BAR).ceil().max(0.0) as u32);
+            .then(|| ((self.post_beats - c) / bar).ceil().max(0.0) as u32);
         let pos = (c + self.pre_beats).max(0.0);
         MixStatus {
             title: self.item.as_ref().map_or_else(String::new, |i| i.label()),
@@ -356,6 +355,24 @@ pub fn audible_deck(snap: &EngineSnapshot) -> Option<DeckId> {
 
 fn at_end(d: &DeckState) -> bool {
     d.track_id.is_some() && !d.playing && d.duration_s > 0.0 && d.position_s >= d.duration_s - 0.05
+}
+
+/// Where to cue a track: its phrase origin (first real downbeat at or after where the
+/// music starts) when known, else the first bar line of `grid` at its audible start.
+fn cue_for(grid: Option<Grid>, info: Option<&DeckInfo>) -> f64 {
+    match (grid, info.and_then(|i| i.phrase_origin_s)) {
+        // `Grid::musical` put the grid origin on it (snapped to the deck's beats).
+        (Some(g), Some(_)) => {
+            let bar_s = g.bar_beats() * g.beat_s();
+            let mut t = g.offset_s;
+            while t < -1e-9 {
+                t += bar_s;
+            }
+            t.max(0.0)
+        }
+        (None, Some(origin)) => origin.max(0.0),
+        _ => phrase::cue_point(grid, info.map_or(0.0, |i| i.audible_start_s)),
+    }
 }
 
 impl Conductor {
@@ -625,8 +642,10 @@ impl Conductor {
             }
             _ => None,
         };
-        let recent = self.settings.recent_tracks as usize;
+        let recent = (self.settings.recent_tracks as usize).max(HISTORY_RING);
         let mut exclude: Vec<i64> = self.history.iter().rev().take(recent).copied().collect();
+        let ring = self.history.len().saturating_sub(HISTORY_RING);
+        let recent_played = self.history[ring..].to_vec();
         exclude.extend(self.queue.iter().map(|q| q.id));
         exclude.extend(self.skipped.iter().copied());
         exclude.extend(
@@ -658,6 +677,7 @@ impl Conductor {
             count,
             settings: self.settings.clone(),
             elapsed_s,
+            recent: recent_played,
         }));
     }
 
@@ -709,6 +729,22 @@ impl Conductor {
         }
         self.queue.truncate(self.settings.queue_len as usize);
         self.starved = got < asked;
+        if reply.pool_size > 0 && got == 0 && asked > 0 && self.queue.is_empty() {
+            self.message = Some(if reply.limited {
+                format!(
+                    "Nothing left within ±{} % tempo — widen the tempo window or allow tempo jumps",
+                    self.settings.bpm_window_pct
+                )
+            } else {
+                "Nothing left to queue: every track was played recently, queued or skipped".into()
+            });
+        } else if self
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Nothing left"))
+        {
+            self.message = None;
+        }
         if reply.pool_size == 0 {
             self.message = Some(match self.settings.source {
                 crate::settings::QueueSource::Library => {
@@ -896,11 +932,10 @@ impl Conductor {
             .iter()
             .position(|q| q.id == id)
             .map(|i| self.queue.remove(i));
-        let grid = Grid::of_deck(d);
-        let start = t.info[deck.index()]
-            .filter(|i| i.track_id == id as u64)
-            .map_or(0.0, |i| i.audible_start_s);
-        let cue = phrase::cue_point(grid, start);
+        let info = t.info[deck.index()]
+            .as_ref()
+            .filter(|i| i.track_id == id as u64);
+        let cue = cue_for(Grid::musical(d, info), info);
         for ev in reset_strip(deck) {
             self.control(ev);
         }
@@ -930,7 +965,8 @@ impl Conductor {
         self.history.push(id);
         self.starved = false;
         if let Some(i) = item {
-            self.notice(format!("Auto-DJ started: {}", i.label()), false);
+            // The "Auto-DJ on" toast already went out: log only (one toast per change).
+            tracing::info!("Auto-DJ started: {}", i.label());
         }
         self.mode = Mode::Running {
             main: deck,
@@ -1125,26 +1161,41 @@ impl Conductor {
     fn arm(&mut self, t: &Tick, main: DeckId, inc: DeckId, item: QueueItem) -> Mix {
         let snap = t.snap;
         let (o, i) = (&snap.decks[main.index()], &snap.decks[inc.index()]);
-        let out_grid = Grid::of_deck(o);
-        let in_grid = Grid::of_deck(i);
+        let out_info = t.info[main.index()]
+            .as_ref()
+            .filter(|x| Some(x.track_id) == o.track_id);
+        let in_info = t.info[inc.index()]
+            .as_ref()
+            .filter(|x| x.track_id == item.id as u64);
+        // Grids from each track's real bar 1 (phrase origin), when its meter is known.
+        let out_grid = Grid::musical(o, out_info);
+        let in_grid = Grid::musical(i, in_info);
         let can_beatmatch = out_grid.is_some() && in_grid.is_some();
         let seed = (o.track_id.unwrap_or(0) << 32) ^ item.id as u64;
         let style = pick_style(self.settings.style, self.last_style, seed, can_beatmatch);
-        let bars = self.settings.transition_bars as f32;
-        let compiled: Compiled = script::compile(&style.script(), bars, main, inc);
-        let start = t.info[inc.index()]
-            .filter(|x| x.track_id == item.id as u64)
-            .map_or(0.0, |x| x.audible_start_s);
-        let cue_s = phrase::cue_point(in_grid, start);
-        let out_grid_n = out_grid.unwrap_or(Grid {
-            bpm: phrase::NOMINAL_BPM,
-            offset_s: 0.0,
-        });
+        // The incoming track starts on its first downbeat.
+        let cue_s = cue_for(in_grid, in_info);
+        let out_grid_n = out_grid.unwrap_or(Grid::nominal(0.0));
         // Without a grid on the incoming track, count its beats at the playing tempo.
         let in_grid_n = in_grid.unwrap_or(Grid {
             bpm: o.effective_bpm().map_or(phrase::NOMINAL_BPM, |b| b as f64),
-            offset_s: cue_s,
+            ..Grid::nominal(cue_s)
         });
+        // Blend length: shorter for bigger tempo changes, capped by the incoming intro.
+        let tempo_delta_pct = match (o.effective_bpm(), i.original_bpm) {
+            (Some(a), Some(b)) if can_beatmatch && b > 0.0 => (a / b - 1.0) * 100.0,
+            _ => 0.0,
+        };
+        let intro = in_info.and_then(|x| {
+            let skip = (in_grid_n.beat_at(cue_s) / in_grid_n.bar_beats())
+                .round()
+                .max(0.0);
+            crate::energy::intro_bars(x.bar_energy.get(skip as usize..)?)
+        });
+        let bars = adapt_blend_bars(self.settings.transition_bars, tempo_delta_pct, intro);
+        // Scripts count 4-beat bars; scale so `bars` are bars of the outgoing meter.
+        let script_bars = bars as f32 * out_grid_n.bar_beats() as f32 / BEATS_PER_BAR as f32;
+        let compiled: Compiled = script::compile(&style.script(), script_bars, main, inc);
 
         for ev in reset_strip(inc) {
             self.control(ev);
@@ -1194,14 +1245,15 @@ impl Conductor {
             fired_any: false,
             last_clock: None,
             on_phrase: true,
-            total_bars: self.settings.transition_bars,
+            total_bars: bars,
         };
         self.rearm_boundary(t, &mut mix);
         let label = mix.item.as_ref().map_or_else(String::new, |i| i.label());
         let until = mix.status(snap).bars_until_start.unwrap_or(0);
-        self.notice(
-            format!("Auto-DJ next: {label} — {} in {until} bars", style.label()),
-            false,
+        // Status only (the panel shows it): the one toast per transition is at mix start.
+        tracing::info!(
+            "Auto-DJ next: {label} — {} over {bars} bars in {until} bars (tempo {tempo_delta_pct:+.1} %, intro {intro:?} bars)",
+            style.label()
         );
         mix
     }
@@ -1209,24 +1261,38 @@ impl Conductor {
     /// (Re)choose where the armed mix starts, from where the outgoing track is now.
     fn rearm_boundary(&mut self, t: &Tick, mix: &mut Mix) {
         let o = &t.snap.decks[mix.out.index()];
-        let end_s = t.info[mix.out.index()]
-            .filter(|x| Some(x.track_id) == o.track_id)
-            .map_or(o.duration_s, |x| x.audible_end_s);
+        let info = t.info[mix.out.index()]
+            .as_ref()
+            .filter(|x| Some(x.track_id) == o.track_id);
+        let end_s = info.map_or(o.duration_s, |x| x.audible_end_s);
+        let bar = mix.out_grid.bar_beats();
         let w = Window {
             now_beat: mix.out_grid.beat_at(o.position_s),
             end_beat: mix.out_grid.beat_at(end_s),
             pre_beats: mix.pre_beats,
             post_beats: mix.post_beats,
+            beats_per_bar: bar,
         };
-        match phrase::plan_boundary(w, self.settings.phrase_bars) {
+        // Per-bar levels count from the same origin as the musical grid (when the grid
+        // is a nominal stand-in, they don't apply).
+        let bars: &[f32] = match (info, Grid::of_deck(o)) {
+            (Some(x), Some(_)) => &x.bar_energy,
+            _ => &[],
+        };
+        match phrase::plan_boundary_guarded(w, self.settings.phrase_bars, bars) {
             Some(b) => {
+                if b.guarded {
+                    tracing::info!(
+                        "Auto-DJ: the playing track's energy rises at its first-choice phrase; mixing at beat {} instead",
+                        b.beat
+                    );
+                }
                 mix.boundary = b.beat;
                 mix.on_phrase = b.on_phrase;
             }
             None => {
                 // Less than a bar left: the next bar line, wherever the end is.
-                mix.boundary =
-                    ((w.now_beat + 1.0 + mix.pre_beats) / BEATS_PER_BAR).ceil() * BEATS_PER_BAR;
+                mix.boundary = ((w.now_beat + 1.0 + mix.pre_beats) / bar).ceil() * bar;
                 mix.on_phrase = false;
             }
         }
