@@ -32,6 +32,19 @@ jobs:
       - name: Generate project
         working-directory: ipad
         run: xcodegen generate
+      - name: Wait for the simulator
+        # On a fresh runner xcodebuild can start before CoreSimulator has registered any devices, and
+        # then fails with "Unable to find a device".
+        run: |
+          for attempt in $(seq 1 12); do
+            if xcrun simctl list devices available | grep -q "iPhone 17 Pro ("; then
+              break
+            fi
+            echo "No iPhone 17 Pro yet (attempt $attempt)"
+            sleep 10
+          done
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
       - name: Run unit tests
         working-directory: ipad
         run: |
