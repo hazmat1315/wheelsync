@@ -26,6 +26,7 @@ case "$kind" in
   *) usage ;;
 esac
 
+cd "$(git rev-parse --show-toplevel)"  # the paths above are relative to the top
 sha=$(git rev-parse --verify --quiet "$rev^{commit}") || { echo "unknown commit: $rev" >&2; exit 1; }
 
 repo=${GH_REPO:-}
@@ -47,12 +48,15 @@ fi
 range=$sha
 [ -z "$prev" ] || range="$prev..$sha"
 
-mapfile -t subjects < <(
+# Plain strings rather than arrays: macOS ships bash 3.2 (no mapfile, set -u trips on empty arrays).
+subjects=$(
   git log --no-merges --format=%s "$range" -- "${paths[@]}" |
     sed -E 's/[[:space:]]*\[skip ci\]//g; s/^Session [A-Z0-9]+: *//; s/[[:space:]]+$//' |
-    grep -Ev '^(CI|Tests?):|^$' |
-    awk '/^[a-z][^A-Z]/ { $0 = toupper(substr($0, 1, 1)) substr($0, 2) } !seen[$0]++' || true
+    { grep -Ev '^(CI|Tests?):|^$' || true; } |
+    awk '/^[a-z][^A-Z]/ { $0 = toupper(substr($0, 1, 1)) substr($0, 2) } !seen[$0]++'
 )
+count=0
+[ -z "$subjects" ] || count=$(printf '%s\n' "$subjects" | wc -l | tr -d ' ')
 
 echo "## Changes"
 echo
@@ -62,12 +66,12 @@ else
   echo "First $app release. Highlights so far:"
 fi
 echo
-if [ ${#subjects[@]} -eq 0 ]; then
+if [ "$count" -eq 0 ]; then
   echo "- No changes to the $app in this build. It was rebuilt because other parts of the project changed."
 else
-  for s in "${subjects[@]:0:max}"; do echo "- $s"; done
-  if [ ${#subjects[@]} -gt "$max" ]; then
-    echo "- +$(( ${#subjects[@]} - max )) more ([full history]($url/commits/${sha:0:7}))"
+  printf '%s\n' "$subjects" | awk -v max="$max" 'NR <= max { print "- " $0 }'
+  if [ "$count" -gt "$max" ]; then
+    echo "- +$((count - max)) more ([full history]($url/commits/${sha:0:7}))"
   fi
 fi
 echo
