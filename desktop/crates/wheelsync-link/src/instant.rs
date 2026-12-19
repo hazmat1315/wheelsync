@@ -453,7 +453,17 @@ fn run(deps: InstantDeps, s: InstantSession, url: String, emit: Emit) {
             bins: vec![],
         },
     };
-    if deps.engine.load_stream(s.deck, meta, handle.buffer.clone()) {
+    // A retried video keeps the cues set on an earlier attempt.
+    let cues = deps
+        .library
+        .lock()
+        .unwrap()
+        .hot_cues(track_id)
+        .unwrap_or_default();
+    if deps
+        .engine
+        .load_stream(s.deck, meta, handle.buffer.clone(), cues)
+    {
         play(&deps.engine, s.deck);
         sh.stream_loaded = true;
         drop(sh);

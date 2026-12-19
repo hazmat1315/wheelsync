@@ -247,13 +247,15 @@ impl EngineHandle {
         })
     }
 
-    /// Load a stream that is still arriving (see [`crate::stream`]). `meta` has no
-    /// waveform or grid yet; they come with [`EngineHandle::replace`] once the file is in.
+    /// Load a stream that is still arriving (see [`crate::stream`]) with stored hot cues
+    /// (seconds). `meta` has no waveform or grid yet; they come with
+    /// [`EngineHandle::replace`] once the file is in.
     pub fn load_stream(
         &self,
         deck: DeckId,
         meta: TrackMeta,
         stream: Arc<crate::stream::StreamBuffer>,
+        hot_cues: [Option<f64>; NUM_HOT_CUES],
     ) -> bool {
         self.collect_garbage();
         let deck_track = DeckTrack {
@@ -262,7 +264,7 @@ impl EngineHandle {
             bpm: meta.bpm,
             beat_offset_s: meta.beat_offset_s,
             key: meta.key,
-            hot_cues: [None; NUM_HOT_CUES],
+            hot_cues,
         };
         self.shared.loaded.lock().unwrap()[deck.index()] = Some(Arc::new(meta));
         self.send(EngineCommand::Load {
@@ -1150,7 +1152,12 @@ mod tests {
 
         let (mut e, h) = Engine::new(SR);
         solo_a(&h);
-        assert!(h.load_stream(DeckId::A, stream_meta(6.0), s.buffer.clone()));
+        assert!(h.load_stream(
+            DeckId::A,
+            stream_meta(6.0),
+            s.buffer.clone(),
+            [None; NUM_HOT_CUES]
+        ));
         play(&h, DeckId::A);
         render(&mut e, 2048); // gains ramp in
         let out = render(&mut e, 4800);
@@ -1180,7 +1187,12 @@ mod tests {
 
         let (mut e, h) = Engine::new(SR);
         solo_a(&h);
-        h.load_stream(DeckId::A, stream_meta(4.0), s.buffer.clone());
+        h.load_stream(
+            DeckId::A,
+            stream_meta(4.0),
+            s.buffer.clone(),
+            [None; NUM_HOT_CUES],
+        );
         play(&h, DeckId::A);
         // Play past what has arrived: the deck holds just before the end of the data.
         render(&mut e, SR as usize + 4800);
@@ -1219,7 +1231,12 @@ mod tests {
 
         let (mut e, h) = Engine::new(SR);
         solo_a(&h);
-        h.load_stream(DeckId::A, stream_meta(4.0), s.buffer.clone());
+        h.load_stream(
+            DeckId::A,
+            stream_meta(4.0),
+            s.buffer.clone(),
+            [None; NUM_HOT_CUES],
+        );
         play(&h, DeckId::A);
         h.control(ControlEvent::HotCue {
             deck: DeckId::A,
@@ -1272,7 +1289,12 @@ mod tests {
         let s = open_stream(Arc::new(FakeFetcher::new(wav)), 2.0);
         s.wait_buffered(1.0, Duration::from_secs(5)).unwrap();
         let (mut e, h) = Engine::new(SR);
-        h.load_stream(DeckId::A, stream_meta(2.0), s.buffer.clone());
+        h.load_stream(
+            DeckId::A,
+            stream_meta(2.0),
+            s.buffer.clone(),
+            [None; NUM_HOT_CUES],
+        );
         play(&h, DeckId::A);
         render(&mut e, SR as usize / 2); // 0.5 s
         let before = e.snapshot().decks[0].position_s;
