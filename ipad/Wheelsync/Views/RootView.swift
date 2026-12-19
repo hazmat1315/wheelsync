@@ -49,23 +49,33 @@ struct SurfaceView: View {
 
     private func content(_ size: CGSize) -> some View {
         let layout = SurfaceLayout(
-            size: size, isBrowsing: showsLibrary, showsBanner: !link.isLive)
+            size: size, isBrowsing: showsLibrary, showsBanner: !link.canControl)
         return VStack(spacing: SurfaceLayout.spacing) {
             TopBar(showsLibrary: $showsLibrary, zoomSeconds: $zoomSeconds)
                 .frame(height: SurfaceLayout.topBarHeight)
             if !link.isLive {
                 ReconnectBanner()
+            } else if link.isViewer {
+                ViewerBanner()
             }
             browser(layout)
             SurfaceControls(
                 isLandscape: size.width > size.height, isCompact: layout.isCompact
             )
             .frame(maxHeight: .infinity)
-            .disabled(!link.isLive)
-            .opacity(link.isLive ? 1 : 0.45)
+            .disabled(!link.canControl)
+            .opacity(controlsOpacity)
         }
         .padding(SurfaceLayout.padding)
         .animation(.easeOut(duration: 0.25), value: showsLibrary)
+    }
+
+    /// A viewer's decks are dimmed less than stale ones: they are live and worth watching.
+    private var controlsOpacity: Double {
+        if link.canControl {
+            return 1
+        }
+        return link.isLive ? 0.7 : 0.45
     }
 
     /// The waveforms, and the library sheet that slides up over them.
@@ -227,6 +237,40 @@ struct ReconnectBanner: View {
             return "Connection lost. The desktop keeps playing. Reconnecting in \(seconds) s."
         }
         return "Reconnecting. The desktop keeps playing."
+    }
+}
+
+/// Says that this iPad only watches, and offers to change that.
+struct ViewerBanner: View {
+    @EnvironmentObject private var link: LinkController
+
+    private var text: String {
+        if case .viewer(let controller) = link.controlRole, let name = controller {
+            return "Viewing only. \(name) is in control."
+        }
+        return "Viewing only. No iPad is in control."
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye.fill")
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+            Spacer()
+            Button("Take control") {
+                link.takeControl()
+            }
+            .font(.system(size: 14, weight: .bold))
+            .accessibilityHint("The other iPad becomes a viewer. The music keeps playing.")
+        }
+        .foregroundStyle(Color.black)
+        .tint(Color.black)
+        .padding(.horizontal, 14)
+        .frame(height: SurfaceLayout.bannerHeight)
+        .background(Theme.accent(.a))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 

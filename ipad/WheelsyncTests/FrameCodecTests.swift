@@ -38,6 +38,7 @@ struct FrameCodecTests {
         messages += HotCueAction.allCases.map { LinkMessage.hotCue(.b, index: 3, $0) }
         messages += LoopAction.allCases.map { LinkMessage.loop(.b, $0, beats: 8) }
         messages += SyncAction.allCases.map { LinkMessage.sync(.b, $0) }
+        messages += ControlRole.allCases.map { LinkMessage.controlRole($0, controller: "") }
         messages += GoodbyeReason.allCases.map { LinkMessage.goodbye(reason: $0, message: "x") }
         for kind in FXKind.allCases {
             for action in FXAction.allCases {
@@ -86,9 +87,11 @@ struct FrameCodecTests {
         for frame in GoldenFrames.all {
             let bytes = try #require(Hex.bytes(frame.hex))
             var required = bytes.count
+            // Fields that were appended later may be missing: `request_id`, and `accept_codecs`.
             if case .cueStreamRequest = frame.message {
-                // `accept_codecs` was appended later and may be missing.
-                required -= 1
+                required -= 5
+            } else if case .cueStreamConfig = frame.message {
+                required -= 4
             }
             for length in 0..<required {
                 #expect(throws: CodecError.truncated) {
@@ -98,13 +101,21 @@ struct FrameCodecTests {
         }
     }
 
-    @Test func cueRequestsFromBeforeAcceptCodecsStillDecode() throws {
+    @Test func cueMessagesWithoutTheAppendedFieldsStillDecode() throws {
         var expected = CueStreamRequest.opus
+        expected.requestID = 7
         let bytes = try FrameCodec.encode(.cueStreamRequest(expected), seq: 4)
         // The example in PROTOCOL.md §14.
-        #expect(Hex.string([UInt8](bytes)) == "0004000004000000010280bb000002800002")
+        #expect(Hex.string([UInt8](bytes)) == "0004000004000000010280bb00000280000207000000")
+        expected.requestID = 0
+        #expect(try FrameCodec.decode(bytes.dropLast(4)).message == .cueStreamRequest(expected))
         expected.acceptCodecs = 0
-        #expect(try FrameCodec.decode(bytes.dropLast()).message == .cueStreamRequest(expected))
+        #expect(try FrameCodec.decode(bytes.dropLast(5)).message == .cueStreamRequest(expected))
+
+        var config = GoldenFrames.cueConfig
+        let answer = try FrameCodec.encode(.cueStreamConfig(config), seq: 5)
+        config.requestID = 0
+        #expect(try FrameCodec.decode(answer.dropLast(4)).message == .cueStreamConfig(config))
     }
 
     @Test func ignoresTrailingBytesAndHeaderFlags() throws {

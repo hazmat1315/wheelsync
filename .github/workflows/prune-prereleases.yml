@@ -1,0 +1,49 @@
+name: Prune prereleases
+
+# Every push publishes prereleases. Once a day this keeps the newest few of each kind and deletes the
+# rest with their assets and tags (a tag only repeats the commit hash). Only prereleases tagged ipa-*
+# or desktop-* are ever deleted.
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only list what would be deleted
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Delete old prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEEP: 5
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.prerelease and (.draft | not)) | [.published_at, .tag_name] | @tsv' \
+            | sort -r > prereleases.tsv
+          for kind in ipa desktop; do
+            awk -F '\t' -v prefix="$kind-" -v keep="$KEEP" \
+              'index($2, prefix) == 1 && ++n > keep { print $2 }' prereleases.tsv > old.txt
+            echo "$kind: $(wc -l < old.txt) to delete"
+            while read -r tag; do
+              echo "  $tag"
+              if [ "$DRY_RUN" != true ]; then
+                gh release delete "$tag" --yes --cleanup-tag < /dev/null
+              fi
+            done < old.txt
+          done

@@ -61,6 +61,12 @@ enum FrameCodec {
             w.u8(reason.rawValue)
             w.str(text)
             return .goodbye
+        case .controlRole(let role, let controller):
+            w.u8(role.rawValue)
+            w.str(controller)
+            return .controlRole
+        case .takeControl:
+            return .takeControl
         case .ping(let clientTimeUs):
             w.u64(clientTimeUs)
             return .ping
@@ -318,6 +324,7 @@ enum FrameCodec {
             w.u8(request.channels)
             w.u16(request.bitrateKbps)
             w.u8(request.acceptCodecs)
+            w.u32(request.requestID)
             return .cueStreamRequest
         case .cueStreamConfig(let config):
             w.bool(config.accepted)
@@ -330,6 +337,7 @@ enum FrameCodec {
             try w.count16(config.codecConfig.count, "codec_config")
             w.raw(config.codecConfig)
             w.str(config.reason)
+            w.u32(config.requestID)
             return .cueStreamConfig
         case .cueAudio(let audio):
             w.u32(audio.streamID)
@@ -381,6 +389,11 @@ enum FrameCodec {
         case .goodbye:
             let reason = try r.wireEnum(GoodbyeReason.self, "reason")
             return .goodbye(reason: reason, message: try r.str())
+        case .controlRole:
+            let role = try r.wireEnum(ControlRole.self, "role")
+            return .controlRole(role, controller: try r.str())
+        case .takeControl:
+            return .takeControl
         case .ping:
             return .ping(clientTimeUs: try r.u64())
         case .pong:
@@ -626,10 +639,11 @@ enum FrameCodec {
             let channels = try r.u8()
             let bitrate = try r.u16()
             let acceptCodecs = try r.remaining > 0 ? r.u8() : 0
+            let requestID = try r.remaining > 0 ? r.u32() : 0
             return .cueStreamRequest(
                 CueStreamRequest(
                     enable: enable, codec: codec, sampleRate: sampleRate, channels: channels,
-                    bitrateKbps: bitrate, acceptCodecs: acceptCodecs))
+                    bitrateKbps: bitrate, acceptCodecs: acceptCodecs, requestID: requestID))
         case .cueStreamConfig:
             let accepted = try r.bool()
             let streamID = try r.u32()
@@ -641,11 +655,12 @@ enum FrameCodec {
             let configCount = Int(try r.u16())
             let codecConfig = Array(try r.take(configCount))
             let reason = try r.str()
+            let requestID = try r.remaining > 0 ? r.u32() : 0
             return .cueStreamConfig(
                 CueStreamConfig(
                     accepted: accepted, streamID: streamID, codec: codec, sampleRate: sampleRate,
                     channels: channels, bitrateKbps: bitrate, framesPerPacket: framesPerPacket,
-                    codecConfig: codecConfig, reason: reason))
+                    codecConfig: codecConfig, reason: reason, requestID: requestID))
         case .cueAudio:
             let streamID = try r.u32()
             let seq = try r.u32()

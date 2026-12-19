@@ -138,6 +138,12 @@ struct CueCodec: RawRepresentable, Hashable {
     }
 }
 
+/// What this client may do (§5.4).
+enum ControlRole: UInt8, CaseIterable {
+    case viewer = 0
+    case active = 1
+}
+
 enum NoticeLevel: UInt8, CaseIterable {
     case info = 0
     case warning = 1
@@ -159,6 +165,7 @@ enum LinkErrorCode: UInt16, CaseIterable {
     case downloadFailed = 12
     case unsupported = 13
     case internalError = 14
+    case notActive = 15
 }
 
 /// Camelot key. Wire index = `(number − 1) × 2 + (B ? 1 : 0)`; anything ≥ 24 is unknown.
@@ -331,6 +338,8 @@ struct CueStreamRequest: Equatable {
     var bitrateKbps: UInt16
     /// Other codecs this app can play: bit n = codec n. 0 when the sender predates the field.
     var acceptCodecs: UInt8 = 0
+    /// Comes back in the answer. 0 when the sender predates the field.
+    var requestID: UInt32 = 0
 
     /// Opus, or PCM if the desktop can't encode it.
     static let opus = CueStreamRequest(
@@ -355,6 +364,8 @@ struct CueStreamConfig: Equatable {
     var framesPerPacket: UInt16
     var codecConfig: [UInt8]
     var reason: String
+    /// The request this answers, or whose stream has ended. 0 when the desktop predates the field.
+    var requestID: UInt32 = 0
 }
 
 struct CueAudio: Equatable {

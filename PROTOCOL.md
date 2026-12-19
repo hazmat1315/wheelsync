@@ -17,6 +17,7 @@ Wheelsync Link connects a **controller** (the iPad app) to the **desktop app**, 
                          ◀──────────────────────────── HelloAck {Accepted | PinRequired}
  [PairPin ────────────────────────────────────────────▶ (PIN shown on desktop)
                          ◀──────────────────────────── PairResult {token}]  (first time only)
+                         ◀──────────────────────────── ControlRole {Active | Viewer}
                          ◀──────────────────────────── DeckState×2, MixerState, TrackInfo×2 (initial)
  Ping (1 Hz) ─────────────────────────────────────────▶
                          ◀──────────────────────────── Pong
@@ -25,7 +26,7 @@ Wheelsync Link connects a **controller** (the iPad app) to the **desktop app**, 
 ```
 
 * Scope: the same Wi-Fi LAN only. There is no relay and no internet connectivity.
-* One controller connection per device. Several devices may connect at once. In this version all of them control the same engine and the last write wins. The planned rule is one active controller with the others read-only; it needs protocol additions that are not specified yet.
+* One controller connection per device. Several devices may connect at once. One of them is the **active controller**; the others are read-only **viewers** until they take control (§5.4). The desktop's own window can always control the engine as well.
 
 ---
 
@@ -111,6 +112,8 @@ Direction: **C→S** client to server, **S→C** server to client.
 | `0x0003` | PairPin | C→S | 5.2 |
 | `0x0004` | PairResult | S→C | 5.2 |
 | `0x0005` | Goodbye | both | 5.3 |
+| `0x0006` | ControlRole | S→C | 5.4 |
+| `0x0007` | TakeControl | C→S | 5.4 |
 | `0x0010` | Ping | C→S | 6.2 |
 | `0x0011` | Pong | S→C | 6.2 |
 | `0x0100` | Transport | C→S | 7.1 |
@@ -221,6 +224,31 @@ The sender closes the socket after Goodbye.
 * **Replaced** (`2`): the same `client_id` connected again, for example after a network change, so the older session is closed. Don't auto-reconnect when you receive this. It means *you* already have a newer connection.
 * **ServerShutdown** (`1`): reconnect with backoff (1 s, 2 s, 4 s … max 10 s). Rediscover through mDNS in case the address changed.
 
+### 5.4 Active controller and viewers
+
+At most one paired device is the **active controller**. Every other paired device is a **viewer**: it gets the same state and may browse, but it can't change anything.
+
+**ControlRole `0x0006`** (S→C)
+
+| Type | Field | Notes |
+|---|---|---|
+| `u8` | `role` | `0` = **Viewer**, `1` = **Active** |
+| `str` | `controller` | `device_name` of the device in control (your own if you are Active). Empty if no connected device is in control. |
+
+The server sends it when the session becomes live, before the state snapshot (§9), again whenever either field changes, and in answer to every TakeControl.
+
+**TakeControl `0x0007`** (C→S): no payload. The sender becomes the active controller at once, without asking the device that had control. That device becomes a viewer. Both get a ControlRole. A device that is already Active stays Active. Send this only when the user explicitly asks for it.
+
+**Who is in control**
+* A device becomes Active when its session becomes live and no other paired device is connected, or when it sends TakeControl.
+* The role belongs to the device (`client_id`), not to the connection. If the active controller drops out, nobody else is promoted: the viewers get a ControlRole with an empty `controller`, and any of them may take control. If nobody has when the device returns, it is Active again.
+
+**What a viewer may not do:** send the controls of §7, LoadTrack (§8.3) or YouTubeDownload (§8.5). The server ignores them and replies `Error(NotActive, ref_seq)`. Everything else works: library queries, playlists, YouTube search, waveforms, the cue stream and Ping.
+
+**Handover:** the server releases whatever the previous controller was still holding, as if it had sent `JogTouch(false)` and `CueUp` for each deck it was touching. Playback and all other settings carry on unchanged. A LoadTrack or download that was accepted before the handover still completes. Controls that cross with a handover get `Error(NotActive)`, so a client should not show that error for fire-and-forget controls.
+
+**Compatibility:** desktops that predate roles never send ControlRole and let every device control the engine, so a client should assume it may control until told otherwise. Clients that predate roles ignore ControlRole, and see `Error(NotActive)` while they are viewers.
+
 ---
 
 ## 6. Liveness and status
@@ -263,6 +291,9 @@ After pairing, the server checks the engine every **33 ms (30 Hz)** and sends on
 | 12 | DownloadFailed | yt-dlp search or download failed |
 | 13 | Unsupported | Feature unavailable, e.g. yt-dlp not installed on the desktop |
 | 14 | Internal | Unexpected server error (e.g. a database error) |
+| 15 | NotActive | A viewer sent something only the active controller may send (§5.4) |
+
+More codes may be added. Treat an unknown code as a generic error.
 
 Errors never close the session by themselves, except during handshake and pairing as described above.
 
@@ -271,6 +302,8 @@ Errors never close the session by themselves, except during handshake and pairin
 ---
 
 ## 7. Controls (C→S)
+
+Only the active controller may send these (§5.4).
 
 Controls are **fire-and-forget**: there is no per-message ack. The result shows up in the state messages (§9). Every control is applied at the start of the next audio block. If the engine queue is full, the server replies `Error(Busy)`.
 
@@ -391,6 +424,8 @@ Every word in `query` must prefix-match the title or artist. Matching ignores ca
 **PlaylistTracksRequest `0x0204`**: `u32 request_id`, `u64 playlist_id`, `u32 offset`, `u16 limit`. The reply is a **LibraryResults** with the same `request_id`, in playlist order. A playlist may contain the same track more than once.
 
 ### 8.3 LoadTrack `0x0210`
+Active controller only (§5.4).
+
 `deck`, `u64 track_id`. The server decodes the track, which takes about 0.2–2 s, then loads it. BPM, beat grid and key are analysed in the background after import, stored and reused. If that hasn't happened yet, loading does it and takes a little longer. The deck stops, its cue point and loops reset, and the track's stored hot cues are restored (they are already in the first `DeckState` with the new `track_id`).
 * Success: `DeckState` with the new `track_id`, then `TrackInfo`.
 * Failure: `Error(TrackNotFound | LoadFailed | Busy, ref_seq)`.
@@ -401,6 +436,8 @@ Every word in `query` must prefix-match the title or artist. Matching ignores ca
 Errors: `Error(Unsupported)` if yt-dlp is missing on the desktop, `Error(DownloadFailed)` otherwise. A search takes 1–5 s, so show a spinner.
 
 ### 8.5 YouTubeDownload `0x0222` → DownloadProgress `0x0223`
+Active controller only (§5.4).
+
 **YouTubeDownload**: `u32 request_id`, `str url`. Accepts watch, youtu.be, shorts, embed and music URLs, or a bare 11-character video id.
 **DownloadProgress**: `u32 request_id`, `u8 state`, `f32 percent` (0…100), `track_id` (set when Done), `str message`.
 
@@ -420,13 +457,13 @@ If the video is already in the library, the server skips the download and replie
 
 ## 9. State (S→C)
 
-After the session becomes live, the server sends an initial snapshot: `DeckState` A and B, `DeckPosition` A and B, `MixerState`, `Meters`, and `TrackInfo` A and B (`TrackInfo` may arrive a little later). After that it only sends what changed, at up to 30 Hz:
+After the session becomes live, the server sends `ControlRole` (§5.4) and then an initial snapshot: `DeckState` A and B, `DeckPosition` A and B, `MixerState`, `Meters`, and `TrackInfo` A and B (`TrackInfo` may arrive a little later). After that it only sends what changed, at up to 30 Hz:
 
 | Message | Sent when |
 |---|---|
 | DeckState | Any deck field other than position changes |
 | DeckPosition | Play state or position changes (so ~30 Hz while playing) |
-| MixerState | Any mixer value changes, from any controller or the desktop UI |
+| MixerState | Any mixer value changes, from the active controller or the desktop UI |
 | TrackInfo | The loaded track changes |
 | Meters | Levels change |
 
@@ -523,6 +560,7 @@ Opus is the compressed codec. PCM is the baseline and fallback: every server tha
 | `u8` | `channels` | `1` = mono downmix, anything else = stereo |
 | `u16` | `bitrate_kbps` | Target for compressed codecs, clamped to the codec's range. `0` = the server's default (Opus: 128). Ignored for PCM. |
 | `u8` | `accept_codecs` | Codecs the client can also play: bit *n* set = codec *n* (so `0x02` = PCM). **Appended field; default `0`** (only `codec`) if the client doesn't send it. |
+| `u32` | `request_id` | Chosen by the client, different for each request and not 0. Comes back in the CueStreamConfig. **Appended field; default `0`.** |
 
 The server uses `codec` if it can, otherwise a codec from `accept_codecs`, otherwise it declines. It **never** answers `accepted = true` with a codec the client did not name. A request while a stream is running replaces that stream (new `stream_id`).
 
@@ -545,8 +583,11 @@ Desktops released before Opus was assigned answer `codec = 2` with `Error(Malfor
 | `u16` | `frames_per_packet` | Sample frames per CueAudio: 480 for PCM, see §10.3 for Opus |
 | `u16` + n bytes | `codec_config` | See §10.1 |
 | `str` | `reason` | Why there is no stream, if `accepted` is false |
+| `u32` | `request_id` | The `request_id` of the CueStreamRequest this belongs to. **Appended field; default `0`.** |
 
-The server sends it in reply to every CueStreamRequest, always before the first CueAudio of the stream. The reply to `enable = false` has `accepted = false`. The server may also send `accepted = false` on its own later, which means the running stream has ended.
+The server sends it in reply to every CueStreamRequest, in the order of the requests, and always before the first CueAudio of the stream. The reply to `enable = false` has `accepted = false`. The server may also send `accepted = false` on its own later, which means the running stream has ended. It then carries the `request_id` that started the stream.
+
+**Matching answers to requests:** a client that switches the stream off and on again quickly has two requests under way, and the first answer (`accepted = false`) belongs to "off". Ignore every CueStreamConfig whose `request_id` isn't that of your latest request. Desktops that predate the field send none (decoded as `0`); they do answer in order, so count the unanswered requests and act only on the answer to the last one.
 
 **CueAudio `0x0402`** (S→C)
 
@@ -647,10 +688,14 @@ These byte strings are asserted by `wheelsync-core` tests.
   `02 01 | 00 00 | 02 00 00 00 | 00 | 01 | 00 00 00 BF`
 * PairPin `"123456"`, `seq = 3`:
   `03 00 | 00 00 | 03 00 00 00 | 06 00 | 31 32 33 34 35 36`
-* CueStreamRequest for Opus, 48 kHz stereo, 128 kbps, PCM also accepted, `seq = 4`:
-  `00 04 | 00 00 | 04 00 00 00 | 01 | 02 | 80 BB 00 00 | 02 | 80 00 | 02`
-* CueStreamConfig accepting it as stream 1 with 480-frame packets, `seq = 5`:
-  `01 04 | 00 00 | 05 00 00 00 | 01 | 01 00 00 00 | 02 | 80 BB 00 00 | 02 | 80 00 | E0 01 | 13 00 | <19-byte OpusHead from §10.3> | 00 00`
+* ControlRole: you are a viewer, `"iPad"` is in control, `seq = 6`:
+  `06 00 | 00 00 | 06 00 00 00 | 00 | 04 00 | 69 50 61 64`
+* TakeControl, `seq = 7`:
+  `07 00 | 00 00 | 07 00 00 00`
+* CueStreamRequest for Opus, 48 kHz stereo, 128 kbps, PCM also accepted, `request_id = 7`, `seq = 4`:
+  `00 04 | 00 00 | 04 00 00 00 | 01 | 02 | 80 BB 00 00 | 02 | 80 00 | 02 | 07 00 00 00`
+* CueStreamConfig accepting that request as stream 1 with 480-frame packets, `seq = 5`:
+  `01 04 | 00 00 | 05 00 00 00 | 01 | 01 00 00 00 | 02 | 80 BB 00 00 | 02 | 80 00 | E0 01 | 13 00 | <19-byte OpusHead from §10.3> | 00 00 | 07 00 00 00`
 
 ## 15. Minimal client checklist
 
@@ -660,5 +705,5 @@ These byte strings are asserted by `wheelsync-core` tests.
 4. If PinRequired, show the PIN pad and send `PairPin`. On success, save the token.
 5. Start the 1 Hz Ping and track the clock offset.
 6. Render the state from DeckState, DeckPosition, MixerState, TrackInfo and Meters. Request the overview waveform when TrackInfo arrives.
-7. Send controls immediately, with local echo (§13.1).
+7. Send controls immediately, with local echo (§13.1). While ControlRole says Viewer, disable them and offer "Take control" (§5.4).
 8. On Goodbye or socket loss: reconnect with backoff, unless the reason is Replaced.

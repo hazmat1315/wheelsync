@@ -45,6 +45,10 @@ Loading onto a playing deck needs a second tap on the same button within 4 secon
 
 New tracks first appear without a BPM and key, because the desktop analyses them in the background. While the library is open and shows such tracks, the app fetches their page again after 2 seconds, then less often (up to every 10 seconds) while nothing changes, and fills the values in where the rows are.
 
+## One iPad in control
+
+With several iPads on one desktop, only one works the decks. The others show a "Viewing only" banner that names it, their decks and mixer are switched off, and they can't load or download tracks. They can still browse the library. **Take control** in the banner makes this iPad the active one straight away and turns the other into a viewer; the music keeps playing. An iPad that loses control also stops its headphone stream. `ControlRoleState` holds the role, and `LinkController.send` drops anything a viewer may not send, so a view that forgets to disable itself does no harm.
+
 ## Device name
 
 The desktop lists this iPad as `<name> (<model>, iOS <version>) #<id>`, and the connection screen shows the same text. Set the name in the field on that screen. It is kept in UserDefaults and used from the next connection on; pairings are not affected. If the field is empty, the name is the one iOS reports, which is usually just "iPad" because iOS only reveals the real device name to apps with a special entitlement. The id is the start of the per-install client id.

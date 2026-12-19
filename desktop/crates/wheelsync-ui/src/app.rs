@@ -293,19 +293,17 @@ impl WheelsyncApp {
                         "Link: ws://{addr}  mDNS {}",
                         if st.mdns_active { "on" } else { "off" }
                     ));
-                    let paired: Vec<_> = st
-                        .clients
-                        .iter()
-                        .filter(|c| c.paired)
-                        .map(|c| c.device_name.as_str())
-                        .collect();
-                    let label = if paired.is_empty() {
-                        RichText::new("no controller").color(Color32::GRAY)
-                    } else {
-                        RichText::new(format!("● {}", paired.join(", ")))
-                            .color(Color32::LIGHT_GREEN)
+                    let label = match st.active_device() {
+                        Some(name) => RichText::new(format!("● {name} in control"))
+                            .color(Color32::LIGHT_GREEN),
+                        None => RichText::new("no iPad in control").color(Color32::GRAY),
                     };
                     ui.label(label);
+                    let viewers = st.viewers();
+                    if !viewers.is_empty() {
+                        let text = format!("viewing: {}", viewers.join(", "));
+                        ui.label(RichText::new(text).color(Color32::GRAY));
+                    }
                     if let Some(pin) = st.pin_to_display {
                         ui.separator();
                         ui.label(

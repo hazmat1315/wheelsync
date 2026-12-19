@@ -45,13 +45,13 @@ The desktop always produces the audio. The iPad is a remote control and a headph
 | `wheelsync-core` | Deck/mixer state model, `ControlEvent`, BPM and Camelot key types, and the hand-written binary codec for every Link message. Round-trip, truncation-fuzz and golden-byte tests. |
 | `wheelsync-audio` | `decode` (symphonia → stereo f32), `deck` (sample-accurate playhead, CDJ cue, loops, hot cues, scratch/bend jog, sync), `dsp` (RBJ biquads, isolator-style EQ, one-knob filter, crossfader curves, smoothing, soft clip), `fx` (tempo-synced echo, Freeverb-style reverb, LFO filter sweep), `analysis` (onset-autocorrelation BPM, comb-filter phase, 3-band waveforms), `key` (chroma + key-profile key detection), `engine` (mixer, cue bus, lock-free command queue, snapshot), `output` (in-memory sink, paced null output, cpal). |
 | `wheelsync-library` | SQLite schema with versioned migrations (tracks with beat grid and key, hot cues, playlists, FTS5 index kept in sync by triggers), CRUD and search, the `YouTubeBackend` trait, the `YtDlp` subprocess backend (search, metadata, download with progress, M4A extraction), and import with artist/title cleanup and de-duplication. |
-| `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), 30 Hz state diffing, the headphone cue stream (Opus or PCM), mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track`, `HotCueSaver` and `AnalysisQueue` (background BPM, beat grid and key analysis of imports) services. |
+| `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), the active controller and viewer roles, 30 Hz state diffing, the headphone cue stream (Opus or PCM), mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track`, `HotCueSaver` and `AnalysisQueue` (background BPM, beat grid and key analysis of imports) services. |
 | `wheelsync-ui` | egui shell: library list and search, YouTube search and download with progress, two deck panels (overview waveform, transport, pitch, hot cues, loops, FX), mixer, and Link status with the pairing PIN. |
 | `wheelsync` | Binary: CLI, data directory, audio device selection with null fallback, Link server, UI or `--headless`. |
 
 ## Install
 
-Every change to the desktop app is built automatically, so you don't need to compile anything. Open the **[Releases page](https://github.com/hazmat1315/wheelsync/releases)**, find the newest release called **"Wheelsync desktop …"**, and download the file for your computer from its **Assets** list. (Releases called "Wheelsync IPA …" are the iPad app.)
+Every change to the desktop app is built automatically, so you don't need to compile anything. Open the **[Releases page](https://github.com/hazmat1315/wheelsync/releases)**, find the newest release called **"Wheelsync desktop …"**, and download the file for your computer from its **Assets** list. (Releases called "Wheelsync IPA …" are the iPad app.) The newest five of each are kept; older ones are deleted once a day.
 
 | Computer | File |
 |---|---|
@@ -65,17 +65,16 @@ Searching and downloading from YouTube also needs `yt-dlp` and `ffmpeg`. The ins
 
 1. Double-click `Wheelsync-macos.zip` if your browser hasn't already unzipped it. You get an app called **Wheelsync**.
 2. Drag **Wheelsync** into your **Applications** folder.
-3. The app isn't signed with an Apple developer certificate, so macOS blocks it the first time. It may say that Wheelsync "is damaged" or "can't be opened". The download is fine. To allow it:
-   1. Open the **Terminal** app (press Cmd-Space, type `Terminal`, press Return).
-   2. Copy this line, paste it into the Terminal window and press Return. It prints nothing when it works.
-
-      ```sh
-      xattr -dr com.apple.quarantine /Applications/Wheelsync.app
-      ```
-   3. Open Wheelsync from Applications as usual.
+3. The app isn't signed with a paid Apple developer certificate, so macOS blocks it the first time. To allow it:
+   * **macOS 14 or older:** right-click (or Control-click) the app, choose **Open**, then click **Open** again.
+   * **macOS 15 or newer:** Apple removed that shortcut. Open the app once and dismiss the message. Then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
 4. If macOS asks whether Wheelsync may find devices on your local network, click **Allow**. The iPad can't connect without it.
 
-Without Terminal, you can try right-clicking the app and choosing **Open**. On macOS 15 and newer, try to open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. If macOS says the app "is damaged", only the Terminal line works.
+If macOS still refuses, or says the app "is damaged" (as it did with versions before this one), open the **Terminal** app, paste this line and press Return. It prints nothing when it works.
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Wheelsync.app
+```
 
 Repeat step 3 each time you install a new version.
 
@@ -85,7 +84,7 @@ Repeat step 3 each time you install a new version.
 2. Double-click **Wheelsync.exe**. If a blue "Windows protected your PC" box appears, click **More info**, then **Run anyway**.
 3. If Windows Firewall asks, allow access on **private networks** so the iPad can connect.
 
-A black console window opens next to the app. Leave it open: closing it also closes Wheelsync.
+There is no console window. If something goes wrong, the log of the last run is in `%APPDATA%\Wheelsync\Wheelsync\data\wheelsync.log`. When you start `Wheelsync.exe` with options such as `--headless` from a terminal, it prints there as usual, but the prompt comes back straight away. Ctrl-C still stops it, and `start /wait Wheelsync.exe --headless` waits for it.
 
 ### Linux
 
@@ -158,7 +157,8 @@ The tests cover:
 * FX impulse responses, BPM and phase detection on synthetic click tracks, key detection on synthetic chord progressions, WAV and AAC/M4A decoding.
 * Codec round-trips, golden bytes, and truncation/garbage handling.
 * Library CRUD, schema migration, hot cue and beat grid storage, background analysis of imports, FTS search, playlists, the fake yt-dlp backend, and a scripted stand-in yt-dlp binary.
-* Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM and Opus cue streams, stored hot cues, reconnect and replace.
+* Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM and Opus cue streams, stored hot cues, reconnect and replace, one active controller with read-only viewers.
+* The real binary in `--headless` mode: the Link line on stdout, a connection, and a clean stop on Ctrl-C.
 
 ## Design notes
 
@@ -178,20 +178,19 @@ The tests cover:
 ## Roadmap
 
 1. **iPad app** (SwiftUI) implementing PROTOCOL.md: first version done, see `ipad/`.
-2. **One active controller**: other paired iPads become read-only. Needs a protocol addition and a way to hand over control.
-3. **Key-lock / time-stretch** with Signalsmith Stretch (replace the resampler in `Deck::read_frame`).
-4. Beat-grid editing and user BPM/key corrections (the library already stores both).
-5. Better analysis: spectral-flux onsets, octave-error handling, and variable-tempo grids.
-6. Library: drag-and-drop or folder import, tags and metadata editing, crate management in the UI.
-7. Desktop UX: scrolling zoomed waveforms, keyboard and MIDI mapping, recording the master to file.
-8. **TLS on the link**, with the certificate pinned at pairing.
-9. Packaging: signed and notarised macOS `.app`, Windows installer, Linux AppImage or Flatpak. CI already publishes unsigned builds for all three (see [Install](#install)).
+2. **Key-lock / time-stretch** with Signalsmith Stretch (replace the resampler in `Deck::read_frame`).
+3. Beat-grid editing and user BPM/key corrections (the library already stores both).
+4. Better analysis: spectral-flux onsets, octave-error handling, and variable-tempo grids.
+5. Library: drag-and-drop or folder import, tags and metadata editing, crate management in the UI.
+6. Desktop UX: scrolling zoomed waveforms, keyboard and MIDI mapping, recording the master to file.
+7. **TLS on the link**, with the certificate pinned at pairing.
+8. Packaging: signed and notarised macOS `.app`, Windows installer, Linux AppImage or Flatpak. CI already publishes builds without a developer certificate for all three (see [Install](#install)).
 
 ## Settled decisions
 
 1. **Download format:** downloads stay M4A/AAC for v1. Keeping YouTube's original Opus streams, with an Opus decoder on the desktop, can come later if wanted.
 2. **Link encryption:** the link stays `ws://` with PIN pairing for v1. TLS with a certificate pinned at pairing is a later milestone.
-3. **Multiple iPads:** one active controller, the others read-only. This is not built yet: today every paired iPad can control the engine and the last write wins.
+3. **Multiple iPads:** one active controller, the others read-only. The first iPad to connect is in control, and any other can take over with its **Take control** button. The role stays with an iPad that drops out until another one takes it. The desktop window shows who is in control, and can always control the decks itself.
 4. **Key-lock:** Signalsmith Stretch (MIT), when key-lock is built.
 
 ## License

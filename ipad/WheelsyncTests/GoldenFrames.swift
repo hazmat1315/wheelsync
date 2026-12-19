@@ -55,7 +55,8 @@ enum GoldenFrames {
 
     static let cueConfig = CueStreamConfig(
         accepted: false, streamID: 0, codec: .opus, sampleRate: 48_000, channels: 2,
-        bitrateKbps: 128, framesPerPacket: 480, codecConfig: opusHead, reason: "not yet")
+        bitrateKbps: 128, framesPerPacket: 480, codecConfig: opusHead, reason: "not yet",
+        requestID: 12)
 
     /// The example in PROTOCOL.md §10.3.
     static let opusHead: [UInt8] = [
@@ -202,11 +203,11 @@ enum GoldenFrames {
             .waveformData(waveform),
             "110300002c0000000a0000002a000000000000000044ac000000020000030000000000000003000000ff0102030000000009080706")
         add(
-            .cueStreamRequest(CueStreamRequest(enable: true, codec: .opus, sampleRate: 48_000, channels: 2, bitrateKbps: 128, acceptCodecs: 2)),
-            "000400002d000000010280bb000002800002")
+            .cueStreamRequest(CueStreamRequest(enable: true, codec: .opus, sampleRate: 48_000, channels: 2, bitrateKbps: 128, acceptCodecs: 2, requestID: 12)),
+            "000400002d000000010280bb0000028000020c000000")
         add(
             .cueStreamConfig(cueConfig),
-            "010400002e00000000000000000280bb0000028000e00113004f707573486561640102380180bb000000000007006e6f7420796574")
+            "010400002e00000000000000000280bb0000028000e00113004f707573486561640102380180bb000000000007006e6f74207965740c000000")
         add(
             .cueAudio(CueAudio(streamID: 1, seq: 2, ptsSamples: 3, payload: [1, 2, 3, 4, 5])),
             "020400002f00000001000000020000000300000000000000050000000102030405")
@@ -216,6 +217,12 @@ enum GoldenFrames {
         add(
             .notice(level: .warning, message: "low disk"),
             "010f0000310000000108006c6f77206469736b")
+        add(
+            .controlRole(.viewer, controller: "Henry's iPad"),
+            "0600000032000000000c0048656e727927732069506164")
+        add(
+            .takeControl,
+            "0700000033000000")
         return frames
     }
 }

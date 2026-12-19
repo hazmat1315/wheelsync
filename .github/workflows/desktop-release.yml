@@ -133,6 +133,11 @@ jobs:
           fi
 
           plutil -lint "$app/Contents/Info.plist"
+
+          # Ad-hoc signature over the finished bundle. Without it macOS calls a downloaded app
+          # "damaged" and offers no way to open it. Nothing in the bundle may change after this.
+          codesign --force --deep -s - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
           "$app/Contents/MacOS/wheelsync" --version
           ditto -c -k --keepParent "$app" "dist/$ASSET"
 
@@ -163,7 +168,24 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp "desktop/target/$TARGET/release/wheelsync.exe" dist/Wheelsync.exe
-          dist/Wheelsync.exe --version
+
+          # 2 = GUI subsystem: opening the app doesn't open a console window.
+          pe=$(od -An -tu4 -j60 -N4 dist/Wheelsync.exe)
+          subsystem=$(od -An -tu2 -j$((pe + 92)) -N2 dist/Wheelsync.exe)
+          [ "$((subsystem))" -eq 2 ] || { echo "::error::PE subsystem is $subsystem"; exit 1; }
+
+          # The command line has to work all the same.
+          dist/Wheelsync.exe --version | grep '^wheelsync '
+          dist/Wheelsync.exe --headless --no-audio --no-mdns --bind 127.0.0.1 --port 0 \
+            --data-dir "$RUNNER_TEMP/wheelsync" > headless.log 2>&1 &
+          for _ in $(seq 1 30); do
+            if grep -q '^WHEELSYNC_LINK ws://' headless.log; then break; fi
+            sleep 1
+          done
+          cat headless.log
+          grep -q '^WHEELSYNC_LINK ws://' headless.log
+          kill $!
+
           (cd dist && 7z a -tzip "$ASSET" Wheelsync.exe)
 
       - uses: actions/upload-artifact@v4
@@ -202,7 +224,7 @@ jobs:
             --prerelease \
             --target "$GITHUB_SHA" \
             --title "Wheelsync desktop ${GITHUB_SHA::7}" \
-            --notes "Automated desktop build for macOS (Apple silicon), Linux (x86_64) and Windows (x64). The apps are not signed: see [Install](https://github.com/$GH_REPO#install) for how to open them the first time." \
+            --notes "Automated desktop build for macOS (Apple silicon), Linux (x86_64) and Windows (x64). The apps are not signed with a developer certificate: see [Install](https://github.com/$GH_REPO#install) for how to open them the first time." \
             assets/Wheelsync-macos.zip \
             assets/Wheelsync-linux.tar.gz \
             assets/Wheelsync-windows.zip

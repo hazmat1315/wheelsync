@@ -16,6 +16,8 @@ final class LinkController: ObservableObject {
     /// True once a session has been live: the decks stay on screen through reconnects.
     @Published private(set) var showsSurface = false
     @Published private(set) var roundTripMs: Int?
+    /// Whether this iPad is in control or only watching.
+    @Published private(set) var controlRole = ControlRoleState.unannounced
 
     @Published private(set) var decks: [DeckState] = DeckID.allCases.map { DeckState(deck: $0) }
     @Published private(set) var mixer = MixerState()
@@ -65,7 +67,7 @@ final class LinkController: ObservableObject {
         case download(requestID: UInt32)
         case load(DeckID)
         case waveform
-        case cueStream
+        case cueStream(requestID: UInt32)
     }
 
     private static let libraryTimeout = 10.0
@@ -104,6 +106,7 @@ final class LinkController: ObservableObject {
     private var cueReceiver: CueStreamReceiver?
     /// What the running or requested headphone stream was asked for with.
     private var cueRequest = CueCodecTable.request
+    private var cueAnswers = CueRequestTracker()
 
     init(
         store: any PairingStore,
@@ -153,6 +156,15 @@ final class LinkController: ObservableObject {
 
     var isLive: Bool {
         return phase == .live
+    }
+
+    /// The decks, the mixer and loading work: we are connected and not just watching.
+    var canControl: Bool {
+        return isLive && controlRole.canControl
+    }
+
+    var isViewer: Bool {
+        return isLive && !controlRole.canControl
     }
 
     // MARK: - Lifecycle
@@ -391,11 +403,11 @@ final class LinkController: ObservableObject {
         return seq
     }
 
-    /// Sends a command if the session is live. Nothing is queued while disconnected: replaying old
-    /// gestures after a reconnect would be worse than losing them.
+    /// Sends a command if the session is live and our role allows it. Nothing is queued while
+    /// disconnected: replaying old gestures after a reconnect would be worse than losing them.
     @discardableResult
     private func send(_ message: LinkMessage) -> UInt32? {
-        guard session.phase == .live else {
+        guard session.phase == .live, controlRole.canControl || !message.needsControl else {
             return nil
         }
         return transmit(message)
@@ -436,6 +448,9 @@ final class LinkController: ObservableObject {
     private func lostLive() {
         echo.reset()
         pending.removeAll()
+        cueAnswers.reset()
+        // Until the desktop says otherwise after the reconnect.
+        controlRole = .unannounced
         loading = [:]
         replaceRequest = nil
         roundTripMs = nil
@@ -540,6 +555,8 @@ final class LinkController: ObservableObject {
             }
         case .trackInfo(let deck, let track, _):
             applyTrackInfo(deck, track)
+        case .controlRole(let role, let controller):
+            applyRole(ControlRoleState(role: role, controller: controller))
         case .meters(let meters):
             let time = now
             deckMeters[0].update(meters.deckA, now: time)
@@ -581,6 +598,43 @@ final class LinkController: ObservableObject {
             showToast(text, level == .warning)
         default:
             break
+        }
+    }
+
+    // MARK: - Who is in control
+
+    /// Takes over from whichever iPad is in control. The desktop answers with our new role.
+    func takeControl() {
+        guard isViewer else {
+            return
+        }
+        send(.takeControl)
+    }
+
+    private func applyRole(_ role: ControlRoleState) {
+        let hadControl = controlRole.canControl
+        if controlRole != role {
+            controlRole = role
+        }
+        if hadControl && !role.canControl {
+            lostControl()
+        }
+    }
+
+    /// Another iPad took over, perhaps with our fingers still on the controls. The desktop has
+    /// already let go of everything we held.
+    private func lostControl() {
+        echo.reset()
+        replaceRequest = nil
+        for deck in platterHeld {
+            platterReleased(deck)
+        }
+        cueHeld = []
+        platterHeldOnServer = []
+        cueHeldOnServer = []
+        if cueMonitor == .requesting || cueMonitor == .playing {
+            // Its button is out of reach for a viewer.
+            toggleCueMonitor()
         }
     }
 
@@ -658,6 +712,9 @@ final class LinkController: ObservableObject {
     private func applyError(code: UInt16, refSeq: UInt32, text: String) {
         let request = pending.removeValue(forKey: refSeq)
         switch request {
+        case .none where code == LinkErrorCode.notActive.rawValue:
+            // A control that crossed with a handover. The viewing banner explains it.
+            break
         case .library(let requestID):
             if library.requestID == requestID {
                 library.requestID = nil
@@ -676,7 +733,10 @@ final class LinkController: ObservableObject {
         case .waveform:
             // Usually "track no longer loaded". The planner asks again if it still matters.
             break
-        case .cueStream:
+        case .cueStream(let requestID):
+            guard cueAnswers.isCurrent(requestID) else {
+                break
+            }
             // Desktops from before Opus call the request malformed (§10.2).
             if cueMonitor == .requesting && !retryCueStreamAsPCM() {
                 cueMonitor = .unavailable(text)
@@ -696,7 +756,7 @@ final class LinkController: ObservableObject {
     }
 
     func beginEdit(_ id: ControlID) {
-        guard isLive else {
+        guard canControl else {
             return
         }
         echo.begin(id, value: value(id))
@@ -704,7 +764,7 @@ final class LinkController: ObservableObject {
 
     func edit(_ id: ControlID, _ newValue: Float) {
         let clamped = id.clamp(newValue)
-        guard isLive, clamped != value(id) else {
+        guard canControl, clamped != value(id) else {
             return
         }
         echo.change(id, value: clamped, now: now)
@@ -749,6 +809,9 @@ final class LinkController: ObservableObject {
     }
 
     func cuePressed(_ deck: DeckID) {
+        guard controlRole.canControl else {
+            return
+        }
         cueHeld.insert(deck)
         sendCue(deck, down: true)
     }
@@ -811,6 +874,9 @@ final class LinkController: ObservableObject {
     // MARK: - Jog wheel
 
     func platterGrabbed(_ deck: DeckID) {
+        guard controlRole.canControl else {
+            return
+        }
         let time = now
         let playhead = playheads[deck.index].position(at: time)
         platterHeld.insert(deck)
@@ -820,7 +886,9 @@ final class LinkController: ObservableObject {
     }
 
     func platterReleased(_ deck: DeckID) {
-        platterHeld.remove(deck)
+        guard platterHeld.remove(deck) != nil else {
+            return
+        }
         playheads[deck.index].isHeld = decks[deck.index].jogTouched
         platters[deck.index].release(playhead: playheads[deck.index].position(at: now))
         sendPlatter(deck, touched: false)
@@ -839,6 +907,9 @@ final class LinkController: ObservableObject {
 
     /// One display frame of accumulated jog movement.
     func jogMoved(_ deck: DeckID, _ delta: JogTracker.Delta) {
+        guard controlRole.canControl else {
+            return
+        }
         let index = deck.index
         if delta.mode == .scratch {
             platters[index].rotate(byRevs: delta.revs)
@@ -954,11 +1025,11 @@ final class LinkController: ObservableObject {
 
     /// A playing deck is protected: loading would stop it dead. `load` asks for a second tap there.
     func canLoad(_ deck: DeckID) -> Bool {
-        return isLive && !decks[deck.index].playing
+        return canControl && !decks[deck.index].playing
     }
 
     func load(_ track: TrackSummary, on deck: DeckID) {
-        guard isLive else {
+        guard canControl else {
             return
         }
         guard canLoad(deck) || isConfirmingReplace(track, on: deck) else {
@@ -1006,6 +1077,9 @@ final class LinkController: ObservableObject {
     }
 
     func retryDownload(_ item: DownloadItem) {
+        guard canControl else {
+            return
+        }
         downloads.removeAll { $0.id == item.id }
         download(url: item.url, title: item.title)
     }
@@ -1032,7 +1106,7 @@ final class LinkController: ObservableObject {
         case .off:
             requestCueStream(CueCodecTable.request)
         case .requesting, .playing:
-            send(.cueStreamRequest(.stop))
+            sendCueRequest(.stop)
             stopCueOutput()
             cueMonitor = .off
         case .unavailable:
@@ -1040,9 +1114,22 @@ final class LinkController: ObservableObject {
         }
     }
 
+    /// Numbers the request, so that its answer can be told from those to earlier ones.
+    @discardableResult
+    private func sendCueRequest(_ request: CueStreamRequest) -> Bool {
+        var numbered = request
+        numbered.requestID = nextRequestID()
+        let expected = PendingRequest.cueStream(requestID: numbered.requestID)
+        guard send(.cueStreamRequest(numbered), expecting: expected) else {
+            return false
+        }
+        cueAnswers.sent(numbered.requestID)
+        return true
+    }
+
     @discardableResult
     private func requestCueStream(_ request: CueStreamRequest) -> Bool {
-        guard send(.cueStreamRequest(request), expecting: .cueStream) else {
+        guard sendCueRequest(request) else {
             return false
         }
         cueRequest = request
@@ -1064,13 +1151,16 @@ final class LinkController: ObservableObject {
         if retryCueStreamAsPCM() {
             return
         }
-        send(.cueStreamRequest(.stop))
+        sendCueRequest(.stop)
         stopCueOutput()
         cueMonitor = .unavailable("This iPad can't play the stream the desktop offered.")
     }
 
     private func applyCueConfig(_ config: CueStreamConfig) {
-        // Replies to a stop request arrive after we've already switched off.
+        guard cueAnswers.isCurrent(config.requestID) else {
+            return
+        }
+        // The reply to a stop request arrives after we've already switched off.
         guard cueMonitor == .requesting || cueMonitor == .playing else {
             return
         }

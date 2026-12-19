@@ -573,6 +573,7 @@ async fn full_session_controls_the_engine() {
             channels: 2,
             bitrate_kbps: 128,
             accept_codecs: 0,
+            request_id: 0,
         };
         send(&mut c, 16, request).await;
         until(&mut c, |m| {
@@ -894,6 +895,7 @@ async fn request_cue(
         channels,
         bitrate_kbps: 1536,
         accept_codecs,
+        request_id: 0,
     };
     send(c, seq, request).await;
     until(c, |m| match m {
@@ -1023,6 +1025,7 @@ async fn pcm_cue_stream_carries_the_cued_deck() {
         channels: 2,
         bitrate_kbps: 0,
         accept_codecs: 0,
+        request_id: 0,
     };
     send(&mut c, 23, stop).await;
     until(&mut c, |m| {
@@ -1211,5 +1214,232 @@ async fn downloads_are_analysed_in_the_background() {
     })
     .await;
     assert_eq!(listed, Some(bpm));
+    h.server.shutdown().await;
+}
+
+/// Wait for the next ControlRole.
+async fn role(c: &mut Client) -> (ControlRole, String) {
+    until(c, |m| match m {
+        Message::ControlRole { role, controller } => Some((*role, controller.clone())),
+        _ => None,
+    })
+    .await
+}
+
+/// Wait for the error that answers frame `seq`.
+async fn refusal(c: &mut Client, seq: u32) -> ErrorCode {
+    until(c, |m| match m {
+        Message::Error { code, ref_seq, .. } if *ref_seq == seq => Some(*code),
+        _ => None,
+    })
+    .await
+}
+
+/// Pair a device called `name`.
+async fn pair_named(h: &Harness, client_id: u8, name: &str) -> (Client, String) {
+    let mut c = connect(h).await;
+    send(&mut c, 1, named_hello(client_id, name, "")).await;
+    send(&mut c, 2, Message::PairPin { pin: PIN.into() }).await;
+    let token = until(&mut c, |m| match m {
+        Message::PairResult { token, .. } => Some(token.clone()),
+        _ => None,
+    })
+    .await;
+    (c, token)
+}
+
+fn named_hello(client_id: u8, name: &str, token: &str) -> Message {
+    let mut m = hello(client_id, token);
+    if let Message::Hello(h) = &mut m {
+        h.device_name = name.into();
+    }
+    m
+}
+
+/// Returns once the engine has applied every control sent before.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_active_controller_changes_anything() {
+    use ControlRole::{Active, Viewer};
+    let h = start().await;
+    let status = h.server.status_handle();
+
+    // The first iPad gets control, the second one is told that it is watching.
+    let (mut a, token_a) = pair_named(&h, 1, "A").await;
+    assert_eq!(role(&mut a).await, (Active, "A".into()));
+    let (mut b, _) = pair_named(&h, 2, "B").await;
+    assert_eq!(role(&mut b).await, (Viewer, "A".into()));
+    assert_eq!(status.status().active_device(), Some("A"));
+    assert_eq!(status.status().viewers(), ["B"]);
+
+    load(&mut a, 10, DeckId::A, h.track_id).await;
+    control(&mut a, 11, ControlEvent::Crossfader { position: -0.5 }).await;
+    settle().await;
+    let before = h.engine.snapshot();
+    assert_eq!(before.mixer.crossfader, -0.5);
+
+    // Every kind of change is refused and leaves the engine and the library alone.
+    let deck = DeckId::A;
+    let changes = [
+        Message::Control(ControlEvent::Crossfader { position: 1.0 }),
+        Message::Control(ControlEvent::Transport {
+            deck,
+            action: TransportAction::Play,
+        }),
+        Message::Control(ControlEvent::JogTouch {
+            deck,
+            touched: true,
+        }),
+        Message::Control(ControlEvent::HotCue {
+            deck,
+            index: 0,
+            action: HotCueAction::Set,
+        }),
+        Message::Control(ControlEvent::HeadphoneCue {
+            deck,
+            enabled: true,
+        }),
+        Message::LoadTrack {
+            deck: DeckId::B,
+            track_id: h.chord_id,
+        },
+        Message::YouTubeDownload {
+            request_id: 1,
+            url: watch_url("aaaaaaaaaaa"),
+        },
+    ];
+    for (i, m) in changes.into_iter().enumerate() {
+        let seq = 20 + i as u32;
+        send(&mut b, seq, m).await;
+        assert_eq!(refusal(&mut b, seq).await, ErrorCode::NotActive);
+    }
+    settle().await;
+    let after = h.engine.snapshot();
+    assert_eq!(after.decks, before.decks);
+    assert_eq!(after.mixer, before.mixer);
+    assert_eq!(h.library.lock().unwrap().search("", 0, 10).unwrap().1, 2);
+
+    // Watching includes browsing, waveforms and live state.
+    let query = Message::LibraryQuery {
+        request_id: 5,
+        query: String::new(),
+        offset: 0,
+        limit: 0,
+    };
+    send(&mut b, 30, query).await;
+    until(&mut b, |m| {
+        matches!(m, Message::LibraryResults { total: 2, .. }).then_some(())
+    })
+    .await;
+    control(&mut a, 12, ControlEvent::Crossfader { position: 0.25 }).await;
+    until(&mut b, |m| {
+        matches!(m, Message::MixerState(s) if s.crossfader == 0.25).then_some(())
+    })
+    .await;
+
+    // A is holding a record when B takes over: the record must not stay stuck.
+    let grab = ControlEvent::JogTouch {
+        deck,
+        touched: true,
+    };
+    control(&mut a, 13, grab).await;
+    settle().await;
+    assert!(h.engine.snapshot().decks[0].jog_touched);
+    send(&mut b, 31, Message::TakeControl).await;
+    assert_eq!(role(&mut b).await, (Active, "B".into()));
+    assert_eq!(role(&mut a).await, (Viewer, "B".into()));
+    assert_eq!(status.status().active_device(), Some("B"));
+    assert_eq!(status.status().viewers(), ["A"]);
+    settle().await;
+    assert!(!h.engine.snapshot().decks[0].jog_touched);
+
+    control(&mut b, 32, ControlEvent::Crossfader { position: 1.0 }).await;
+    control(&mut a, 14, ControlEvent::Crossfader { position: -1.0 }).await;
+    assert_eq!(refusal(&mut a, 14).await, ErrorCode::NotActive);
+    settle().await;
+    assert_eq!(h.engine.snapshot().mixer.crossfader, 1.0);
+
+    // Taking control twice is harmless, and answered.
+    send(&mut b, 33, Message::TakeControl).await;
+    assert_eq!(role(&mut b).await, (Active, "B".into()));
+
+    // A reconnecting viewer stays a viewer.
+    drop(a);
+    let mut a = connect(&h).await;
+    send(&mut a, 1, named_hello(1, "A", &token_a)).await;
+    assert_eq!(role(&mut a).await, (Viewer, "B".into()));
+    h.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_is_kept_for_a_device_that_drops_out() {
+    use ControlRole::{Active, Viewer};
+    let h = start().await;
+    let (mut a, token_a) = pair_named(&h, 1, "A").await;
+    assert_eq!(role(&mut a).await, (Active, "A".into()));
+    let (mut b, token_b) = pair_named(&h, 2, "B").await;
+    assert_eq!(role(&mut b).await, (Viewer, "A".into()));
+
+    // A goes: B is told that nobody is in control, but doesn't get it unasked.
+    drop(a);
+    assert_eq!(role(&mut b).await, (Viewer, String::new()));
+    control(&mut b, 10, ControlEvent::Crossfader { position: 1.0 }).await;
+    assert_eq!(refusal(&mut b, 10).await, ErrorCode::NotActive);
+
+    let mut a = connect(&h).await;
+    send(&mut a, 1, named_hello(1, "A", &token_a)).await;
+    assert_eq!(role(&mut a).await, (Active, "A".into()));
+    assert_eq!(role(&mut b).await, (Viewer, "A".into()));
+
+    // A device that has the desktop to itself gets control.
+    drop(a);
+    assert_eq!(role(&mut b).await, (Viewer, String::new()));
+    drop(b);
+    while !h.server.status_handle().status().clients.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut b = connect(&h).await;
+    send(&mut b, 1, named_hello(2, "B", &token_b)).await;
+    assert_eq!(role(&mut b).await, (Active, "B".into()));
+
+    // An unpaired device can't take it.
+    let mut c = connect(&h).await;
+    send(&mut c, 1, hello(3, "")).await;
+    send(&mut c, 2, Message::TakeControl).await;
+    assert_eq!(refusal(&mut c, 2).await, ErrorCode::NotPaired);
+    assert_eq!(h.server.status_handle().status().active_device(), Some("B"));
+    h.server.shutdown().await;
+}
+
+/// Switching the headphone stream on, off and on again quickly: each answer names its request,
+/// so "off" can't be mistaken for the desktop turning "on" down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cue_stream_answers_name_their_request() {
+    let h = start().await;
+    let (mut c, _) = pair(&h, 1).await;
+    for (request_id, enable) in [(7, true), (8, false), (9, true)] {
+        let request = Message::CueStreamRequest {
+            enable,
+            codec: CueCodec::PcmS16,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: 0,
+            accept_codecs: 0,
+            request_id,
+        };
+        send(&mut c, request_id, request).await;
+    }
+    let mut answers = vec![];
+    until(&mut c, |m| {
+        if let Message::CueStreamConfig(cfg) = m {
+            answers.push((cfg.request_id, cfg.accepted));
+        }
+        (answers.len() == 3).then_some(())
+    })
+    .await;
+    assert_eq!(answers, [(7, true), (8, false), (9, true)]);
     h.server.shutdown().await;
 }

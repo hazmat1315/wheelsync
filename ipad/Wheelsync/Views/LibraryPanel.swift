@@ -300,6 +300,7 @@ private struct LoadButtons: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
+        .disabled(!link.canControl)
         .opacity(link.canLoad(deck) || confirming ? 1 : 0.35)
         .accessibilityLabel(
             confirming
@@ -413,6 +414,7 @@ private struct YouTubeRow: View {
                     .font(.system(size: 22))
                     .frame(width: 50, height: 40)
             }
+            .disabled(!link.canControl)
             .accessibilityLabel("Download")
         }
     }
@@ -460,7 +462,7 @@ private struct DownloadStatus: View {
                     Button("Retry") {
                         link.retryDownload(item)
                     }
-                    .disabled(!link.isLive)
+                    .disabled(!link.canControl)
                 }
             }
         }

@@ -26,3 +26,15 @@ clap.workspace = true
 # directories: per-OS data dir (~/Library/Application Support, %APPDATA%, XDG).
 directories.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+# Console attachment and the fatal error box (src/console.rs).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

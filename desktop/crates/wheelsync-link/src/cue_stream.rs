@@ -252,13 +252,16 @@ impl Packetizer {
 pub(crate) struct CueStream {
     tap: CueTap,
     packetizer: Packetizer,
+    /// The client's id for the request that started this stream.
+    request_id: u32,
 }
 
 impl CueStream {
-    pub fn new(stream_id: u32, tap: CueTap, encoder: Encoder) -> Self {
+    pub fn new(stream_id: u32, request_id: u32, tap: CueTap, encoder: Encoder) -> Self {
         CueStream {
             tap,
             packetizer: Packetizer::new(stream_id, encoder),
+            request_id,
         }
     }
 
@@ -274,6 +277,7 @@ impl CueStream {
             frames_per_packet: FRAMES_PER_PACKET as u16,
             codec_config: encoder.codec_config(),
             reason: String::new(),
+            request_id: self.request_id,
         }
     }
 

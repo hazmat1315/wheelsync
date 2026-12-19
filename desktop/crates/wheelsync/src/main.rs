@@ -6,6 +6,11 @@
 //! wheelsync --headless --no-audio --no-mdns --port 0   # CI / test box
 //! ```
 
+// Release builds for Windows open no console window. See `console` for what that costs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod console;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -164,13 +169,35 @@ fn import_files(lib: &Library, files: &[PathBuf]) {
     }
 }
 
+/// Log to stdout, or to `wheelsync.log` (last run only) when there is no terminal.
+fn init_logging(has_terminal: bool, data_dir: &Path) -> Result<()> {
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "info,wgpu=warn,winit=warn".into()),
+    );
+    if has_terminal {
+        log.init();
+    } else {
+        let path = data_dir.join("wheelsync.log");
+        let file =
+            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        log.with_ansi(false).with_writer(Mutex::new(file)).init();
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,wgpu=warn,winit=warn".into()),
-        )
-        .init();
+    let has_terminal = console::attach();
+    let result = run(has_terminal);
+    if let Err(e) = &result
+        && !has_terminal
+    {
+        console::show_error(&format!("Wheelsync has to close.\n\n{e:#}"));
+    }
+    result
+}
+
+fn run(has_terminal: bool) -> Result<()> {
     let args = Args::parse();
 
     let data_dir = match &args.data_dir {
@@ -181,6 +208,7 @@ fn main() -> Result<()> {
             .to_path_buf(),
     };
     std::fs::create_dir_all(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
+    init_logging(has_terminal, &data_dir)?;
     let music_dir = args
         .music_dir
         .clone()

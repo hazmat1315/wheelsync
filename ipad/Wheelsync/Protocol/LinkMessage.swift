@@ -8,6 +8,8 @@ enum LinkMessage: Equatable {
     case pairPin(String)
     case pairResult(success: Bool, token: String, attemptsRemaining: UInt8)
     case goodbye(reason: GoodbyeReason, message: String)
+    case controlRole(ControlRole, controller: String)
+    case takeControl
     case ping(clientTimeUs: UInt64)
     case pong(clientTimeUs: UInt64, serverTimeUs: UInt64)
     // Deck controls
@@ -67,6 +69,8 @@ enum MessageType: UInt16, CaseIterable {
     case pairPin = 0x0003
     case pairResult = 0x0004
     case goodbye = 0x0005
+    case controlRole = 0x0006
+    case takeControl = 0x0007
     case ping = 0x0010
     case pong = 0x0011
     case transport = 0x0100

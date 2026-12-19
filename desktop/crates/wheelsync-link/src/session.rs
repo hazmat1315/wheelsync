@@ -1,5 +1,6 @@
 //! One controller connection: handshake → (pairing) → command loop with periodic state push.
 
+use crate::control::Refused;
 use crate::cue_stream::{self, CueStream, Encoder};
 use crate::pairing::PinOutcome;
 use crate::{ClientInfo, ServerShared, services};
@@ -40,6 +41,8 @@ struct Session {
     client_id: [u8; 16],
     paired: bool,
     out_tx: mpsc::Sender<Message>,
+    /// The ControlRole message this client saw last.
+    last_role: Option<Message>,
     last_deck: [Option<DeckState>; NUM_DECKS],
     last_pos: [Option<(bool, f64)>; NUM_DECKS],
     last_track: [Option<Option<u64>>; NUM_DECKS],
@@ -82,20 +85,15 @@ impl Session {
         let _ = self.sink.close().await;
     }
 
-    fn set_paired(&mut self, paired: bool) {
-        self.paired = paired;
-        if let Some(c) = self
-            .sh
-            .status
-            .lock()
-            .unwrap()
-            .clients
-            .iter_mut()
-            .find(|c| c.session_id == self.session_id)
-        {
-            c.paired = paired;
-        }
+    fn set_paired(&mut self) {
+        self.paired = true;
+        self.sh.session_paired(self.session_id, self.client_id);
         self.sh.refresh_pin_display();
+    }
+
+    async fn not_active(&mut self, seq: u32) -> Flow {
+        let text = "this device is only viewing; take control first";
+        flow(self.error(ErrorCode::NotActive, seq, text).await)
     }
 }
 
@@ -140,6 +138,7 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
         client_id: [0; 16],
         paired: false,
         out_tx,
+        last_role: None,
         last_deck: [None; NUM_DECKS],
         last_pos: [None; NUM_DECKS],
         last_track: [None; NUM_DECKS],
@@ -213,9 +212,11 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
     }
     sh.status.lock().unwrap().clients.push(ClientInfo {
         session_id,
+        client_id: hello.client_id,
         device_name: hello.device_name.clone(),
         addr,
         paired: false,
+        active: false,
     });
     tracing::info!(
         "{addr}: '{}' connected (session {session_id}, protocol v{version})",
@@ -233,7 +234,11 @@ pub(crate) async fn run(stream: TcpStream, addr: SocketAddr, sh: Arc<ServerShare
         HelloStatus::PinRequired
     };
     let ok = s.send(hello_ack(&sh, version, status, session_id)).await;
-    s.set_paired(token_ok);
+    if token_ok {
+        s.set_paired();
+    } else {
+        sh.refresh_pin_display();
+    }
 
     // ---- Main loop -------------------------------------------------------------------
     let mut tick =
@@ -358,12 +363,23 @@ impl Session {
                 self.error(ErrorCode::NotPaired, seq, "pair with the PIN first")
                     .await,
             ),
-            Message::Control(ev) => {
-                if self.sh.ctx.engine.control(ev) {
-                    Flow::Continue
-                } else {
+            Message::TakeControl => {
+                self.sh.take_control(self.client_id);
+                // Always answered, even if the role is the same as before.
+                self.last_role = None;
+                Flow::Continue
+            }
+            Message::Control(ev) => match self.sh.apply_control(self.client_id, ev) {
+                Ok(()) => Flow::Continue,
+                Err(Refused::NotActive) => self.not_active(seq).await,
+                Err(Refused::QueueFull) => {
                     flow(self.error(ErrorCode::Busy, seq, "engine queue full").await)
                 }
+            },
+            Message::LoadTrack { .. } | Message::YouTubeDownload { .. }
+                if !self.sh.is_active(self.client_id) =>
+            {
+                self.not_active(seq).await
             }
             Message::LoadTrack { deck, track_id } => {
                 let (engine, library, tx) = (
@@ -545,6 +561,7 @@ impl Session {
                 channels,
                 bitrate_kbps,
                 accept_codecs,
+                request_id,
             } => {
                 // Any request replaces the stream that was running.
                 self.cue = None;
@@ -567,7 +584,7 @@ impl Session {
                 let config = match started {
                     Ok((tap, encoder)) => {
                         self.last_stream_id += 1;
-                        let stream = CueStream::new(self.last_stream_id, tap, encoder);
+                        let stream = CueStream::new(self.last_stream_id, request_id, tap, encoder);
                         let config = stream.config();
                         self.cue = Some(stream);
                         config
@@ -582,6 +599,7 @@ impl Session {
                         frames_per_packet: 0,
                         codec_config: vec![],
                         reason,
+                        request_id,
                     },
                 };
                 let ok = self.send(Message::CueStreamConfig(config)).await;
@@ -641,7 +659,7 @@ impl Session {
                         attempts_remaining: crate::pairing::MAX_PIN_ATTEMPTS,
                     })
                     .await;
-                self.set_paired(true);
+                self.set_paired();
                 flow(ok)
             }
             PinOutcome::Rejected { attempts_remaining } => {
@@ -772,6 +790,14 @@ impl Session {
 
     /// Diff the engine snapshot against what this client last saw and send changes.
     async fn push_state(&mut self) -> bool {
+        // First, so that a client knows its role before it shows any state.
+        let role = self.sh.role_message(self.session_id);
+        if self.last_role.as_ref() != Some(&role) {
+            self.last_role = Some(role.clone());
+            if !self.send(role).await {
+                return false;
+            }
+        }
         let snap: EngineSnapshot = self.sh.ctx.engine.snapshot();
         let now_us = self.sh.server_time_us();
         for d in DeckId::ALL {

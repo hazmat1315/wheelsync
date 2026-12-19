@@ -524,15 +524,225 @@ struct LinkControllerTests {
         #expect(requests.first?.trackID == 5)
     }
 
+    // MARK: Who is in control
+
+    private func goViewing(_ rig: Rig, controller: String = "Booth") {
+        rig.goLive()
+        rig.transport.serverSends(.controlRole(.viewer, controller: controller))
+        rig.transport.clearSent()
+    }
+
+    @Test func viewersCannotChangeAnything() {
+        let rig = Rig()
+        goViewing(rig)
+        rig.loadTrack(5, on: .a)
+        rig.transport.clearSent()
+        #expect(rig.link.controlRole == .viewer(controller: "Booth"))
+        #expect(rig.link.isViewer)
+        #expect(rig.link.isLive)
+        #expect(!rig.link.canControl)
+
+        let link = rig.link
+        link.beginEdit(.crossfader)
+        link.edit(.crossfader, 1)
+        link.endEdit(.crossfader)
+        link.toggleHeadphoneCue(.a)
+        link.setPitchRange(.a, 16)
+        link.setCrossfaderCurve(.sharp)
+        link.togglePlay(.a)
+        link.cuePressed(.a)
+        link.cueReleased(.a)
+        link.jumpToStart(.a)
+        link.seek(.a, to: 10)
+        link.hotCue(.a, 0, .set)
+        link.loop(.a, .autoBeat, beats: 4)
+        link.toggleSync(.a)
+        link.toggleFX(.a, .echo)
+        link.setFX(.a, .echo, amount: 1)
+        let input = JogInput(link: link, deck: .a)
+        input.began(id: 1, x: 50, y: 0, radius: 100)
+        input.moved(id: 1, x: 0, y: 50)
+        input.ended(id: 1)
+        link.load(page(2...2)[0], on: .b)
+        link.download(GoldenFrames.video)
+        #expect(rig.transport.messages.isEmpty)
+        #expect(link.value(.crossfader) == 0)
+        #expect(link.playheadPosition(.a) == 60)
+        #expect(link.loading.isEmpty)
+        #expect(link.downloads.isEmpty)
+    }
+
+    @Test func viewersStillBrowseAndSeeTheDecks() {
+        let rig = Rig()
+        goViewing(rig)
+        rig.link.searchLibrary("a")
+        #expect(requestID(rig) != nil)
+        rig.loadTrack(5, on: .a, playing: true)
+        #expect(rig.link.decks[0].playing)
+        var server = MixerState()
+        server.crossfader = -1
+        rig.transport.serverSends(.mixerState(server))
+        #expect(rig.link.value(.crossfader) == -1)
+    }
+
+    @Test func takingControlWaitsForTheDesktopsAnswer() {
+        let rig = Rig()
+        goViewing(rig)
+        rig.link.takeControl()
+        #expect(rig.transport.messages == [.takeControl])
+        #expect(!rig.link.canControl)
+        rig.transport.serverSends(.controlRole(.active, controller: "Test iPad"))
+        #expect(rig.link.controlRole == .active)
+        rig.link.togglePlay(.a)
+        #expect(rig.transport.messages.last == .transport(.a, .togglePlay))
+
+        // Nothing to take any more.
+        rig.transport.clearSent()
+        rig.link.takeControl()
+        #expect(rig.transport.messages.isEmpty)
+    }
+
+    @Test func losingControlLetsGoOfEverything() {
+        let rig = Rig()
+        rig.goLive()
+        rig.transport.serverSends(.controlRole(.active, controller: "Test iPad"))
+        rig.loadTrack(5, on: .a, playing: true)
+        rig.link.toggleCueMonitor()
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        rig.link.beginEdit(.crossfader)
+        rig.link.edit(.crossfader, 0.5)
+        let input = JogInput(link: rig.link, deck: .a)
+        input.began(id: 1, x: 50, y: 0, radius: 100)
+        rig.transport.clearSent()
+
+        rig.transport.serverSends(.controlRole(.viewer, controller: "Booth"))
+        #expect(rig.link.value(.crossfader) == 0)
+        #expect(!rig.link.platters[0].isHeld)
+        #expect(rig.link.cueMonitor == .off)
+        #expect(cueRequests(rig) == [.stop])
+
+        // The finger is still down, and the last movement crosses with the handover.
+        rig.transport.clearSent()
+        input.moved(id: 1, x: 0, y: 50)
+        input.ended(id: 1)
+        rig.link.edit(.crossfader, 0.6)
+        #expect(rig.transport.messages.isEmpty)
+        rig.transport.serverSends(.error(code: 15, refSeq: 99, message: "only viewing"))
+        #expect(rig.link.toasts.isEmpty)
+    }
+
+    @Test func theRoleIsAskedAfreshOnEveryConnection() {
+        let rig = Rig()
+        goViewing(rig, controller: "")
+        #expect(rig.link.controlRole == .viewer(controller: nil))
+        rig.transport.serverCloses()
+        #expect(!rig.link.isViewer)
+        #expect(!rig.link.canControl)
+        rig.advance(1)
+        rig.finishHandshake()
+        // A desktop from before roles never sends one: everybody may control.
+        #expect(rig.link.controlRole == .unannounced)
+        #expect(rig.link.canControl)
+    }
+
     // MARK: Headphone cue stream
+
+    /// As from a desktop that predates `request_id`.
+    private static var refusal: CueStreamConfig {
+        var config = GoldenFrames.cueConfig
+        config.requestID = 0
+        return config
+    }
+
+    /// The requests so far, without their numbers.
+    private func cueRequests(_ rig: Rig) -> [CueStreamRequest] {
+        return rig.transport.messages.compactMap { message in
+            guard case .cueStreamRequest(var request) = message else {
+                return nil
+            }
+            request.requestID = 0
+            return request
+        }
+    }
+
+    private func cueRequestIDs(_ rig: Rig) -> [UInt32] {
+        return rig.transport.messages.compactMap { message in
+            if case .cueStreamRequest(let request) = message {
+                return request.requestID
+            }
+            return nil
+        }
+    }
+
+    private static let pcmStream = CueStreamConfig(
+        accepted: true, streamID: 3, codec: .pcmS16, sampleRate: 48_000, channels: 2,
+        bitrateKbps: 1536, framesPerPacket: 2, codecConfig: [], reason: "")
+
+    /// Off and on again before the desktop has answered "off". That answer says `accepted = false`,
+    /// which used to be shown as "Not available".
+    @Test(arguments: [true, false])
+    func theAnswerToOffIsNotTakenForTheAnswerToOn(_ desktopNumbersAnswers: Bool) throws {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
+        #expect(rig.link.cueMonitor == .playing)
+        rig.link.toggleCueMonitor()
+        rig.link.toggleCueMonitor()
+        #expect(rig.link.cueMonitor == .requesting)
+
+        let ids = cueRequestIDs(rig)
+        #expect(ids.count == 3)
+        #expect(Set(ids).count == 3)
+        var stopped = Self.refusal
+        stopped.reason = "cue stream stopped"
+        var started = Self.pcmStream
+        started.streamID = 4
+        if desktopNumbersAnswers {
+            stopped.requestID = ids[1]
+            started.requestID = ids[2]
+        }
+        rig.transport.serverSends(.cueStreamConfig(stopped))
+        #expect(rig.link.cueMonitor == .requesting)
+        rig.transport.serverSends(.cueStreamConfig(started))
+        #expect(rig.link.cueMonitor == .playing)
+        #expect(rig.cueOutput.buffer != nil)
+    }
+
+    /// On, off, on: the desktop accepts the first "on", but that stream is already on its way out.
+    @Test func overtakenAnswersAreIgnoredWhateverTheySay() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        rig.link.toggleCueMonitor()
+        rig.link.toggleCueMonitor()
+        var first = Self.pcmStream
+        first.requestID = cueRequestIDs(rig)[0]
+        rig.transport.serverSends(.cueStreamConfig(first))
+        #expect(rig.link.cueMonitor == .requesting)
+        #expect(rig.cueOutput.buffer == nil)
+    }
+
+    @Test func aStreamTheDesktopEndsIsReported() {
+        let rig = Rig()
+        rig.goLive()
+        rig.link.toggleCueMonitor()
+        var config = Self.pcmStream
+        config.requestID = cueRequestIDs(rig)[0]
+        rig.transport.serverSends(.cueStreamConfig(config))
+        config.accepted = false
+        config.reason = "engine stopped"
+        rig.transport.serverSends(.cueStreamConfig(config))
+        #expect(rig.link.cueMonitor == .unavailable("engine stopped"))
+    }
 
     @Test func cueStreamAsksForOpusAndAcceptsARefusal() {
         let rig = Rig()
         rig.goLive()
         rig.link.toggleCueMonitor()
-        #expect(rig.transport.messages == [.cueStreamRequest(.opus)])
+        #expect(cueRequests(rig) == [.opus])
         // How a desktop turns a stream down.
-        rig.transport.serverSends(.cueStreamConfig(GoldenFrames.cueConfig))
+        rig.transport.serverSends(.cueStreamConfig(Self.refusal))
         #expect(rig.link.cueMonitor == .unavailable("not yet"))
         #expect(rig.cueOutput.buffer == nil)
     }
@@ -543,7 +753,7 @@ struct LinkControllerTests {
         rig.link.toggleCueMonitor()
         let seq = try #require(rig.transport.sent.last?.seq)
         rig.transport.serverSends(.error(code: 1, refSeq: seq, message: "invalid CueCodec"))
-        #expect(rig.transport.messages.last == .cueStreamRequest(.pcmFallback))
+        #expect(cueRequests(rig).last == .pcmFallback)
         #expect(rig.link.cueMonitor == .requesting)
         #expect(rig.link.toasts.isEmpty)
 
@@ -556,7 +766,7 @@ struct LinkControllerTests {
         let rig = Rig()
         rig.goLive()
         rig.link.toggleCueMonitor()
-        var config = GoldenFrames.cueConfig
+        var config = Self.refusal
         config.accepted = true
         config.streamID = 3
         rig.transport.serverSends(.cueStreamConfig(config))
@@ -565,7 +775,7 @@ struct LinkControllerTests {
             rig.transport.serverSends(
                 .cueAudio(CueAudio(streamID: 3, seq: UInt32(seq), ptsSamples: 0, payload: [])))
         }
-        #expect(rig.transport.messages.last == .cueStreamRequest(.pcmFallback))
+        #expect(cueRequests(rig).last == .pcmFallback)
         #expect(rig.link.cueMonitor == .requesting)
         #expect(rig.cueOutput.buffer == nil)
     }
@@ -574,13 +784,13 @@ struct LinkControllerTests {
         let rig = Rig()
         rig.goLive()
         rig.link.toggleCueMonitor()
-        var config = GoldenFrames.cueConfig
+        var config = Self.refusal
         config.accepted = true
         config.codec = CueCodec(rawValue: 200)
         rig.transport.serverSends(.cueStreamConfig(config))
-        #expect(rig.transport.messages.last == .cueStreamRequest(.pcmFallback))
+        #expect(cueRequests(rig).last == .pcmFallback)
         rig.transport.serverSends(.cueStreamConfig(config))
-        #expect(rig.transport.messages.last == .cueStreamRequest(.stop))
+        #expect(cueRequests(rig).last == .stop)
         #expect(
             rig.link.cueMonitor
                 == .unavailable("This iPad can't play the stream the desktop offered."))
@@ -590,17 +800,14 @@ struct LinkControllerTests {
         let rig = Rig()
         rig.goLive()
         rig.link.toggleCueMonitor()
-        let config = CueStreamConfig(
-            accepted: true, streamID: 3, codec: .pcmS16, sampleRate: 48_000, channels: 2,
-            bitrateKbps: 1536, framesPerPacket: 2, codecConfig: [], reason: "")
-        rig.transport.serverSends(.cueStreamConfig(config))
+        rig.transport.serverSends(.cueStreamConfig(Self.pcmStream))
         #expect(rig.link.cueMonitor == .playing)
         rig.transport.serverSends(
             .cueAudio(CueAudio(streamID: 3, seq: 0, ptsSamples: 0, payload: [0, 0, 0, 0])))
         #expect(rig.cueOutput.buffer?.queuedFrames == 1)
 
         rig.link.toggleCueMonitor()
-        #expect(rig.transport.messages.last == .cueStreamRequest(.stop))
+        #expect(cueRequests(rig).last == .stop)
         #expect(rig.link.cueMonitor == .off)
         #expect(rig.cueOutput.buffer == nil)
     }

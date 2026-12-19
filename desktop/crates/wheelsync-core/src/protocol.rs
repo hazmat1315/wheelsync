@@ -19,6 +19,8 @@ pub mod msg {
     pub const PAIR_PIN: u16 = 0x0003;
     pub const PAIR_RESULT: u16 = 0x0004;
     pub const GOODBYE: u16 = 0x0005;
+    pub const CONTROL_ROLE: u16 = 0x0006;
+    pub const TAKE_CONTROL: u16 = 0x0007;
     pub const PING: u16 = 0x0010;
     pub const PONG: u16 = 0x0011;
     // Controls (client -> server)
@@ -83,6 +85,16 @@ wire_enum!(
 );
 
 wire_enum!(
+    /// What a paired client may do (PROTOCOL.md §5.4).
+    ControlRole {
+        /// Watches and browses; its controls are refused with `NotActive`.
+        Viewer = 0,
+        /// Drives the engine.
+        Active = 1,
+    }
+);
+
+wire_enum!(
     WaveformKind {
         /// Whole track, ~2048 bins.
         Overview = 0,
@@ -134,6 +146,7 @@ pub enum ErrorCode {
     DownloadFailed = 12,
     Unsupported = 13,
     Internal = 14,
+    NotActive = 15,
 }
 
 impl ErrorCode {
@@ -154,6 +167,7 @@ impl ErrorCode {
             12 => DownloadFailed,
             13 => Unsupported,
             14 => Internal,
+            15 => NotActive,
             _ => return None,
         })
     }
@@ -211,6 +225,9 @@ pub struct CueStreamConfig {
     pub codec_config: Vec<u8>,
     /// Human-readable reason when `accepted == false`.
     pub reason: String,
+    /// `request_id` of the CueStreamRequest this answers, or whose stream has ended. Appended
+    /// field: 0 when the peer doesn't send it.
+    pub request_id: u32,
 }
 
 /// Every Link message.
@@ -230,6 +247,14 @@ pub enum Message {
         reason: GoodbyeReason,
         message: String,
     },
+    /// The client's role, sent when the session goes live and whenever it changes.
+    ControlRole {
+        role: ControlRole,
+        /// Name of the device in control; empty when none is connected.
+        controller: String,
+    },
+    /// Make the sender the active controller.
+    TakeControl,
     Ping {
         client_time_us: u64,
     },
@@ -333,6 +358,8 @@ pub enum Message {
         /// Other codecs the client can play, as [`CueCodec::accept_bit`]s. Appended after
         /// the first v1 release: 0 (only `codec`) when the peer doesn't send it.
         accept_codecs: u8,
+        /// Echoed in the CueStreamConfig. Appended field: 0 when the peer doesn't send it.
+        request_id: u32,
     },
     CueStreamConfig(CueStreamConfig),
     CueAudio {
@@ -644,6 +671,8 @@ impl Message {
             M::PairPin { .. } => msg::PAIR_PIN,
             M::PairResult { .. } => msg::PAIR_RESULT,
             M::Goodbye { .. } => msg::GOODBYE,
+            M::ControlRole { .. } => msg::CONTROL_ROLE,
+            M::TakeControl => msg::TAKE_CONTROL,
             M::Ping { .. } => msg::PING,
             M::Pong { .. } => msg::PONG,
             M::Control(c) => match c {
@@ -735,6 +764,11 @@ fn encode_payload(w: &mut W, m: &Message) -> Result<(), CodecError> {
             w.u8(*reason as u8);
             w.str(message);
         }
+        M::ControlRole { role, controller } => {
+            w.u8(*role as u8);
+            w.str(controller);
+        }
+        M::TakeControl => {}
         M::Ping { client_time_us } => w.u64(*client_time_us),
         M::Pong {
             client_time_us,
@@ -912,6 +946,7 @@ fn encode_payload(w: &mut W, m: &Message) -> Result<(), CodecError> {
             channels,
             bitrate_kbps,
             accept_codecs,
+            request_id,
         } => {
             w.bool(*enable);
             w.u8(*codec as u8);
@@ -919,6 +954,7 @@ fn encode_payload(w: &mut W, m: &Message) -> Result<(), CodecError> {
             w.u8(*channels);
             w.u16(*bitrate_kbps);
             w.u8(*accept_codecs);
+            w.u32(*request_id);
         }
         M::CueStreamConfig(c) => {
             w.bool(c.accepted);
@@ -931,6 +967,7 @@ fn encode_payload(w: &mut W, m: &Message) -> Result<(), CodecError> {
             w.u16(list_len(c.codec_config.len(), "codec_config")?);
             w.0.extend_from_slice(&c.codec_config);
             w.str(&c.reason);
+            w.u32(c.request_id);
         }
         M::CueAudio {
             stream_id,
@@ -1101,6 +1138,11 @@ fn decode_payload(ty: u16, r: &mut R) -> Result<Message, CodecError> {
             reason: e!(r, GoodbyeReason),
             message: r.str()?,
         },
+        msg::CONTROL_ROLE => M::ControlRole {
+            role: e!(r, ControlRole),
+            controller: r.str()?,
+        },
+        msg::TAKE_CONTROL => M::TakeControl,
         msg::PING => M::Ping {
             client_time_us: r.u64()?,
         },
@@ -1346,6 +1388,7 @@ fn decode_payload(ty: u16, r: &mut R) -> Result<Message, CodecError> {
             channels: r.u8()?,
             bitrate_kbps: r.u16()?,
             accept_codecs: if r.at_end() { 0 } else { r.u8()? },
+            request_id: if r.at_end() { 0 } else { r.u32()? },
         },
         msg::CUE_STREAM_CONFIG => M::CueStreamConfig(CueStreamConfig {
             accepted: r.bool()?,
@@ -1360,6 +1403,7 @@ fn decode_payload(ty: u16, r: &mut R) -> Result<Message, CodecError> {
                 r.take(n)?.to_vec()
             },
             reason: r.str()?,
+            request_id: if r.at_end() { 0 } else { r.u32()? },
         }),
         msg::CUE_AUDIO => M::CueAudio {
             stream_id: r.u32()?,
@@ -1655,6 +1699,7 @@ mod tests {
                 channels: 2,
                 bitrate_kbps: 128,
                 accept_codecs: CueCodec::PcmS16.accept_bit(),
+                request_id: 12,
             },
             Message::CueStreamConfig(CueStreamConfig {
                 accepted: false,
@@ -1666,6 +1711,7 @@ mod tests {
                 frames_per_packet: 480,
                 codec_config: b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0".to_vec(),
                 reason: "not yet".into(),
+                request_id: 12,
             }),
             Message::CueAudio {
                 stream_id: 1,
@@ -1682,6 +1728,11 @@ mod tests {
                 level: NoticeLevel::Warning,
                 message: "low disk".into(),
             },
+            Message::ControlRole {
+                role: ControlRole::Viewer,
+                controller: "Henry's iPad".into(),
+            },
+            Message::TakeControl,
         ]
     }
 
@@ -1720,9 +1771,12 @@ mod tests {
         for m in all_messages() {
             let bytes = encode(1, &m).unwrap();
             for cut in 0..bytes.len() {
-                // Optional appended field: the frame without it is valid (tested below).
-                if matches!(m, Message::CueStreamRequest { .. }) && cut == bytes.len() - 1 {
-                    continue;
+                // Appended fields: frames that end before them are valid (tested below).
+                let missing = bytes.len() - cut;
+                match m {
+                    Message::CueStreamRequest { .. } if missing == 4 || missing == 5 => continue,
+                    Message::CueStreamConfig(_) if missing == 4 => continue,
+                    _ => {}
                 }
                 // Everything else is mandatory, so any strict prefix must fail cleanly.
                 if let Ok(f) = decode(&bytes[..cut]) {
@@ -1817,23 +1871,26 @@ mod tests {
 
     #[test]
     fn golden_bytes_cue_stream_request() {
-        let opus = |accept_codecs| Message::CueStreamRequest {
+        let opus = |accept_codecs, request_id| Message::CueStreamRequest {
             enable: true,
             codec: CueCodec::Opus,
             sample_rate: 48_000,
             channels: 2,
             bitrate_kbps: 128,
             accept_codecs,
+            request_id,
         };
-        let b = encode(4, &opus(CueCodec::PcmS16.accept_bit())).unwrap();
+        let pcm = CueCodec::PcmS16.accept_bit();
+        let b = encode(4, &opus(pcm, 7)).unwrap();
         assert_eq!(
             b,
             vec![
-                0x00, 0x04, 0, 0, 4, 0, 0, 0, 1, 2, 0x80, 0xBB, 0, 0, 2, 0x80, 0, 0x02
+                0x00, 0x04, 0, 0, 4, 0, 0, 0, 1, 2, 0x80, 0xBB, 0, 0, 2, 0x80, 0, 0x02, 7, 0, 0, 0
             ]
         );
-        // Clients that predate `accept_codecs` send one byte less.
-        assert_eq!(decode(&b[..b.len() - 1]).unwrap().msg, opus(0));
+        // Clients that predate `request_id`, and those that predate `accept_codecs` as well.
+        assert_eq!(decode(&b[..b.len() - 4]).unwrap().msg, opus(pcm, 0));
+        assert_eq!(decode(&b[..b.len() - 5]).unwrap().msg, opus(0, 0));
         // Codec 0 is retired and unassigned numbers are unknown: both are malformed.
         for codec in [0, 3] {
             let mut bad = b.clone();
@@ -1857,15 +1914,32 @@ mod tests {
             frames_per_packet: 480,
             codec_config: head.clone(),
             reason: String::new(),
+            request_id: 7,
         });
         let mut want = vec![
             0x01, 0x04, 0, 0, 5, 0, 0, 0, 1, 1, 0, 0, 0, 2, 0x80, 0xBB, 0, 0, 2, 0x80, 0, 0xE0,
             0x01, 0x13, 0,
         ];
         want.extend_from_slice(&head);
-        want.extend_from_slice(&[0, 0]);
+        want.extend_from_slice(&[0, 0, 7, 0, 0, 0]);
         assert_eq!(encode(5, &cfg).unwrap(), want);
         assert_eq!(decode(&want).unwrap().msg, cfg);
+    }
+
+    #[test]
+    fn golden_bytes_control_role() {
+        let role = Message::ControlRole {
+            role: ControlRole::Viewer,
+            controller: "iPad".into(),
+        };
+        assert_eq!(
+            encode(6, &role).unwrap(),
+            [0x06, 0, 0, 0, 6, 0, 0, 0, 0, 4, 0, b'i', b'P', b'a', b'd']
+        );
+        assert_eq!(
+            encode(7, &Message::TakeControl).unwrap(),
+            [0x07, 0, 0, 0, 7, 0, 0, 0]
+        );
     }
 
     #[test]

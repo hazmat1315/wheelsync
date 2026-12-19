@@ -3621,6 +3621,7 @@ dependencies = [
  "anyhow",
  "clap",
  "directories",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3630,6 +3631,7 @@ dependencies = [
  "wheelsync-library",
  "wheelsync-link",
  "wheelsync-ui",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

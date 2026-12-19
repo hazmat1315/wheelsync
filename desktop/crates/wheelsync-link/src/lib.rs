@@ -2,6 +2,7 @@
 //! itself via mDNS (`_wheelsync._tcp`), handles PIN pairing, forwards controls to the
 //! audio engine and streams state back. Protocol: `PROTOCOL.md` at the repo root.
 
+mod control;
 mod cue_stream;
 mod mdns;
 pub mod pairing;
@@ -73,9 +74,12 @@ pub struct LinkContext {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientInfo {
     pub session_id: u32,
+    pub client_id: [u8; 16],
     pub device_name: String,
     pub addr: SocketAddr,
     pub paired: bool,
+    /// This device is the active controller. The other paired devices only watch.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -87,6 +91,25 @@ pub struct LinkStatus {
     pub local_addr: Option<SocketAddr>,
 }
 
+impl LinkStatus {
+    /// Name of the connected iPad that is in control.
+    pub fn active_device(&self) -> Option<&str> {
+        self.clients
+            .iter()
+            .find(|c| c.active)
+            .map(|c| c.device_name.as_str())
+    }
+
+    /// Names of the connected iPads that only watch.
+    pub fn viewers(&self) -> Vec<&str> {
+        self.clients
+            .iter()
+            .filter(|c| c.paired && !c.active)
+            .map(|c| c.device_name.as_str())
+            .collect()
+    }
+}
+
 pub(crate) type ClientId = [u8; 16];
 /// (session id, notifier used to evict the session when the same client reconnects).
 pub(crate) type LiveSession = (u32, Arc<Notify>);
@@ -96,6 +119,7 @@ pub(crate) struct ServerShared {
     pub ctx: LinkContext,
     pub pairing: Mutex<Pairing>,
     pub status: Mutex<LinkStatus>,
+    pub control: Mutex<control::Control>,
     pub start: Instant,
     pub next_session: AtomicU32,
     pub downloads: Semaphore,
@@ -179,6 +203,7 @@ impl LinkServer {
                 local_addr: Some(local_addr),
                 ..Default::default()
             }),
+            control: Mutex::default(),
             start: Instant::now(),
             next_session: AtomicU32::new(1),
             sessions: Mutex::new(HashMap::new()),

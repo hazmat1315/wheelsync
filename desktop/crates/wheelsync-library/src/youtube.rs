@@ -218,8 +218,21 @@ impl Default for YtDlp {
 }
 
 impl YtDlp {
-    fn command(&self) -> Command {
+    fn program(&self) -> Command {
+        #[allow(unused_mut)]
         let mut c = Command::new(&self.binary);
+        // The app has no console on Windows, so each yt-dlp would open a window of its own.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    }
+
+    fn command(&self) -> Command {
+        let mut c = self.program();
         // --ignore-config: user yt-dlp configs must not change our output format.
         c.args(["--ignore-config", "--no-warnings", "--no-color"]);
         if let Some(f) = &self.ffmpeg_location {
@@ -250,7 +263,7 @@ impl YtDlp {
 
     /// `yt-dlp --version`, to check availability.
     pub fn version(&self) -> Result<String, YtError> {
-        let mut c = Command::new(&self.binary);
+        let mut c = self.program();
         c.arg("--version").stdin(Stdio::null());
         Ok(self.run_capture(c)?.trim().to_owned())
     }
