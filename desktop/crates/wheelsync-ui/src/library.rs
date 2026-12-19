@@ -3,10 +3,9 @@
 
 use crate::widgets::{format_date, format_duration_ms, format_speed};
 use std::cmp::Ordering;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use wheelsync_library::{AnalysisStatus, Track};
+use wheelsync_library::{AnalysisStatus, CancelToken, Track};
+use wheelsync_link::instant::InstantSession;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -194,33 +193,53 @@ impl SpeedMeter {
 
 pub struct DownloadRow {
     pub id: u32,
+    /// What was asked for, so a failed or cancelled row can be retried.
+    pub url: String,
     pub label: String,
     pub percent: f32,
     pub state: DownloadState,
     pub speed: SpeedMeter,
     pub speed_text: String,
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: CancelToken,
     pub finished_at: Option<Instant>,
+    /// Instant play (streaming on a deck while this downloads).
+    pub instant: Option<InstantSession>,
+    /// Status text that replaces the plain download status (instant play's stages).
+    pub note: Option<String>,
 }
 
 /// Finished rows stay visible this long, then drop off the list.
 pub const FINISHED_ROW_TTL: Duration = Duration::from_secs(12);
 
 impl DownloadRow {
-    pub fn new(id: u32, label: String) -> Self {
+    pub fn new(id: u32, url: String, label: String) -> Self {
         DownloadRow {
             id,
+            url,
             label,
             percent: 0.0,
             state: DownloadState::Starting,
             speed: SpeedMeter::default(),
             speed_text: String::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: CancelToken::new(),
             finished_at: None,
+            instant: None,
+            note: None,
         }
     }
 
+    /// Failed or cancelled: offer a retry.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self.state,
+            DownloadState::Failed(_) | DownloadState::Cancelled
+        )
+    }
+
     pub fn status_text(&self) -> String {
+        if let Some(n) = &self.note {
+            return n.clone();
+        }
         match &self.state {
             DownloadState::Starting => "starting…".into(),
             DownloadState::Downloading => format!("{:.0}%", self.percent),
@@ -271,6 +290,7 @@ mod tests {
             source_id: None,
             analysis: None,
             analysis_status: AnalysisStatus::Done,
+            download_status: wheelsync_library::DownloadStatus::Complete,
         }
     }
 
@@ -388,7 +408,7 @@ mod tests {
     #[test]
     fn finished_rows_expire_but_failures_stay() {
         let now = Instant::now();
-        let mut r = DownloadRow::new(1, "x".into());
+        let mut r = DownloadRow::new(1, "u".into(), "x".into());
         assert!(r.visible(now + FINISHED_ROW_TTL * 2));
         r.state = DownloadState::Done("A – B".into());
         r.finished_at = Some(now);
@@ -398,5 +418,23 @@ mod tests {
         assert!(r.visible(now + FINISHED_ROW_TTL * 5));
         assert_eq!(r.status_text(), "failed · nope");
         assert!(r.state.finished() && !DownloadState::Converting.finished());
+    }
+
+    #[test]
+    fn instant_play_note_and_retry() {
+        let mut r = DownloadRow::new(1, "https://youtu.be/dQw4w9WgXcQ".into(), "x".into());
+        assert!(!r.retryable());
+        r.note = Some("deck A · streaming · download 40%".into());
+        assert_eq!(r.status_text(), "deck A · streaming · download 40%");
+        r.state = DownloadState::Cancelled;
+        assert!(r.retryable());
+        r.state = DownloadState::Failed("x".into());
+        assert!(r.retryable());
+        r.state = DownloadState::Done("t".into());
+        assert!(!r.retryable());
+        // Cancelling the token of a plain download is seen by the worker's clone.
+        let c = r.cancel.clone();
+        r.cancel.cancel();
+        assert!(c.is_cancelled());
     }
 }

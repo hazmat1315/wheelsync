@@ -32,6 +32,30 @@ pub enum AnalysisStatus {
     Failed,
 }
 
+/// Whether a track's audio file is in the library yet.
+///
+/// Instant play creates the row as soon as playback starts (`Downloading`), so the download
+/// has somewhere to land and hot cues set while streaming have a track id. Rows that are not
+/// `Complete` are left out of listings, search and analysis until the file arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Complete,
+    /// Streaming while the file downloads in the background.
+    Downloading,
+    /// The download failed or was cancelled; downloading the video again completes the row.
+    Failed,
+}
+
+impl DownloadStatus {
+    fn parse(s: &str) -> DownloadStatus {
+        match s {
+            "downloading" => DownloadStatus::Downloading,
+            "failed" => DownloadStatus::Failed,
+            _ => DownloadStatus::Complete,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub id: i64,
@@ -50,6 +74,7 @@ pub struct Track {
     /// When `None`, `bpm` and `key` may still hold values from elsewhere.
     pub analysis: Option<TrackAnalysis>,
     pub analysis_status: AnalysisStatus,
+    pub download_status: DownloadStatus,
 }
 
 impl Track {
@@ -85,7 +110,7 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
@@ -159,10 +184,16 @@ ALTER TABLE tracks ADD COLUMN analysis_status TEXT NOT NULL DEFAULT 'pending'
 UPDATE tracks SET analysis_status = 'done' WHERE analysis_version > 0;
 "#;
 
-/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+/// v4: download status, for instant play (rows created before their file has arrived).
+const SCHEMA_V4: &str = r#"
+ALTER TABLE tracks ADD COLUMN download_status TEXT NOT NULL DEFAULT 'complete'
+    CHECK (download_status IN ('complete', 'downloading', 'failed'));
+"#;
 
-const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version, t.analysis_status";
+/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
+
+const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version, t.analysis_status, t.download_status";
 
 fn source_str(s: TrackSource) -> &'static str {
     match s {
@@ -206,6 +237,7 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
             key,
         }),
         analysis_status,
+        download_status: DownloadStatus::parse(&r.get::<_, String>(13)?),
     })
 }
 
@@ -247,6 +279,11 @@ impl Library {
         // WAL lets the UI read while the link server writes. In-memory DBs ignore it.
         let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         Self::migrate(&mut conn)?;
+        // A download that was running when the app stopped will never finish now.
+        conn.execute(
+            "UPDATE tracks SET download_status = 'failed' WHERE download_status = 'downloading'",
+            [],
+        )?;
         Ok(Library { conn })
     }
 
@@ -289,7 +326,8 @@ impl Library {
                 analysis_version = CASE WHEN excluded.bpm IS NULL AND excluded.musical_key IS NULL
                     AND analysis_status = 'done' THEN analysis_version ELSE 0 END,
                 bpm = COALESCE(excluded.bpm, bpm), musical_key = COALESCE(excluded.musical_key, musical_key),
-                source = excluded.source, source_id = excluded.source_id
+                source = excluded.source, source_id = excluded.source_id,
+                download_status = 'complete'
              RETURNING id",
             params![
                 t.title.trim(),
@@ -305,6 +343,78 @@ impl Library {
             |r| r.get(0),
         )?;
         Ok(id)
+    }
+
+    /// Create (or reuse) the row of a track whose file is still downloading — instant play.
+    /// An existing row for the same source id is reused and marked downloading again, so a
+    /// retried download keeps the track id (and its hot cues).
+    pub fn add_pending_download(&self, t: &NewTrack) -> Result<i64> {
+        if let (src, Some(sid)) = (t.source, &t.source_id)
+            && let Some(existing) = self.find_by_source_id(src, sid)?
+        {
+            self.conn.execute(
+                "UPDATE tracks SET download_status = 'downloading' WHERE id = ?1",
+                [existing.id],
+            )?;
+            return Ok(existing.id);
+        }
+        let id = self.add_track(t)?;
+        self.conn.execute(
+            "UPDATE tracks SET download_status = 'downloading' WHERE id = ?1",
+            [id],
+        )?;
+        Ok(id)
+    }
+
+    /// The file of track `id` has arrived at `t.path`: store it (and the final metadata) and
+    /// queue the track for analysis.
+    pub fn complete_download(&self, id: i64, t: &NewTrack) -> Result<()> {
+        if t.title.trim().is_empty() {
+            return Err(LibraryError::Invalid("title must not be empty"));
+        }
+        let path = t.path.to_string_lossy();
+        // Another row may already own that path (e.g. a plain download of the same video).
+        if let Some(other) = self
+            .conn
+            .query_row(
+                "SELECT id FROM tracks WHERE path = ?1 AND id <> ?2",
+                params![path, id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            self.conn
+                .execute("DELETE FROM tracks WHERE id = ?1", [other])?;
+        }
+        let n = self.conn.execute(
+            "UPDATE tracks SET title = ?2, artist = ?3, duration_ms = ?4, path = ?5,
+                source = ?6, source_id = ?7, download_status = 'complete',
+                analysis_status = 'pending', analysis_version = 0
+             WHERE id = ?1",
+            params![
+                id,
+                t.title.trim(),
+                t.artist.trim(),
+                t.duration_ms as i64,
+                path,
+                source_str(t.source),
+                t.source_id
+            ],
+        )?;
+        if n == 0 {
+            Err(LibraryError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The download of track `id` failed or was cancelled (it can be retried).
+    pub fn fail_download(&self, id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET download_status = 'failed' WHERE id = ?1 AND download_status <> 'complete'",
+            [id],
+        )?;
+        Ok(())
     }
 
     pub fn get_track(&self, id: i64) -> Result<Option<Track>> {
@@ -373,7 +483,8 @@ impl Library {
     pub fn next_pending_analysis(&self) -> Result<Option<Track>> {
         let mut st = self.conn.prepare_cached(&format!(
             "SELECT {TRACK_COLS} FROM tracks t
-             WHERE t.analysis_status = 'pending' OR t.analysis_version <> ?1
+             WHERE (t.analysis_status = 'pending' OR t.analysis_version <> ?1)
+                AND t.download_status = 'complete'
              ORDER BY t.added_at DESC, t.id DESC LIMIT 1"
         ))?;
         Ok(st.query_row([ANALYSIS_VERSION], row_to_track).optional()?)
@@ -447,16 +558,18 @@ impl Library {
     }
 
     pub fn count_tracks(&self) -> Result<u32> {
-        Ok(self
-            .conn
-            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))?)
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM tracks WHERE download_status = 'complete'",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// All tracks, newest first.
     pub fn list_tracks(&self, offset: u32, limit: u32) -> Result<Vec<Track>> {
         let mut st = self
             .conn
-            .prepare(&format!("SELECT {TRACK_COLS} FROM tracks t ORDER BY t.added_at DESC, t.id DESC LIMIT ?1 OFFSET ?2"))?;
+            .prepare(&format!("SELECT {TRACK_COLS} FROM tracks t WHERE t.download_status = 'complete' ORDER BY t.added_at DESC, t.id DESC LIMIT ?1 OFFSET ?2"))?;
         let rows = st.query_map(params![limit, offset], row_to_track)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -468,13 +581,14 @@ impl Library {
             return Ok((self.list_tracks(offset, limit)?, self.count_tracks()?));
         };
         let total: u32 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tracks_fts WHERE tracks_fts MATCH ?1",
+            "SELECT COUNT(*) FROM tracks_fts f JOIN tracks t ON t.id = f.rowid
+             WHERE tracks_fts MATCH ?1 AND t.download_status = 'complete'",
             [&q],
             |r| r.get(0),
         )?;
         let mut st = self.conn.prepare(&format!(
             "SELECT {TRACK_COLS} FROM tracks_fts f JOIN tracks t ON t.id = f.rowid
-             WHERE tracks_fts MATCH ?1 ORDER BY bm25(tracks_fts, 2.0, 1.0), t.id LIMIT ?2 OFFSET ?3"
+             WHERE tracks_fts MATCH ?1 AND t.download_status = 'complete' ORDER BY bm25(tracks_fts, 2.0, 1.0), t.id LIMIT ?2 OFFSET ?3"
         ))?;
         let rows = st.query_map(params![q, limit, offset], row_to_track)?;
         Ok((rows.collect::<rusqlite::Result<_>>()?, total))
@@ -948,5 +1062,76 @@ mod tests {
     fn fts_query_sanitises() {
         assert_eq!(fts_query("  "), None);
         assert_eq!(fts_query("a-b \"c\""), Some("\"a\"* \"b\"* \"c\"*".into()));
+    }
+
+    #[test]
+    fn download_status_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lib.db");
+        let lib = Library::open(&db).unwrap();
+        let mut yt = nt("Strobe", "deadmau5", "/music/tKi9Z-f6qX4.m4a");
+        yt.source = TrackSource::YouTube;
+        yt.source_id = Some("tKi9Z-f6qX4".into());
+        let id = lib.add_pending_download(&yt).unwrap();
+        let track = |id| lib.get_track(id).unwrap().unwrap();
+        assert_eq!(track(id).download_status, DownloadStatus::Downloading);
+        // Not listed, searchable or analysed until the file is in.
+        assert_eq!(lib.count_tracks().unwrap(), 0);
+        assert!(lib.list_tracks(0, 10).unwrap().is_empty());
+        assert_eq!(lib.search("strobe", 0, 10).unwrap().1, 0);
+        assert_eq!(lib.next_pending_analysis().unwrap(), None);
+        // Hot cues can be set while streaming.
+        lib.set_hot_cue(id, 0, Some(12.5)).unwrap();
+
+        // Failure keeps the row (and cues) for a retry under the same id.
+        lib.fail_download(id).unwrap();
+        assert_eq!(track(id).download_status, DownloadStatus::Failed);
+        assert_eq!(lib.add_pending_download(&yt).unwrap(), id);
+        assert_eq!(track(id).download_status, DownloadStatus::Downloading);
+
+        // An interrupted download (app quit) is failed on the next start.
+        drop(lib);
+        let lib = Library::open(&db).unwrap();
+        let track = |id| lib.get_track(id).unwrap().unwrap();
+        assert_eq!(track(id).download_status, DownloadStatus::Failed);
+
+        // Completion: the real path and metadata, then analysis.
+        yt.path = PathBuf::from("/music/tKi9Z-f6qX4.final.m4a");
+        yt.duration_ms = 634_000;
+        lib.complete_download(id, &yt).unwrap();
+        let t = track(id);
+        assert_eq!(t.download_status, DownloadStatus::Complete);
+        assert_eq!(t.path, yt.path);
+        assert_eq!(t.duration_ms, 634_000);
+        assert_eq!(t.analysis_status, AnalysisStatus::Pending);
+        assert_eq!(lib.next_pending_analysis().unwrap().map(|t| t.id), Some(id));
+        assert_eq!(lib.search("strobe", 0, 10).unwrap().1, 1);
+        assert_eq!(lib.hot_cues(id).unwrap()[0], Some(12.5));
+        // Completed rows are never marked failed afterwards.
+        lib.fail_download(id).unwrap();
+        assert_eq!(track(id).download_status, DownloadStatus::Complete);
+        assert!(matches!(
+            lib.complete_download(999, &yt),
+            Err(LibraryError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn v3_library_migrates_to_complete_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lib.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V1} {SCHEMA_V2} {SCHEMA_V3} PRAGMA user_version = 3;
+                 INSERT INTO tracks (title, artist, duration_ms, path, added_at, source)
+                 VALUES ('Old', 'A', 1000, '/old.m4a', 1, 'local'); COMMIT;"
+            ))
+            .unwrap();
+        }
+        let lib = Library::open(&db).unwrap();
+        let (tracks, n) = lib.search("", 0, 10).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(tracks[0].download_status, DownloadStatus::Complete);
     }
 }

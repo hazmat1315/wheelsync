@@ -198,6 +198,7 @@ cargo test --workspace --no-default-features   # cpal is not compiled at all
 cd desktop
 cargo test --workspace         # unit + headless WebSocket integration tests; no audio device needed
 cargo test -p wheelsync-library -- --ignored real_yt_dlp   # opt-in: real YouTube via yt-dlp (network)
+cargo test -p wheelsync-link -- --ignored real_instant      # opt-in: real stream over HTTPS; checks stream == downloaded file
 ```
 
 The tests cover:
@@ -207,6 +208,7 @@ The tests cover:
 * Codec round-trips, golden bytes, and truncation/garbage handling.
 * Library CRUD, schema migration, hot cue and beat grid storage, background analysis of imports, FTS search, playlists, the fake yt-dlp backend, and a scripted stand-in yt-dlp binary.
 * Full end-to-end Link sessions: pairing, lockout, heartbeat timeout, library, load, transport, mixer echo, waveforms, YouTube flow, PCM and Opus cue streams, stored hot cues, reconnect and replace, one active controller with read-only viewers.
+* Instant play without network: stream buffering and start, reconnect after dropped connections (with and without `Range` support), seeks past the decoded part, stalls that hold the playhead, the position-accurate switch to the local file (also across sample rates), cancellation, a loopback HTTP server, the download queue limit, and stream/download failures that don't affect each other.
 * The real binary in `--headless` mode: the Link line on stdout, a connection, and a clean stop on Ctrl-C.
 * Desktop UI without a display: every screen is laid out and painted offscreen at the minimum and default window sizes. Also tested: waveform slicing, beat-grid lines, meter ballistics, library sorting, download speed, settings persistence (comments kept) and the "detected" badges.
 
@@ -218,6 +220,8 @@ The tests cover:
 * **Tracks are fully decoded into RAM.** This gives instant random access for hot cues and scratching, at about 21 MB per stereo minute at 44.1 kHz.
 * **Imports are analysed in the background.** One worker thread takes tracks whose `analysis_status` is pending, newest first, so imports return straight away and an interrupted run resumes at the next start. The desktop library shows "analysing…" until a track is done. Loading a track that is still waiting analyses it on the spot.
 * **Downloads are stored as M4A/AAC**, because symphonia (pure Rust) has no Opus decoder. ffmpeg converts Opus-only sources.
+* **Instant play** (the ▶A / ▶B buttons on YouTube results): playback starts as soon as about 1.75 s of audio is decoded, while the full file downloads into the library. `yt-dlp --dump-json -f <STREAM_FORMAT>` resolves a direct URL for an AAC/M4A format (never Opus/WebM, which symphonia can't decode; an Opus-only video falls back to a plain download that is loaded paused). The engine fetches it over HTTPS with `Range` requests, decodes it on a worker thread into a lock-free buffer the deck reads, reconnects with backoff after a dropped or stalled connection, and serves seeks past the downloaded part by re-requesting from the new offset (the deck holds its position in silence until the audio arrives). When the download finishes, the deck switches to the local file under the playhead with a 5 ms crossfade. The stream and the file are the same YouTube format, so they decode to identical samples and the switch is sample-accurate. The file is then analysed (BPM, grid and key). Until then its library row has `download_status = downloading` and is hidden from the library. Stopping the stream or cancelling the download each leaves the other running. A failed download is marked for retry and the stream plays on. Code: `wheelsync-audio/src/stream.rs`, `wheelsync-link/src/instant.rs`.
+* **Download speed and concurrency:** every yt-dlp download passes `--concurrent-fragments 8` (`CONCURRENT_FRAGMENTS`; it helps DASH/HLS formats), and at most 3 downloads run at once (`MAX_CONCURRENT_DOWNLOADS`), from the desktop, controllers and instant play together, with the rest queued in order. Instant-play tuning constants: `DEFAULT_BUFFER_TARGET_S` (1.75 s, per stream via `StreamOptions::buffer_target_s`), `MAX_RECONNECT_ATTEMPTS` (8, backoff 0.1 s doubling to 4 s), `HTTP_STALL_TIMEOUT` (8 s), `STREAM_START_TIMEOUT` (30 s).
 * **Dependencies:** pure-Rust where possible (symphonia, mdns-sd, tokio, egui). The heavyweight or native pieces, and why:
   * `cpal`: the platform audio API.
   * `rusqlite` with bundled SQLite: the same FTS5 behaviour on every OS.

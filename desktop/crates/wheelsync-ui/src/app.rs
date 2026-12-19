@@ -12,7 +12,6 @@ use eframe::egui::{
     RichText, Sense, Stroke, Ui, pos2, text::LayoutJob, vec2,
 };
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +22,7 @@ use wheelsync_library::{
     AnalysisStatus, DownloadEvent, FetchError, Library, YouTubeBackend, YtError, YtSearchResult,
     fetch_youtube_track_cancellable,
 };
+use wheelsync_link::instant::{InstantDeps, InstantEvent, start_instant_play};
 use wheelsync_link::services::load_library_track;
 use wheelsync_link::{LinkStatus, LinkStatusHandle};
 
@@ -78,6 +78,10 @@ enum UiEvent {
     Loaded {
         deck: DeckId,
         result: Result<String, String>,
+    },
+    Instant {
+        id: u32,
+        event: InstantEvent,
     },
 }
 
@@ -236,7 +240,7 @@ impl WheelsyncApp {
     pub fn preview_download(&mut self, label: &str, percent: f32, bytes_per_s: f64) {
         let id = self.next_download;
         self.next_download += 1;
-        let mut row = DownloadRow::new(id, label.into());
+        let mut row = DownloadRow::new(id, String::new(), label.into());
         row.state = DownloadState::Downloading;
         row.percent = percent;
         row.speed_text = widgets::format_speed(bytes_per_s);
@@ -351,7 +355,7 @@ impl WheelsyncApp {
     fn start_download(&mut self, url: String, label: String, ctx: &egui::Context) {
         let id = self.next_download;
         self.next_download += 1;
-        let row = DownloadRow::new(id, label);
+        let row = DownloadRow::new(id, url.clone(), label);
         let cancel = row.cancel.clone();
         self.downloads.push(row);
         let (yt, lib, dir, tx, ctx) = (
@@ -397,6 +401,103 @@ impl WheelsyncApp {
         });
     }
 
+    /// Play `url` on `deck` while it downloads into the library.
+    fn start_instant(&mut self, url: String, label: String, deck: DeckId, ctx: &egui::Context) {
+        let id = self.next_download;
+        self.next_download += 1;
+        let deps = InstantDeps::new(
+            self.deps.engine.clone(),
+            self.deps.library.clone(),
+            self.deps.youtube.clone(),
+            self.deps.music_dir.clone(),
+        );
+        let (tx, ctx) = (Mutex::new(self.tx.clone()), ctx.clone());
+        let session = start_instant_play(deps, deck, url.clone(), move |event| {
+            let _ = tx.lock().unwrap().send(UiEvent::Instant { id, event });
+            ctx.request_repaint();
+        });
+        let mut row = DownloadRow::new(id, url, label);
+        row.note = Some(format!("deck {deck} · resolving…"));
+        row.instant = Some(session);
+        self.downloads.push(row);
+    }
+
+    fn instant_event(&mut self, id: u32, event: InstantEvent) {
+        let Some(row) = self.downloads.iter_mut().find(|d| d.id == id) else {
+            return;
+        };
+        let deck = row.instant.as_ref().map(|s| s.deck());
+        let on_deck = |text: &str| match deck {
+            Some(d) => Some(format!("deck {d} · {text}")),
+            None => Some(text.to_owned()),
+        };
+        let mut refresh = false;
+        match event {
+            InstantEvent::Resolving => row.note = on_deck("resolving…"),
+            InstantEvent::Buffering { .. } => row.note = on_deck("buffering…"),
+            InstantEvent::Playing { .. } => {
+                row.state = DownloadState::Downloading;
+                row.note = on_deck("streaming · downloading");
+            }
+            InstantEvent::FromLibrary { .. } => {
+                row.percent = 100.0;
+                row.state = DownloadState::Done(row.label.clone());
+                row.note = on_deck("playing from the library");
+            }
+            InstantEvent::StreamFailed(e) => {
+                row.note = Some(format!("can't stream ({e}); downloading"));
+            }
+            InstantEvent::DownloadQueued => row.note = on_deck("streaming · download queued"),
+            InstantEvent::Download(DownloadEvent::Progress {
+                percent,
+                downloaded_bytes,
+                ..
+            }) => {
+                row.state = DownloadState::Downloading;
+                row.percent = percent;
+                if let Some(b) = downloaded_bytes {
+                    row.speed.update(Instant::now(), b);
+                    row.speed_text = row.speed.text();
+                }
+                row.note = on_deck(&format!("streaming · download {percent:.0}%"));
+            }
+            InstantEvent::Download(DownloadEvent::Converting) => {
+                row.state = DownloadState::Converting;
+                row.note = on_deck("streaming · extracting audio…");
+            }
+            InstantEvent::Switched { .. } => {
+                row.percent = 100.0;
+                row.state = DownloadState::Done(row.label.clone());
+                row.note = on_deck("downloaded · playing the file");
+                refresh = true;
+            }
+            InstantEvent::DownloadDone { loaded, .. } => {
+                row.percent = 100.0;
+                row.state = DownloadState::Done(row.label.clone());
+                row.note = Some(if loaded {
+                    "downloaded · loaded on the deck".into()
+                } else {
+                    "downloaded".into()
+                });
+                refresh = true;
+            }
+            InstantEvent::DownloadFailed(e) => {
+                row.note = Some(format!("download failed · {e}"));
+                row.state = DownloadState::Failed(e);
+            }
+            InstantEvent::DownloadCancelled => {
+                row.note = None;
+                row.state = DownloadState::Cancelled;
+            }
+        }
+        if row.state.finished() && row.finished_at.is_none() {
+            row.finished_at = Some(Instant::now());
+        }
+        if refresh {
+            self.refresh_library(true);
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -436,6 +537,7 @@ impl WheelsyncApp {
                         self.refresh_library(true);
                     }
                 }
+                UiEvent::Instant { id, event } => self.instant_event(id, event),
                 UiEvent::Loaded { deck, result } => {
                     self.loading[deck.index()] = None;
                     match result {
@@ -1755,6 +1857,7 @@ impl WheelsyncApp {
         let theme = self.theme;
         let p = theme.p;
         let mut dismiss = None;
+        let mut retry = None;
         Frame::new()
             .fill(p.raised)
             .corner_radius(CornerRadius::same(radius::MEDIUM))
@@ -1766,10 +1869,12 @@ impl WheelsyncApp {
                     ui.horizontal(|ui| {
                         ui.set_height(26.0);
                         let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                        let (icon, col) = match d.state {
-                            DownloadState::Done(_) => (Icon::Check, p.success),
-                            DownloadState::Failed(_) => (Icon::Warning, p.danger),
-                            DownloadState::Cancelled => (Icon::Close, p.text_faint),
+                        let (icon, col) = match (&d.state, &d.instant) {
+                            (DownloadState::Done(_), _) => (Icon::Check, p.success),
+                            (DownloadState::Failed(_), _) => (Icon::Warning, p.danger),
+                            (DownloadState::Cancelled, _) => (Icon::Close, p.text_faint),
+                            // Instant play: the deck it streams on.
+                            (_, Some(s)) => (Icon::Play, theme.deck(s.deck())),
                             _ => (Icon::Download, p.text_dim),
                         };
                         icons::paint(ui.painter(), r, icon, col);
@@ -1809,12 +1914,29 @@ impl WheelsyncApp {
                             );
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let tip = if active { "Cancel download" } else { "Dismiss" };
+                            let tip = match (active, d.instant.is_some()) {
+                                (true, true) => "Stop streaming and cancel the download",
+                                (true, false) => "Cancel download",
+                                (false, _) => "Dismiss",
+                            };
                             if icon_button(ui, &theme, Icon::Close, 24.0)
                                 .on_hover_text(tip)
                                 .clicked()
                             {
                                 dismiss = Some((d.id, active));
+                            }
+                            if d.retryable()
+                                && ui
+                                    .add(
+                                        Pad::new(&theme, "Retry")
+                                            .with_icon(Icon::Download)
+                                            .size(72.0, 22.0)
+                                            .font_size(11.0),
+                                    )
+                                    .on_hover_text("Download again")
+                                    .clicked()
+                            {
+                                retry = Some((d.id, d.url.clone(), d.label.clone()));
                             }
                         });
                     });
@@ -1823,11 +1945,18 @@ impl WheelsyncApp {
         if let Some((id, active)) = dismiss {
             if active {
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
-                    d.cancel.store(true, Ordering::Relaxed);
+                    match &d.instant {
+                        Some(s) => s.stop(),
+                        None => d.cancel.cancel(),
+                    }
                 }
             } else {
                 self.downloads.retain(|d| d.id != id);
             }
+        }
+        if let Some((id, url, label)) = retry {
+            self.downloads.retain(|d| d.id != id);
+            self.start_download(url, label, ui.ctx());
         }
     }
 
@@ -2151,6 +2280,10 @@ impl WheelsyncApp {
             .map(|d| d.label.as_str())
             .collect();
         let mut dl = None;
+        let mut instant = None;
+        // Download button + a play pad per deck (instant play).
+        const PLAY_W: f32 = 48.0;
+        let actions_w = 128.0 + DeckId::ALL.len() as f32 * (PLAY_W + space::XS);
         egui::ScrollArea::vertical()
             .id_salt("yt")
             .auto_shrink([false, false])
@@ -2176,7 +2309,7 @@ impl WheelsyncApp {
                     );
                     let dur = Rect::from_min_max(
                         pos2(rect.left() + w * 0.75, rect.top()),
-                        pos2(rect.right() - 140.0, rect.bottom()),
+                        pos2(rect.right() - actions_w - 12.0, rect.bottom()),
                     );
                     cell_text(
                         ui.painter(),
@@ -2217,10 +2350,38 @@ impl WheelsyncApp {
                     {
                         dl = Some((r.url.clone(), r.title.clone()));
                     }
+                    // Instant play: stream on the deck now, download in the background.
+                    for (i, d) in DeckId::ALL.into_iter().enumerate() {
+                        let pr = Rect::from_min_size(
+                            pos2(
+                                br.left() - (DeckId::ALL.len() - i) as f32 * (PLAY_W + space::XS),
+                                br.top(),
+                            ),
+                            vec2(PLAY_W, 26.0),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pr));
+                        let deck_label = d.to_string();
+                        if child
+                            .add(
+                                Pad::new(&theme, &deck_label)
+                                    .with_icon(Icon::Play)
+                                    .accent(theme.deck(d))
+                                    .size(PLAY_W, 26.0)
+                                    .font_size(11.5),
+                            )
+                            .on_hover_text(format!("Play on deck {d} while downloading"))
+                            .clicked()
+                        {
+                            instant = Some((r.url.clone(), r.title.clone(), d));
+                        }
+                    }
                 }
             });
         if let Some((url, title)) = dl {
             self.start_download(url, title, ctx);
+        }
+        if let Some((url, title, deck)) = instant {
+            self.start_instant(url, title, deck, ctx);
         }
     }
 }

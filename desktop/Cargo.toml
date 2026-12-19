@@ -45,6 +45,10 @@ mdns-sd = "0.23"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 clap = { version = "4", features = ["derive"] }
 directories = "6"
+# Instant play: blocking HTTP with Range requests for streaming audio. rustls on the `ring`
+# provider (no aws-lc C build, no system OpenSSL); certificates from webpki-roots.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [profile.dev]
 # Real-time audio paths are unusably slow at opt-level 0.

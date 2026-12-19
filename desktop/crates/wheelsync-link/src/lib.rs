@@ -4,6 +4,7 @@
 
 mod control;
 mod cue_stream;
+pub mod instant;
 mod mdns;
 pub mod pairing;
 mod resample;
@@ -40,7 +41,9 @@ pub struct LinkConfig {
     pub heartbeat_timeout: Duration,
     /// State push rate (DeckPosition/Meters), Hz.
     pub state_hz: u32,
-    /// Concurrent YouTube downloads.
+    /// Concurrent YouTube downloads started from controllers. All downloads (desktop,
+    /// controllers, instant play) also share [`wheelsync_library::DownloadQueue::global`],
+    /// which runs at most [`wheelsync_library::MAX_CONCURRENT_DOWNLOADS`] at once.
     pub max_downloads: usize,
 }
 
@@ -55,7 +58,7 @@ impl Default for LinkConfig {
             fixed_pin: None,
             heartbeat_timeout: Duration::from_secs(5),
             state_hz: 30,
-            max_downloads: 2,
+            max_downloads: wheelsync_library::MAX_CONCURRENT_DOWNLOADS,
         }
     }
 }

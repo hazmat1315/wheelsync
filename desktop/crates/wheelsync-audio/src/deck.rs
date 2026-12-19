@@ -8,6 +8,7 @@
 //! Rubber Band) to provide key-lock without touching the deck logic.
 
 use crate::decode::AudioBuffer;
+use crate::stream::StreamBuffer;
 use std::sync::Arc;
 use wheelsync_core::*;
 
@@ -24,10 +25,58 @@ const FALLBACK_BPM: f64 = 120.0;
 /// Pitch fader ranges, in percent, tried in order when sync needs a wider range.
 pub const PITCH_RANGES: [u8; 4] = [8, 16, 50, 100];
 
+/// Length of the crossfade when a deck's audio is replaced under the playhead (stream →
+/// downloaded file). The two sources carry the same samples, so this only hides a click if
+/// they differ slightly (e.g. a different encode of the same video).
+pub const REPLACE_FADE_S: f64 = 0.005;
+
+/// The samples a deck plays: fully decoded, or a stream still arriving.
+#[derive(Debug, Clone)]
+pub enum DeckAudio {
+    Full(Arc<AudioBuffer>),
+    Stream(Arc<StreamBuffer>),
+}
+
+impl From<Arc<AudioBuffer>> for DeckAudio {
+    fn from(a: Arc<AudioBuffer>) -> Self {
+        DeckAudio::Full(a)
+    }
+}
+
+impl DeckAudio {
+    pub fn sample_rate(&self) -> u32 {
+        match self {
+            DeckAudio::Full(a) => a.sample_rate,
+            DeckAudio::Stream(s) => s.sample_rate(),
+        }
+    }
+
+    /// Length in frames (for a stream: as far as it is known).
+    pub fn frames(&self) -> f64 {
+        match self {
+            DeckAudio::Full(a) => a.frames() as f64,
+            DeckAudio::Stream(s) => s.frames_hint() as f64,
+        }
+    }
+
+    pub fn is_stream(&self) -> bool {
+        matches!(self, DeckAudio::Stream(_))
+    }
+
+    /// The frame at `pos`, or `None` if a stream has not delivered it yet.
+    #[inline]
+    fn read(&self, pos: f64) -> Option<(f32, f32)> {
+        match self {
+            DeckAudio::Full(a) => Some(Deck::read_frame(a, pos)),
+            DeckAudio::Stream(s) => s.read_frame(pos),
+        }
+    }
+}
+
 /// A track loaded onto a deck.
 #[derive(Debug, Clone)]
 pub struct DeckTrack {
-    pub audio: Arc<AudioBuffer>,
+    pub audio: DeckAudio,
     pub track_id: u64,
     pub bpm: Option<f32>,
     pub beat_offset_s: f64,
@@ -55,10 +104,18 @@ pub struct Deck {
     scratch_target: f64,
     bend: f32,
     fx: [FxSlotState; 4],
+    /// Audio being faded out after [`Deck::replace_audio`]: (source, its frames per frame
+    /// of the new source, fade frames left).
+    fade: Option<(DeckAudio, f64, u32)>,
+    fade_len: u32,
+    /// Faded-out audio waiting to be freed off the audio thread.
+    retired: Option<DeckAudio>,
+    /// The playhead is waiting for stream data.
+    stalled: bool,
 }
 
 #[inline]
-fn hermite(xm1: f32, x0: f32, x1: f32, x2: f32, t: f32) -> f32 {
+pub(crate) fn hermite(xm1: f32, x0: f32, x1: f32, x2: f32, t: f32) -> f32 {
     let c1 = 0.5 * (x1 - xm1);
     let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
     let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
@@ -86,6 +143,10 @@ impl Deck {
             scratch_target: 0.0,
             bend: 0.0,
             fx: [FxSlotState::default(); 4],
+            fade: None,
+            fade_len: ((REPLACE_FADE_S * out_sr as f64) as u32).max(1),
+            retired: None,
+            stalled: false,
         }
     }
 
@@ -105,7 +166,58 @@ impl Deck {
         self.fx[FxKind::BeatLoop as usize].enabled = false;
         self.bend = 0.0;
         self.scratch_target = 0.0;
+        self.stalled = false;
+        self.retire_fade();
         old
+    }
+
+    /// Swap the audio under the playhead for the same track from another source (the
+    /// downloaded file replacing the stream) without interrupting playback. Positions —
+    /// playhead, cue, hot cues, loop — keep their time; they are rescaled if the sample
+    /// rates differ. Grid and key come from `new`. Returns `new` back if the deck holds a
+    /// different track (or none).
+    pub fn replace_audio(&mut self, new: DeckTrack) -> Result<(), Box<DeckTrack>> {
+        let Some(cur) = self.track.as_mut() else {
+            return Err(Box::new(new));
+        };
+        if cur.track_id != new.track_id {
+            return Err(Box::new(new));
+        }
+        let ratio = new.audio.sample_rate() as f64 / cur.audio.sample_rate() as f64;
+        let new_total = new.audio.frames();
+        let scale = |f: f64| (f * ratio).clamp(0.0, new_total);
+        self.pos = scale(self.pos);
+        self.scratch_target = scale(self.scratch_target);
+        self.cue_point = scale(self.cue_point);
+        self.hot_cues = self.hot_cues.map(|c| c.map(scale));
+        self.loop_in = self.loop_in.map(scale);
+        self.loop_out = self.loop_out.map(scale);
+        let old_audio = std::mem::replace(&mut cur.audio, new.audio);
+        cur.bpm = new.bpm;
+        cur.beat_offset_s = new.beat_offset_s;
+        cur.key = new.key;
+        self.retire_fade();
+        self.fade = Some((old_audio, 1.0 / ratio, self.fade_len));
+        self.stalled = false;
+        Ok(())
+    }
+
+    fn retire_fade(&mut self) {
+        if let Some((a, _, _)) = self.fade.take() {
+            // If an earlier one is still waiting, it is dropped here; the engine collects
+            // retired audio every block, so that only happens on back-to-back replaces.
+            self.retired = Some(a);
+        }
+    }
+
+    /// Audio the deck no longer reads, to be freed off the audio thread.
+    pub fn take_retired(&mut self) -> Option<DeckAudio> {
+        self.retired.take()
+    }
+
+    /// Waiting for stream data at the playhead.
+    pub fn is_stalled(&self) -> bool {
+        self.stalled
     }
 
     pub fn unload(&mut self) -> Option<DeckTrack> {
@@ -144,11 +256,11 @@ impl Deck {
     fn src_sr(&self) -> f64 {
         self.track
             .as_ref()
-            .map_or(self.out_sr as f64, |t| t.audio.sample_rate as f64)
+            .map_or(self.out_sr as f64, |t| t.audio.sample_rate() as f64)
     }
 
     fn frames_total(&self) -> f64 {
-        self.track.as_ref().map_or(0.0, |t| t.audio.frames() as f64)
+        self.track.as_ref().map_or(0.0, |t| t.audio.frames())
     }
 
     pub fn tempo_ratio(&self) -> f32 {
@@ -458,15 +570,23 @@ impl Deck {
             out.fill(0.0);
             return;
         };
-        let audio = Arc::clone(&track.audio); // refcount bump only; no allocation
+        let audio = track.audio.clone(); // refcount bump only; no allocation
+        if let DeckAudio::Stream(s) = &audio
+            && s.read_frame(self.pos).is_none()
+        {
+            // Paused on a part that has not arrived (e.g. after a seek): fetch it now.
+            s.request(self.pos.max(0.0) as u64);
+        }
         if !self.playing && !scratching && self.bend == 0.0 {
             out.fill(0.0);
+            self.stalled = false;
             return;
         }
-        let total = audio.frames() as f64;
-        let base = audio.sample_rate as f64 / self.out_sr as f64;
+        let total = audio.frames();
+        let base = audio.sample_rate() as f64 / self.out_sr as f64;
         let normal_rate = base * self.tempo_ratio() as f64 * (1.0 + self.bend as f64);
         let lag = SCRATCH_LAG_S * self.out_sr as f64;
+        self.stalled = false;
         for fr in out.as_chunks_mut::<2>().0 {
             let rate = if scratching {
                 (self.scratch_target - self.pos) / lag
@@ -480,7 +600,26 @@ impl Deck {
                 fr[1] = 0.0;
                 continue;
             }
-            let (l, r) = Self::read_frame(&audio, self.pos);
+            let Some((mut l, mut r)) = audio.read(self.pos) else {
+                // Stream underrun: hold the position, play silence, ask for the data.
+                if let DeckAudio::Stream(s) = &audio {
+                    s.request(self.pos.max(0.0) as u64);
+                }
+                self.stalled = true;
+                fr[0] = 0.0;
+                fr[1] = 0.0;
+                continue;
+            };
+            if let Some((old, scale, left)) = self.fade.as_mut() {
+                let g = *left as f32 / self.fade_len as f32;
+                let (ol, or) = old.read(self.pos * *scale).unwrap_or((l, r));
+                l = l * (1.0 - g) + ol * g;
+                r = r * (1.0 - g) + or * g;
+                *left -= 1;
+            }
+            if matches!(self.fade, Some((_, _, 0))) {
+                self.retire_fade();
+            }
             fr[0] = l;
             fr[1] = r;
             self.pos += rate;
@@ -541,10 +680,10 @@ mod tests {
     fn ramp(frames: usize, bpm: Option<f32>) -> DeckTrack {
         let samples = (0..frames).flat_map(|k| [k as f32, k as f32]).collect();
         DeckTrack {
-            audio: Arc::new(AudioBuffer {
+            audio: DeckAudio::Full(Arc::new(AudioBuffer {
                 sample_rate: SR,
                 samples,
-            }),
+            })),
             track_id: 1,
             bpm,
             beat_offset_s: 0.0,

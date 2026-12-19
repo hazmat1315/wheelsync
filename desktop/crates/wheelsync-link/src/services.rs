@@ -24,7 +24,7 @@ pub enum LoadError {
 }
 
 /// Write hot cues edited on the decks to the library.
-fn save_hot_cues(engine: &EngineHandle, library: &Mutex<Library>) {
+pub(crate) fn save_hot_cues(engine: &EngineHandle, library: &Mutex<Library>) {
     if !engine.has_hot_cue_changes() {
         return;
     }
