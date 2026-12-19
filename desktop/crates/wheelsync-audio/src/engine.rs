@@ -21,6 +21,7 @@ use crate::dsp::{
 use crate::fx::DeckFx;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use wheelsync_core::*;
 
@@ -197,8 +198,66 @@ pub struct EngineSnapshot {
     pub stalled: [bool; NUM_DECKS],
 }
 
+/// How many control events people have sent, per thing they touched. Automation (Auto-DJ)
+/// sends through [`EngineHandle::control_automation`], which is not counted, so comparing two
+/// readings tells whether a person touched a deck or the crossfader in between — whichever
+/// surface they used (desktop UI or a controller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputCounts {
+    /// Transport, jog, pitch, seek, loops, hot cues, FX, sync and the deck's channel strip
+    /// (fader, trim, EQ, filter). Headphone cue is monitoring, not counted.
+    pub deck: [u64; NUM_DECKS],
+    /// Crossfader position or curve.
+    pub crossfader: u64,
+}
+
+impl InputCounts {
+    /// Decks touched between `earlier` and `self`.
+    pub fn decks_touched_since(&self, earlier: &InputCounts) -> [bool; NUM_DECKS] {
+        std::array::from_fn(|i| self.deck[i] != earlier.deck[i])
+    }
+
+    pub fn crossfader_touched_since(&self, earlier: &InputCounts) -> bool {
+        self.crossfader != earlier.crossfader
+    }
+}
+
+/// What a control event counts as in [`InputCounts`]. `None`: master/monitoring controls.
+enum InputTarget {
+    Deck(DeckId),
+    Crossfader,
+}
+
+fn input_target(ev: &ControlEvent) -> Option<InputTarget> {
+    use ControlEvent as C;
+    Some(match *ev {
+        C::Transport { deck, .. }
+        | C::JogTouch { deck, .. }
+        | C::Jog { deck, .. }
+        | C::Pitch { deck, .. }
+        | C::Seek { deck, .. }
+        | C::ChannelFader { deck, .. }
+        | C::Trim { deck, .. }
+        | C::Eq { deck, .. }
+        | C::Filter { deck, .. }
+        | C::Fx { deck, .. }
+        | C::HotCue { deck, .. }
+        | C::Loop { deck, .. }
+        | C::Sync { deck, .. } => InputTarget::Deck(deck),
+        C::Crossfader { .. } | C::CrossfaderCurve { .. } => InputTarget::Crossfader,
+        C::MasterVolume { .. } | C::HeadphoneCue { .. } | C::HeadphoneMix { .. } => return None,
+    })
+}
+
+#[derive(Default)]
+struct InputActivity {
+    deck: [AtomicU64; NUM_DECKS],
+    crossfader: AtomicU64,
+}
+
 struct Shared {
     snapshot: Mutex<EngineSnapshot>,
+    input: InputActivity,
     loaded: Mutex<[Option<Arc<TrackMeta>>; NUM_DECKS]>,
     garbage_rx: Receiver<Garbage>,
     hot_cue_rx: Receiver<HotCueChange>,
@@ -225,8 +284,33 @@ impl EngineHandle {
         }
     }
 
+    /// Queue a control event from a person (desktop UI, controller). Counted in
+    /// [`EngineHandle::human_input`].
     pub fn control(&self, ev: ControlEvent) -> bool {
+        let counter = match input_target(&ev) {
+            Some(InputTarget::Deck(d)) => Some(&self.shared.input.deck[d.index()]),
+            Some(InputTarget::Crossfader) => Some(&self.shared.input.crossfader),
+            None => None,
+        };
+        if let Some(c) = counter {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
         self.send(EngineCommand::Control(ev))
+    }
+
+    /// Queue a control event from automation (Auto-DJ). Same path into the engine as
+    /// [`EngineHandle::control`], but not counted as human input.
+    pub fn control_automation(&self, ev: ControlEvent) -> bool {
+        self.send(EngineCommand::Control(ev))
+    }
+
+    /// Running totals of human control events (see [`InputCounts`]).
+    pub fn human_input(&self) -> InputCounts {
+        let i = &self.shared.input;
+        InputCounts {
+            deck: std::array::from_fn(|d| i.deck[d].load(Ordering::Relaxed)),
+            crossfader: i.crossfader.load(Ordering::Relaxed),
+        }
     }
 
     pub fn load(&self, deck: DeckId, track: PreparedTrack) -> bool {
@@ -388,6 +472,7 @@ impl Engine {
         };
         let shared = Arc::new(Shared {
             snapshot: Mutex::new(snapshot),
+            input: InputActivity::default(),
             loaded: Mutex::new([None, None]),
             garbage_rx,
             hot_cue_rx,
@@ -1058,6 +1143,33 @@ mod tests {
         h.unload(DeckId::A);
         render(&mut e, 64);
         assert_eq!(h.snapshot().decks[0].track_id, None);
+    }
+
+    #[test]
+    fn human_input_is_counted_per_deck_and_automation_is_not() {
+        let (_e, h) = Engine::new(SR);
+        let before = h.human_input();
+        h.control(ControlEvent::Eq {
+            deck: DeckId::B,
+            band: EqBand::Low,
+            gain_db: -3.0,
+        });
+        h.control(ControlEvent::MasterVolume { value: 0.5 });
+        h.control(ControlEvent::HeadphoneCue {
+            deck: DeckId::A,
+            enabled: true,
+        });
+        let after = h.human_input();
+        assert_eq!(after.decks_touched_since(&before), [false, true]);
+        assert!(!after.crossfader_touched_since(&before));
+        h.control_automation(ControlEvent::Crossfader { position: 1.0 });
+        h.control_automation(ControlEvent::Transport {
+            deck: DeckId::A,
+            action: TransportAction::Play,
+        });
+        assert_eq!(h.human_input(), after, "automation is not human input");
+        h.control(ControlEvent::Crossfader { position: 0.0 });
+        assert!(h.human_input().crossfader_touched_since(&after));
     }
 
     #[test]

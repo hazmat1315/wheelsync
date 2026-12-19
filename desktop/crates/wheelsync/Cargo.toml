@@ -18,6 +18,7 @@ wheelsync-audio.workspace = true
 wheelsync-library.workspace = true
 wheelsync-link.workspace = true
 wheelsync-ui.workspace = true
+wheelsync-autodj.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

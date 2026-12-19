@@ -1560,3 +1560,29 @@ async fn a_stalled_sound_card_ends_the_stream_with_a_reason() {
     assert!((0.9..3.0).contains(&elapsed), "ended after {elapsed} s");
     h.server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_notices_reach_paired_controllers_once() {
+    let h = start().await;
+    let status = h.server.status_handle();
+    status.post_notice(NoticeLevel::Info, "before anyone connected");
+    let (mut c, _) = pair(&h, 61).await;
+    status.post_notice(
+        NoticeLevel::Warning,
+        "Auto-DJ paused — you took over deck B",
+    );
+    let (level, text) = until(&mut c, |m| match m {
+        Message::Notice { level, message } => Some((*level, message.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(level, NoticeLevel::Warning, "old notices aren't replayed");
+    assert_eq!(text, "Auto-DJ paused — you took over deck B");
+    status.post_notice(NoticeLevel::Info, "Auto-DJ resumed");
+    let text = until(&mut c, |m| match m {
+        Message::Notice { message, .. } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(text, "Auto-DJ resumed");
+}

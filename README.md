@@ -47,6 +47,7 @@ The desktop always produces the audio. The iPad is a remote control and a headph
 | `wheelsync-library` | SQLite schema with versioned migrations (tracks with beat grid and key, hot cues, playlists, FTS5 index kept in sync by triggers), CRUD and search, the `YouTubeBackend` trait, the `YtDlp` subprocess backend (search, metadata, download with progress, M4A extraction), and import with artist/title cleanup and de-duplication. |
 | `wheelsync-link` | WebSocket server (tokio-tungstenite), per-session state machine (Hello → PIN pairing → commands), the active controller and viewer roles, 30 Hz state diffing, the headphone cue stream (Opus or PCM), mDNS announce (mdns-sd), persistent pairing tokens, and the shared `load_library_track`, `HotCueSaver` and `AnalysisQueue` (background BPM, beat grid and key analysis of imports) services. |
 | `wheelsync-ui` | egui desktop UI: two decks (jog platter, zoomed and overview waveforms with beat grid, transport, pitch fader, hot cues, loops, FX), mixer strip (trim/EQ/filter knobs, faders, level meters, crossfader), sortable library table, YouTube search and cancellable downloads, Link status and pairing PIN dialog, and a Settings screen. One theme module defines the whole look. |
+| `wheelsync-autodj` | Auto-DJ: offline track selection (key, tempo, energy, set arc), phrase-aware scheduling on the stored beat grids, transition styles as data-driven scripts, the conductor state machine with human override, and the planner thread. See [Auto-DJ](#auto-dj-how-it-picks-and-mixes). |
 | `wheelsync` | Binary: CLI, data directory, audio device selection with null fallback, Link server, UI or `--headless`. |
 
 ## Install
@@ -232,6 +233,50 @@ The tests cover:
   * `opus`: encodes the headphone cue stream. These are thin safe bindings to libopus 1.6, the reference codec, which `opusic-sys` bundles and links statically. We preferred it to the pure-Rust ports because they are young and little used, and to `audiopus` because that has had no release since 2021.
   * `eframe`: windowing and OpenGL.
   * `yt-dlp` and `ffmpeg`: external executables, not linked.
+
+## Auto-DJ: how it picks and mixes
+
+Open the **AUTO-DJ** tab under the decks and press **AUTO-DJ ON**. If something is playing, Auto-DJ carries on from it. If not, it starts a set on deck A. Everything runs on your computer, without cloud services or AI models. Picks are deterministic: the same library (including its measured energies), settings and starting track give the same set.
+
+**How it picks the next track.** Each candidate gets a score from three things (weights under *Fine tuning*):
+
+* **Key.** Compatibility on the Camelot wheel. *Exact* allows the same key or its relative major/minor. *Normal* (the default) also allows one step around the wheel (a fifth up or down). *Loose* also allows two steps and the "energy boost" diagonal, e.g. 8A → 9B. The engine has no key-lock yet, so syncing a track's tempo also shifts its pitch: about a semitone at ±6 %. Auto-DJ therefore checks the key the track will *sound* in after the tempo change, not the key on its label.
+* **Tempo.** How far sync has to push the track, which must stay inside the *tempo window* (±6 % by default). Smaller changes score higher. Half-time and double-time matches aren't used.
+* **Energy.** How close the track is to the target set by the **set arc** at that point in the set. The arcs are *Warm-up* (low to high), *Peak time* (up fast, hold, ease off at the end), *Chill* (medium to low), *Steady* (keep the current energy) and *Custom* (your own curve, e.g. `0.3, 0.6, 0.9, 0.5`). The arc is stretched over the *set length*.
+
+It never picks one of the last *N* tracks played, a track already queued, or a track you skipped. If nothing meets the limits, it relaxes them in this order: any key, then double the tempo window (and allow unknown tempos), then anything left. Picks made that way say "limits relaxed" in the queue. Every queued track shows why it was picked, e.g. `8A→9A · tempo +1.8% · energy 0.62 (aim 0.66)`.
+
+**Where it picks from.** The whole library, or one crate (*Source*). Only tracks that are fully downloaded count. YouTube auto-refill isn't in v1; it's planned.
+
+**When it mixes.** Mixes start only on a phrase boundary of the playing track, every 8, 16 or 32 bars (*Phrase*), counted on its stored beat grid. Auto-DJ picks the **latest** boundary that leaves room for the whole transition before the track's audio ends, so mixes happen in the outro. Shortly before that, the next track is loaded on the other deck and cued on its first bar line (leading silence is skipped). It is then tempo-locked with sync, so it starts on the boundary already matched, and its beat phase is snapped on the first beat. The status reads "Next mix in N bars", then "Now: transitioning (N bars left)". After a blend, the new track glides back to its own tempo over a few bars (*Tempo return*; 0 keeps the synced tempo).
+
+**How it mixes.** Each style is a short script of timed moves on the normal mixer controls (crossfader, EQ, filter, echo). These are the same controls you and the iPad use, so a transition sounds exactly like the same moves made by hand:
+
+| Style | What happens over the transition |
+|---|---|
+| Cut | The crossfader snaps to the new track on the boundary. |
+| EQ swap | The new track comes in with its bass killed. At the halfway point the basslines swap (never two at once). The outgoing mids, then highs, fade out while the crossfader finishes. |
+| Filter blend | The new track rises out of a high-pass while the old one sinks into a low-pass. |
+| Echo out | The old track is sent into an echo for the bars before the boundary and stops on it. The new track starts at full level while the echo tail rings out. |
+| Surprise me | A different style each time (never the same twice in a row). It's chosen from the pair of tracks, so the same pair always gets the same style. |
+
+**You always win.** Touching a deck Auto-DJ is driving pauses it straight away, within a few milliseconds, whether you use the desktop or the iPad. During a mix that means either deck or the crossfader. While the next track is being prepared, it means that deck. Auto-DJ doesn't undo or finish anything: every knob stays where it was, and you carry on from what you hear. Adjusting the EQ of a track that is just playing doesn't pause it, and neither does the headphone cue. Loading a different track onto the playing deck between mixes doesn't pause it either; the next mix is re-planned around the new track. Loading a different track onto the prepared deck does pause it. While paused, the top bar shows **Auto-DJ paused — resume?** and the queue keeps following whatever you play. **Resume** takes over from whichever deck is audible. If both decks are still playing, it first brings the crossfader over to the louder one across two bars, starting on the next bar line, and stops the other deck.
+
+**Queue.** Drag the handle to reorder, use ▲ to play a track next, or ✕ to skip it. Tracks you move are pinned: changing settings re-plans the rest of the queue but keeps them.
+
+**iPad.** Connected controllers get Auto-DJ status as toasts: on and off, the next track, mix start, paused and resumed. These use the existing Notice message, so the protocol and the iPad app are unchanged. Auto-DJ can only be controlled from the desktop for now.
+
+**Limits, honestly:**
+
+* Beat grids have no downbeat. Bar 1 is assumed to be on the first stored grid line. On a track whose grid starts on beat 2, every "phrase boundary" is a beat off, and so are the cue points.
+* Grids are constant-tempo. Live-drummed or tempo-drifting tracks will drift during a long blend.
+* *Energy* is a proxy, not a measure of perceived energy. It combines loudness (band RMS) with brightness (a three-band spectral centroid), taken from the same analysis that draws the waveforms, and ranks the result within your library. Mastering loudness dominates it, and it can't hear vocals or rhythmic density. Tracks are measured in the background, one at a time, while Auto-DJ is idle; until then a track's tempo rank stands in. Results are cached in `autodj-energy.tsv` in the data directory.
+* Tracks without a tempo can't be beatmatched. They are only mixed with *Cut* or *Echo out*, timed against a nominal 120 BPM grid.
+* If less than a phrase is left (you jumped near the end, for example), the mix starts on the next **bar** instead, and the panel says so.
+* The 5 ms scheduling tick plus one engine block means moves land a few milliseconds after the beat. The phase snap at the start of a mix absorbs this for the beat alignment itself.
+* Auto-DJ runs with the desktop window only. In `--headless` mode there is nothing to turn it on with.
+
+Settings live in `autodj.conf` in the data directory, separate from `tools.conf`. Auto-DJ needs no database changes. Code: `desktop/crates/wheelsync-autodj` (`select.rs` picks, `phrase.rs` schedules, `script.rs` choreographs, `conductor.rs` runs the show).
 
 ## Roadmap
 

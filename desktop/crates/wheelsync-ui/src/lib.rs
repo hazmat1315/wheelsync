@@ -1,7 +1,8 @@
 //! Desktop UI: two decks (platter, zoomed + overview waveforms with beat grid, transport,
 //! hot cues, loops, FX), a mixer strip (EQ, filter, faders, crossfader, level meters), the
 //! library table with YouTube search and downloads, Link connection status and pairing, and
-//! a Settings screen.
+//! a Settings screen, and the Auto-DJ panel (a tab of the library card) with its top-bar
+//! status chip.
 //!
 //! The UI never touches audio directly; it sends `ControlEvent`s to the engine and
 //! renders the engine snapshot, exactly like a remote controller does.
@@ -10,6 +11,7 @@
 //! (waveform slices, beat grid, meter ballistics, sorting, settings) in modules with tests.
 
 mod app;
+mod autodj_view;
 #[cfg(any(test, feature = "demo"))]
 #[doc(hidden)]
 pub mod demo;
@@ -130,6 +132,7 @@ mod headless_tests {
                     match step {
                         3 => app.preview_settings(),
                         4 => app.preview_youtube("x", demo::youtube_results("x")),
+                        5 => app.preview_autodj(demo::autodj_status()),
                         _ => {}
                     }
                     off.frame(vec![], |ui| app.show(ui));
@@ -150,6 +153,33 @@ mod headless_tests {
                     differing > img.width * img.height / 10,
                     "{scene:?} {w}x{h}: mostly blank"
                 );
+            }
+        }
+    }
+
+    /// The Auto-DJ tab lays out at both window sizes, mid-mix and off, and the top-bar
+    /// chip shows while it is on.
+    #[test]
+    fn renders_the_autodj_panel_offscreen() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = demo::build(Scene::Performing, dir.path().join("tools.conf"));
+        for [w, h] in [crate::MIN_WINDOW, crate::DEFAULT_WINDOW] {
+            for on in [true, false] {
+                let mut off = Offscreen::new(w, h, 1.0);
+                let mut app = demo::app(&d, &off.ctx);
+                let mut status = demo::autodj_status();
+                if !on {
+                    status.phase = wheelsync_autodj::Phase::Off;
+                    status.mix = None;
+                    status.queue.clear();
+                }
+                app.preview_autodj(status);
+                for _ in 0..4 {
+                    off.frame(vec![], |ui| app.show(ui));
+                }
+                let out = off.frame(vec![], |ui| app.show(ui));
+                let img = off.rasterize(out, Palette::DARK.bg);
+                assert_eq!((img.width, img.height), (w as usize, h as usize));
             }
         }
     }

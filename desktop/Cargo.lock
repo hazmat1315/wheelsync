@@ -3748,6 +3748,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wheelsync-audio",
+ "wheelsync-autodj",
  "wheelsync-core",
  "wheelsync-library",
  "wheelsync-link",
@@ -3765,6 +3766,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wheelsync-core",
+]
+
+[[package]]
+name = "wheelsync-autodj"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tracing",
+ "wheelsync-audio",
+ "wheelsync-core",
+ "wheelsync-library",
+ "wheelsync-link",
 ]
 
 [[package]]
@@ -3817,6 +3830,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wheelsync-audio",
+ "wheelsync-autodj",
  "wheelsync-core",
  "wheelsync-library",
  "wheelsync-link",

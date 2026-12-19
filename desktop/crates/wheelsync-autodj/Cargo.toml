@@ -1,0 +1,18 @@
+[package]
+name = "wheelsync-autodj"
+description = "Wheelsync Auto-DJ: offline track selection, phrase-aware scheduling and scripted transitions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wheelsync-core.workspace = true
+wheelsync-audio.workspace = true
+wheelsync-library.workspace = true
+wheelsync-link.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
