@@ -34,6 +34,7 @@ fn track(id: i64, bpm: f32, seconds: f64, key: &str) -> PreparedTrack {
         bpm: Some(bpm),
         beat_offset_s: 0.0,
         key: MusicalKey::parse_camelot(key),
+        start_offset_s: None,
     };
     prepare_buffer(
         audio,

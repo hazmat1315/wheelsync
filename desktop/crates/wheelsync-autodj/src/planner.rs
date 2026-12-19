@@ -304,6 +304,7 @@ mod tests {
                 bpm: Some(bpm),
                 beat_offset_s: 0.0,
                 key: MusicalKey::parse_camelot(key),
+                start_offset_s: None,
             },
         )
         .unwrap();
