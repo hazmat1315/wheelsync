@@ -231,7 +231,8 @@ struct WaveformGeometry {
 /// so loud masters keep distinct kicks and gaps, quiet masters fill the lane, and quiet
 /// passages keep visible detail.
 struct WaveformLevels: Equatable {
-    static let percentile: Float = 0.99
+    /// Double, as on the desktop: a Float 0.99 widens to 0.99000001 and its ceil overshoots.
+    static let percentile: Double = 0.99
     static let gamma: Float = 0.8
     static let levelWeight: Float = 0.3
     /// About -54 dBFS: quieter bins (and unloaded, zeroed ones) don't count.
@@ -266,7 +267,7 @@ struct WaveformLevels: Equatable {
         guard count > 0 else {
             return
         }
-        let target = Int((Double(count) * Double(WaveformLevels.percentile)).rounded(.up))
+        let target = Int((Double(count) * WaveformLevels.percentile).rounded(.up))
         var seen = 0
         var found: Int?
         var edges: [Float] = [0]
@@ -313,7 +314,7 @@ struct WaveformLevels: Equatable {
             let fraction = min(max(position - Float(bucket), 0), 1)
             let below = edges[bucket]
             let cumulative = below + (edges[bucket + 1] - below) * fraction
-            rank = min(cumulative / WaveformLevels.percentile, 1)
+            rank = min(cumulative / Float(WaveformLevels.percentile), 1)
                 * min(envelope / WaveformLevels.minimumReference, 1)
         }
         let weight = WaveformLevels.levelWeight
