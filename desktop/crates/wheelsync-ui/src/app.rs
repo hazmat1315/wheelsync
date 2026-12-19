@@ -23,6 +23,9 @@ pub struct UiDeps {
     pub link: Option<LinkStatusHandle>,
     /// e.g. "CoreAudio 48000 Hz" or "null output (no audio device)".
     pub audio_status: String,
+    /// Why YouTube search/download can't work (missing programs and where they were
+    /// looked for), shown in the YouTube panel.
+    pub tools_notice: Option<String>,
 }
 
 enum UiEvent {
@@ -375,6 +378,13 @@ impl WheelsyncApp {
 
         ui.separator();
         ui.heading("YouTube");
+        if let Some(n) = &self.deps.tools_notice {
+            ui.colored_label(Color32::LIGHT_RED, n);
+            ui.hyperlink_to(
+                "How to fix this (README: Troubleshooting)",
+                wheelsync_library::tools::TROUBLESHOOTING_URL,
+            );
+        }
         let mut do_search = false;
         ui.horizontal(|ui| {
             let r = ui.add(
@@ -411,6 +421,12 @@ impl WheelsyncApp {
         }
         if let Some(e) = &self.yt_error {
             ui.colored_label(Color32::LIGHT_RED, e);
+            if e.contains(wheelsync_library::tools::TROUBLESHOOTING_URL) {
+                ui.hyperlink_to(
+                    "Open the troubleshooting guide",
+                    wheelsync_library::tools::TROUBLESHOOTING_URL,
+                );
+            }
         }
         let mut dl = None;
         egui::ScrollArea::vertical()

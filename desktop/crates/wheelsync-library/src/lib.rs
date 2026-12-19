@@ -4,6 +4,7 @@
 
 pub mod db;
 pub mod import;
+pub mod tools;
 pub mod youtube;
 
 pub use db::{AnalysisStatus, Library, LibraryError, NewTrack, Playlist, Track};

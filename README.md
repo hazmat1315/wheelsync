@@ -59,7 +59,7 @@ Every change to the desktop app is built automatically, so you don't need to com
 | Windows 10 or 11, 64-bit | `Wheelsync-windows.zip` |
 | Linux, 64-bit Intel/AMD | `Wheelsync-linux.tar.gz` |
 
-Searching and downloading from YouTube also needs `yt-dlp` and `ffmpeg`. The install command for each system is in the table under [Build and run](#build-and-run). Everything else works without them.
+Searching and downloading from YouTube also needs `yt-dlp` and `ffmpeg`. The install command for each system is in the table under [Build and run](#build-and-run). Everything else works without them. If the app says they are missing although they work in a terminal, see [Troubleshooting](#troubleshooting-yt-dlp-or-ffmpeg-not-found).
 
 ### macOS
 
@@ -103,12 +103,48 @@ install -Dm644 wheelsync/wheelsync.desktop ~/.local/share/applications/wheelsync
 install -Dm644 wheelsync/wheelsync.png ~/.local/share/icons/hicolor/1024x1024/apps/wheelsync.png
 ```
 
+### Troubleshooting: yt-dlp or ffmpeg not found
+
+The app looks for `yt-dlp`, `ffmpeg` and `ffprobe` itself, in this order, and uses the first it finds:
+
+1. A path you set (see below).
+2. A `bin/` folder next to the app's executable (inside the Mac app, `Wheelsync.app/Contents/MacOS/bin` or `Wheelsync.app/Contents/Resources/bin`). Releases don't put anything there yet. A future release can include the programs that way with only a change to the build.
+3. Every folder on `PATH`.
+4. The usual install places: `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.local/bin` (pip and pipx), `~/.local/share/mise/shims`, `~/.local/pipx/venvs/yt-dlp/bin`, and on Windows the WinGet links folder.
+5. On a Mac only, if something is still missing: the `PATH` your login shell sets up. The app runs your shell (`$SHELL`, normally zsh) once to read it, and gives up after 3 seconds.
+
+An app opened from the Finder or the Dock doesn't get the `PATH` of your Terminal, only `/usr/bin:/bin:/usr/sbin:/sbin`. That is why `yt-dlp` can work in Terminal while the app says it is missing, and why the app searches the places above.
+
+**See what the app finds.** In Terminal:
+
+```sh
+/Applications/Wheelsync.app/Contents/MacOS/wheelsync doctor
+```
+
+(On Linux `./wheelsync/wheelsync doctor`, on Windows `Wheelsync.exe doctor`.) It prints the version, your OS, the settings file, the app log, and for each program either the path it found or `NOT FOUND` with every place it looked. On a Mac it does the lookup twice: once with your Terminal's `PATH` and once with the Finder's, which is the one the app gets when you double-click it. The app also writes the same information to its log each time it starts.
+
+**Tell the app where a program is.** Run `which yt-dlp` and `which ffmpeg` in Terminal, then put the paths in a file called `tools.conf` in the app's data folder:
+
+| Computer | Data folder |
+|---|---|
+| macOS | `~/Library/Application Support/app.Wheelsync.Wheelsync/` |
+| Windows | `%APPDATA%\Wheelsync\Wheelsync\data\` |
+| Linux | `~/.local/share/wheelsync/` |
+
+```text
+# tools.conf
+yt-dlp = /opt/homebrew/bin/yt-dlp
+ffmpeg = /opt/homebrew/bin/ffmpeg
+```
+
+Then quit and reopen the app. The `--yt-dlp` and `--ffmpeg` options and the `WHEELSYNC_YT_DLP`, `WHEELSYNC_FFMPEG` and `WHEELSYNC_FFPROBE` environment variables do the same when you start the app from a terminal, and take priority over the file.
+
 ## Build and run
 
 Requirements on every platform:
 * Rust **1.100.1**. It is pinned in `rust-toolchain.toml`, and rustup or mise picks it up automatically.
 * A C compiler and **CMake**. SQLite (through `rusqlite`'s `bundled` feature) and libopus (through `opusic-sys`) are compiled in.
-* `yt-dlp` and `ffmpeg` on `PATH` for YouTube search and download. Without them the app still runs, and those features report "not installed".
+* `yt-dlp` and `ffmpeg` for YouTube search and download, on `PATH` or in one of the places listed under [Troubleshooting](#troubleshooting-yt-dlp-or-ffmpeg-not-found). Without them the app still runs, and those features say which program is missing and where it looked.
 
 | OS | Extra prerequisites |
 |---|---|

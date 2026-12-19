@@ -4,15 +4,17 @@
 //! wheelsync                 # UI + audio + Link server
 //! wheelsync --headless      # audio + Link server only (no window), Ctrl-C to quit
 //! wheelsync --headless --no-audio --no-mdns --port 0   # CI / test box
+//! wheelsync doctor          # print version, OS and where yt-dlp/ffmpeg were found
 //! ```
 
 // Release builds for Windows open no console window. See `console` for what that costs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod console;
+mod doctor;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,7 @@ use wheelsync_audio::engine::Engine;
 use wheelsync_audio::output::NullOutput;
 use wheelsync_audio::{EngineHandle, decode_file};
 use wheelsync_core::{DEFAULT_LINK_PORT, TrackSource};
+use wheelsync_library::tools::{self, SearchEnv, Tool};
 use wheelsync_library::{Library, NewTrack, YtDlp};
 use wheelsync_link::services::{AnalysisQueue, HotCueSaver};
 use wheelsync_link::{LinkConfig, LinkContext, LinkServer};
@@ -32,6 +35,8 @@ use wheelsync_link::{LinkConfig, LinkContext, LinkServer};
     about = "Wheelsync desktop: two-deck DJ engine controlled from an iPad"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Cmd>,
     /// Run engine + Link server without a window (Ctrl-C to stop).
     #[arg(long)]
     headless: bool,
@@ -59,15 +64,86 @@ struct Args {
     /// Don't open an audio device; render into a silent real-time sink.
     #[arg(long)]
     no_audio: bool,
-    /// Path to the yt-dlp executable.
-    #[arg(long, default_value = "yt-dlp")]
-    yt_dlp: PathBuf,
+    /// Path to the yt-dlp executable (default: searched for, see `wheelsync doctor`).
+    #[arg(long)]
+    yt_dlp: Option<PathBuf>,
+    /// Path to the ffmpeg executable (default: searched for, see `wheelsync doctor`).
+    #[arg(long)]
+    ffmpeg: Option<PathBuf>,
     /// Add local audio files to the library at startup.
     #[arg(long, value_name = "FILE")]
     import: Vec<PathBuf>,
     /// Fixed pairing PIN (testing only — do not use on shared networks).
     #[arg(long, hide = true)]
     pin: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Print the version, OS, and where yt-dlp, ffmpeg and ffprobe were found (or every
+    /// place they were looked for), then exit.
+    Doctor,
+}
+
+/// Name of the settings file, in the data directory, holding explicit program paths.
+const TOOLS_CONF: &str = "tools.conf";
+
+impl Args {
+    fn data_dir(&self) -> Result<PathBuf> {
+        Ok(match &self.data_dir {
+            Some(d) => d.clone(),
+            None => directories::ProjectDirs::from("app", "Wheelsync", "Wheelsync")
+                .context("cannot determine a data directory; pass --data-dir")?
+                .data_dir()
+                .to_path_buf(),
+        })
+    }
+
+    /// Where to look for the external programs: flags, then the environment and tools.conf.
+    fn search_env(&self, data_dir: &Path) -> SearchEnv {
+        let mut cli = vec![];
+        if let Some(p) = &self.yt_dlp {
+            cli.push((Tool::YtDlp, p.clone()));
+        }
+        if let Some(p) = &self.ffmpeg {
+            cli.push((Tool::Ffmpeg, p.clone()));
+        }
+        let conf = std::fs::read_to_string(data_dir.join(TOOLS_CONF)).ok();
+        SearchEnv::from_process(&cli, conf.as_deref())
+    }
+}
+
+fn run_doctor(args: &Args) -> Result<()> {
+    let data_dir = args.data_dir()?;
+    let config_file = data_dir.join(TOOLS_CONF);
+    let report = doctor::Report {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        config_present: config_file.is_file(),
+        config_file: &config_file,
+        log_file: &data_dir.join("wheelsync.log"),
+        sections: doctor::sections(&args.search_env(&data_dir)),
+    };
+    print!("{}", report.render());
+    Ok(())
+}
+
+/// Shown in the window when YouTube can't work: what is missing and where it was looked for.
+fn tools_notice(resolutions: &[tools::Resolution]) -> Option<String> {
+    let lines: Vec<String> = resolutions
+        .iter()
+        .filter(|r| r.tool != Tool::Ffprobe)
+        .filter_map(|r| r.not_found())
+        .map(|nf| {
+            format!(
+                "{} not found. Searched: {}",
+                nf.tool,
+                tools::join_paths(&nf.searched)
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 enum AudioOut {
@@ -199,14 +275,11 @@ fn main() -> Result<()> {
 
 fn run(has_terminal: bool) -> Result<()> {
     let args = Args::parse();
+    if let Some(Cmd::Doctor) = args.command {
+        return run_doctor(&args);
+    }
 
-    let data_dir = match &args.data_dir {
-        Some(d) => d.clone(),
-        None => directories::ProjectDirs::from("app", "Wheelsync", "Wheelsync")
-            .context("cannot determine a data directory; pass --data-dir")?
-            .data_dir()
-            .to_path_buf(),
-    };
+    let data_dir = args.data_dir()?;
     std::fs::create_dir_all(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
     init_logging(has_terminal, &data_dir)?;
     let music_dir = args
@@ -218,13 +291,15 @@ fn run(has_terminal: bool) -> Result<()> {
     let library = Library::open(&data_dir.join("library.sqlite")).context("open library")?;
     import_files(&library, &args.import);
     let library = Arc::new(Mutex::new(library));
-    let youtube = Arc::new(YtDlp {
-        binary: args.yt_dlp.clone(),
-        ffmpeg_location: None,
-    });
-    match youtube.version() {
-        Ok(v) => tracing::info!("yt-dlp {v}"),
-        Err(e) => tracing::warn!("{e} — YouTube search/download disabled until installed"),
+    let resolutions = tools::resolve_all(&Tool::ALL, &args.search_env(&data_dir));
+    tools::log_resolutions(&resolutions);
+    let tools_notice = tools_notice(&resolutions);
+    let youtube = Arc::new(YtDlp::from_resolutions(&resolutions));
+    if resolutions[0].found.is_some() {
+        match youtube.version() {
+            Ok(v) => tracing::info!("yt-dlp {v}"),
+            Err(e) => tracing::warn!("yt-dlp does not run: {e}"),
+        }
     }
 
     let (engine, _audio, audio_status) = start_audio(args.no_audio);
@@ -273,9 +348,13 @@ fn run(has_terminal: bool) -> Result<()> {
         rt.block_on(async {
             let mut last_pin = None;
             let mut tick = tokio::time::interval(Duration::from_millis(500));
+            // One listener for the whole loop: a fresh ctrl_c() per iteration misses a
+            // Ctrl-C that arrives between two iterations, and the process never stops.
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
             loop {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break,
+                    _ = &mut ctrl_c => break,
                     _ = tick.tick() => {
                         if let Some(st) = &status {
                             let pin = st.status().pin_to_display;
@@ -304,6 +383,7 @@ fn run(has_terminal: bool) -> Result<()> {
             music_dir,
             link: link.as_ref().map(|l| l.status_handle()),
             audio_status,
+            tools_notice,
         };
         if let Err(e) = wheelsync_ui::run(deps) {
             match e {
@@ -333,6 +413,32 @@ mod tests {
             Args::try_parse_from(["wheelsync", "--headless", "--no-audio", "--port", "0"]).unwrap();
         assert!(a.headless && a.no_audio);
         assert_eq!(a.port, 0);
+        let a = Args::try_parse_from(["wheelsync", "--ffmpeg", "/x/ffmpeg", "doctor"]).unwrap();
+        assert!(matches!(a.command, Some(Cmd::Doctor)));
+        assert_eq!(a.ffmpeg, Some(PathBuf::from("/x/ffmpeg")));
+        assert_eq!(a.yt_dlp, None);
+    }
+
+    #[test]
+    fn notice_names_missing_tools_but_not_ffprobe() {
+        use tools::{Resolution, Source};
+        let r = |tool, found: bool| Resolution {
+            tool,
+            found: found.then(|| (PathBuf::from("/bin/x"), Source::Path)),
+            searched: vec![PathBuf::from("/a/x"), PathBuf::from("/b/x")],
+        };
+        assert_eq!(
+            tools_notice(&[
+                r(Tool::YtDlp, true),
+                r(Tool::Ffmpeg, true),
+                r(Tool::Ffprobe, false)
+            ]),
+            None
+        );
+        assert_eq!(
+            tools_notice(&[r(Tool::YtDlp, false), r(Tool::Ffmpeg, true)]).unwrap(),
+            "yt-dlp not found. Searched: /a/x, /b/x"
+        );
     }
 
     #[test]

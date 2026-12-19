@@ -1,12 +1,14 @@
 //! YouTube search + audio download via the `yt-dlp` CLI (spawned as a subprocess; yt-dlp
-//! and ffmpeg must be on PATH). Everything goes through [`YouTubeBackend`] so tests use a
+//! and ffmpeg are located by [`crate::tools`]). Everything goes through [`YouTubeBackend`] so tests use a
 //! fake and other sources can be added later.
 //!
 //! Audio is extracted to **M4A (AAC)**: symphonia, our pure-Rust decoder, has no Opus
 //! decoder, so YouTube's Opus/WebM streams are converted by ffmpeg when no native M4A
 //! stream is available.
 
+use crate::tools::{self, NotFound, Resolution, Tool};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -53,8 +55,9 @@ pub struct Downloaded {
 
 #[derive(Debug, Error)]
 pub enum YtError {
-    #[error("yt-dlp not found ({0}); install yt-dlp and ffmpeg and make sure they are on PATH")]
-    NotInstalled(String),
+    /// yt-dlp or ffmpeg is missing; the message lists every place searched.
+    #[error("{0}")]
+    NotInstalled(NotFound),
     #[error("yt-dlp failed (exit {code:?}): {stderr}")]
     Failed { code: Option<i32>, stderr: String },
     #[error("could not parse yt-dlp output: {0}")]
@@ -205,7 +208,16 @@ pub fn parse_done_line(line: &str) -> Option<Downloaded> {
 #[derive(Debug, Clone)]
 pub struct YtDlp {
     pub binary: PathBuf,
+    /// Passed as `--ffmpeg-location`, so yt-dlp doesn't have to find ffmpeg on its own PATH.
     pub ffmpeg_location: Option<PathBuf>,
+    /// Where discovery looked for yt-dlp, for the error when it cannot be started.
+    pub yt_dlp_searched: Vec<PathBuf>,
+    /// Set when ffmpeg was not found: downloads fail up front with this instead of after
+    /// the download, when yt-dlp wants to convert the audio.
+    pub ffmpeg_missing: Option<NotFound>,
+    /// PATH for the yt-dlp process (its own helpers, such as a JavaScript runtime, are
+    /// looked up there).
+    pub child_path: Option<OsString>,
 }
 
 impl Default for YtDlp {
@@ -213,14 +225,48 @@ impl Default for YtDlp {
         YtDlp {
             binary: PathBuf::from("yt-dlp"),
             ffmpeg_location: None,
+            yt_dlp_searched: vec![],
+            ffmpeg_missing: None,
+            child_path: None,
         }
     }
 }
 
 impl YtDlp {
+    /// Backend using what [`tools::resolve_all`] found. A missing yt-dlp keeps the bare name
+    /// (so it still works if it appears on PATH later) and reports `searched` on failure.
+    pub fn from_resolutions(resolutions: &[Resolution]) -> YtDlp {
+        let get = |t: Tool| resolutions.iter().find(|r| r.tool == t);
+        let mut y = YtDlp::default();
+        if let Some(r) = get(Tool::YtDlp) {
+            match r.path() {
+                Some(p) => y.binary = p.to_path_buf(),
+                None => y.yt_dlp_searched = r.searched.clone(),
+            }
+        }
+        if let Some(r) = get(Tool::Ffmpeg) {
+            // The directory, so yt-dlp also finds the ffprobe installed next to ffmpeg.
+            y.ffmpeg_location = r.path().and_then(Path::parent).map(Path::to_path_buf);
+            y.ffmpeg_missing = r.not_found();
+        }
+        // The child's PATH: ours plus the directories the programs were found in.
+        let mut dirs: Vec<PathBuf> = resolutions
+            .iter()
+            .filter_map(|r| r.path().and_then(Path::parent).map(Path::to_path_buf))
+            .collect();
+        dirs.extend(tools::split_path(std::env::var_os("PATH")));
+        let mut seen = std::collections::HashSet::new();
+        dirs.retain(|d| seen.insert(d.clone()));
+        y.child_path = std::env::join_paths(dirs).ok();
+        y
+    }
+
     fn program(&self) -> Command {
         #[allow(unused_mut)]
         let mut c = Command::new(&self.binary);
+        if let Some(p) = &self.child_path {
+            c.env("PATH", p);
+        }
         // The app has no console on Windows, so each yt-dlp would open a window of its own.
         #[cfg(windows)]
         {
@@ -244,7 +290,15 @@ impl YtDlp {
 
     fn spawn_err(&self, e: std::io::Error) -> YtError {
         if e.kind() == std::io::ErrorKind::NotFound {
-            YtError::NotInstalled(self.binary.display().to_string())
+            let searched = if self.yt_dlp_searched.is_empty() {
+                vec![self.binary.clone()]
+            } else {
+                self.yt_dlp_searched.clone()
+            };
+            YtError::NotInstalled(NotFound {
+                tool: Tool::YtDlp,
+                searched,
+            })
         } else {
             YtError::Io(e)
         }
@@ -306,6 +360,9 @@ impl YouTubeBackend for YtDlp {
         progress: &mut dyn FnMut(DownloadEvent),
     ) -> Result<Downloaded, YtError> {
         let url = Self::checked_url(url)?;
+        if let Some(nf) = &self.ffmpeg_missing {
+            return Err(YtError::NotInstalled(nf.clone()));
+        }
         std::fs::create_dir_all(dest_dir)?;
         let template = dest_dir.join("%(id)s.%(ext)s");
         let mut c = self.command();
@@ -456,7 +513,7 @@ mod tests {
     fn missing_binary_is_reported_clearly() {
         let y = YtDlp {
             binary: PathBuf::from("/nonexistent/yt-dlp-wheelsync"),
-            ffmpeg_location: None,
+            ..Default::default()
         };
         assert!(matches!(y.version(), Err(YtError::NotInstalled(_))));
         assert!(matches!(y.search("x", 1), Err(YtError::NotInstalled(_))));
@@ -464,6 +521,65 @@ mod tests {
             y.download("not a url", Path::new("/tmp"), &mut |_| {}),
             Err(YtError::InvalidUrl(_))
         ));
+    }
+
+    #[test]
+    fn discovery_results_configure_the_backend() {
+        use crate::tools::Source;
+        let found = |tool, p: &str| Resolution {
+            tool,
+            found: Some((PathBuf::from(p), Source::KnownLocation)),
+            searched: vec![PathBuf::from(p)],
+        };
+        let missing = |tool, searched: &[&str]| Resolution {
+            tool,
+            found: None,
+            searched: searched.iter().map(PathBuf::from).collect(),
+        };
+
+        let y = YtDlp::from_resolutions(&[
+            found(Tool::YtDlp, "/opt/homebrew/bin/yt-dlp"),
+            found(Tool::Ffmpeg, "/usr/local/bin/ffmpeg"),
+        ]);
+        assert_eq!(y.binary, PathBuf::from("/opt/homebrew/bin/yt-dlp"));
+        assert_eq!(y.ffmpeg_location, Some(PathBuf::from("/usr/local/bin")));
+        assert!(y.ffmpeg_missing.is_none());
+        let child: Vec<PathBuf> = std::env::split_paths(y.child_path.as_ref().unwrap()).collect();
+        assert_eq!(
+            child[..2],
+            [
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin")
+            ]
+        );
+
+        // Neither found: both errors carry the searched paths.
+        let mut y = YtDlp::from_resolutions(&[
+            missing(
+                Tool::YtDlp,
+                &["/nonexistent/a/yt-dlp", "/nonexistent/b/yt-dlp"],
+            ),
+            missing(Tool::Ffmpeg, &["/nonexistent/a/ffmpeg"]),
+        ]);
+        // Missing yt-dlp keeps the bare name, which a test machine may well have on PATH.
+        assert_eq!(y.binary, PathBuf::from("yt-dlp"));
+        y.binary = PathBuf::from("/nonexistent/yt-dlp-wheelsync");
+        match y.search("x", 1) {
+            Err(YtError::NotInstalled(nf)) => {
+                assert_eq!(nf.tool, Tool::YtDlp);
+                assert_eq!(nf.searched.len(), 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match y.download("dQw4w9WgXcQ", Path::new("/nonexistent"), &mut |_| {}) {
+            Err(e @ YtError::NotInstalled(_)) => {
+                let msg = e.to_string();
+                assert!(msg.starts_with("ffmpeg not found"), "{msg}");
+                assert!(msg.contains("/nonexistent/a/ffmpeg"), "{msg}");
+                assert!(msg.contains(tools::TROUBLESHOOTING_URL), "{msg}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     /// Exercises the real yt-dlp process plumbing with a stand-in script that prints the
@@ -486,7 +602,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let y = YtDlp {
             binary: script,
-            ffmpeg_location: None,
+            ..Default::default()
         };
         let mut events = vec![];
         let d = y
@@ -509,7 +625,7 @@ mod tests {
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
         let y = YtDlp {
             binary: bad,
-            ffmpeg_location: None,
+            ..Default::default()
         };
         match y.download("dQw4w9WgXcQ", dir.path(), &mut |_| {}) {
             Err(YtError::Failed {

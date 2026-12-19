@@ -11,6 +11,7 @@ rust-version.workspace = true
 wheelsync-core.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 # rusqlite "bundled": compiles a known SQLite (with FTS5) into the binary so search
 # behaves identically on macOS/Windows/Linux regardless of the system SQLite.
 rusqlite.workspace = true
