@@ -188,6 +188,60 @@ struct WaveformTests {
         #expect(bars.count <= WaveformGeometry.maximumBars)
     }
 
+    // MARK: Levels
+
+    /// Packed bins whose low band follows `lows` (peak pinned at full scale, like a limited
+    /// master).
+    private func packed(_ lows: [UInt8]) -> [UInt8] {
+        return lows.flatMap { [255, $0, 0, 0] }
+    }
+
+    @Test func referenceFollowsTheBodyNotOutliersOrSilence() {
+        #expect(WaveformLevels(bins: []).reference == 1)
+        #expect(WaveformLevels(bins: packed([0, 0, 0])) == WaveformLevels())
+        let bins = packed([UInt8](repeating: 100, count: 990) + [UInt8](repeating: 255, count: 10))
+        let levels = WaveformLevels(bins: bins)
+        #expect(abs(levels.reference - 100.0 / 255) < 0.01)
+        #expect(levels.height(1) == 1)
+        #expect(levels.height(0) == 0)
+        // Near-silence is not stretched to a full bar.
+        let faint = WaveformLevels(bins: packed([1, 2, 3]))
+        #expect(faint.height(3.0 / 255) < 0.5)
+    }
+
+    @Test func loudMasterIsNotASolidBar() {
+        // Every bin peaks at full scale; the body swings between kick and gap.
+        var lows: [UInt8] = []
+        for index in 0..<1000 {
+            lows.append(UInt8(60 + (index % 8) * 25))
+        }
+        var waveform = Waveform()
+        _ = waveform.store(
+            WaveformData(
+                requestID: 1, trackID: 1, kind: .detail, sampleRate: 25_600, samplesPerBin: 256,
+                totalBins: 1000, startBin: 0, bins: packed(lows)))
+        let geometry = WaveformGeometry(width: 1000, height: 100)
+        let bars = geometry.zoomed(
+            waveform: waveform, state: loadedDeck(duration: 10), playhead: 5, visibleSeconds: 10)
+        let heights = Set(bars.dropLast().map { Int($0.rect.w.rounded()) })
+        #expect(heights.count >= 6)
+        #expect((heights.max() ?? 0) - (heights.min() ?? 0) >= 40)
+    }
+
+    @Test func playedColumnsAreDimmed() {
+        let geometry = WaveformGeometry(width: 800, height: 60)
+        let bars = geometry.zoomed(
+            waveform: solidWaveform(bins: 10_000), state: loadedDeck(duration: 100),
+            playhead: 50, visibleSeconds: 8)
+        let columns = bars.dropLast()
+        let played = columns.first { $0.rect.x + $0.rect.z <= 399 }
+        let ahead = columns.first { $0.rect.x >= 401 }
+        #expect(played != nil && ahead != nil)
+        if let played = played, let ahead = ahead {
+            #expect(played.color.x < ahead.color.x)
+        }
+    }
+
     @Test func overviewMapsTimeToWidth() {
         let geometry = WaveformGeometry(width: 400, height: 30)
         let bars = geometry.overview(

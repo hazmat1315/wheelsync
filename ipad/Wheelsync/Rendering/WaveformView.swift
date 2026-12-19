@@ -108,9 +108,12 @@ final class WaveformRenderer: NSObject, MTKViewDelegate {
             return geometry.overview(
                 waveform: link.waveforms.overview(trackID), state: state, playhead: playhead)
         case .zoomed(let visibleSeconds):
+            // Scale by the deck's tempo so both lanes share one real-time scale and the beat
+            // grids of synced decks line up across the stacked waveforms.
+            let tempo = Double(min(max(state.tempoRatio, 0.25), 4))
             return geometry.zoomed(
                 waveform: link.waveforms.detail(trackID), state: state, playhead: playhead,
-                visibleSeconds: visibleSeconds)
+                visibleSeconds: visibleSeconds * tempo)
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::icons::{self, Icon};
 use crate::library::{DownloadRow, DownloadState, Row, Sort, SortKey, sort_rows};
 use crate::settings_view::{DeviceLister, SettingsView};
 use crate::theme::{Theme, mix, radius, space};
-use crate::waveform::Ballistics;
+use crate::waveform::{self as wave, Ballistics, Column, WaveLevels};
 use crate::widgets::{
     self, Knob, Markers, Pad, VFader, caption, format_duration_ms, format_time, hfader,
     icon_button, progress_bar, segmented,
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wheelsync_audio::{EngineHandle, EngineSnapshot};
+use wheelsync_audio::{EngineHandle, EngineSnapshot, TrackMeta};
 use wheelsync_core::*;
 use wheelsync_library::tools::Resolution;
 use wheelsync_library::{
@@ -25,6 +25,36 @@ use wheelsync_library::{
 use wheelsync_link::instant::{InstantDeps, InstantEvent, start_instant_play};
 use wheelsync_link::services::load_library_track;
 use wheelsync_link::{LinkStatus, LinkStatusHandle};
+
+/// [`WaveLevels`] of a deck's detail and overview waveforms, keyed by the waveform data it
+/// was measured from: an instant-play stream swaps in its analysed waveforms later (a new
+/// `TrackMeta`), which re-measures.
+struct LevelsCache {
+    key: (u64, usize, usize, usize),
+    detail: WaveLevels,
+    overview: WaveLevels,
+}
+
+impl LevelsCache {
+    fn key(m: &TrackMeta) -> (u64, usize, usize, usize) {
+        (
+            m.track_id,
+            m.detail.bins.as_ptr() as usize,
+            m.detail.bins.len(),
+            m.overview.bins.len(),
+        )
+    }
+}
+
+/// Main waveform lane height bounds (each of the two stacked lanes).
+const LANE_MIN_H: f32 = 36.0;
+const LANE_MAX_H: f32 = 130.0;
+/// Height a deck panel needs below the main waveform (header, overview, platter row, FX).
+const DECK_MIN_H: f32 = 452.0;
+/// Largest platter diameter.
+const PLATTER_MAX_D: f32 = 180.0;
+/// Inner margin of the main waveform card.
+const MAIN_WAVE_PAD: f32 = 4.0;
 
 /// Audio output as started by the binary.
 #[derive(Debug, Clone)]
@@ -155,8 +185,10 @@ pub struct WheelsyncApp {
     jog_touched: [bool; NUM_DECKS],
 
     /// Reused every frame (no per-frame waveform allocations).
-    overview_cols: [Vec<WaveBin>; NUM_DECKS],
-    zoom_cols: [Vec<WaveBin>; NUM_DECKS],
+    overview_cols: [Vec<Column>; NUM_DECKS],
+    zoom_cols: [Vec<Column>; NUM_DECKS],
+    /// Display normalisation per deck, measured once per waveform (see [`LevelsCache`]).
+    wave_levels: [Option<Arc<LevelsCache>>; NUM_DECKS],
     deck_meters: [Ballistics; NUM_DECKS],
     master_meters: [Ballistics; 2],
     last_frame: Option<Instant>,
@@ -209,6 +241,7 @@ impl WheelsyncApp {
             jog_touched: [false; NUM_DECKS],
             overview_cols: [Vec::new(), Vec::new()],
             zoom_cols: [Vec::new(), Vec::new()],
+            wave_levels: [None, None],
             deck_meters: [Ballistics::default(); NUM_DECKS],
             master_meters: [Ballistics::default(); 2],
             last_frame: None,
@@ -611,7 +644,7 @@ impl WheelsyncApp {
             .show(ui, |ui| self.top_bar(ui, link.as_ref()));
         egui::Panel::bottom("library")
             .resizable(true)
-            .default_size(300.0)
+            .default_size(220.0)
             .size_range(190.0..=640.0)
             .show_separator_line(false)
             .frame(Frame::new().fill(p.bg).inner_margin(Margin {
@@ -876,8 +909,13 @@ impl WheelsyncApp {
     // ================================================================ decks + mixer
 
     fn decks_and_mixer(&mut self, ui: &mut Ui, snap: &EngineSnapshot) {
-        let avail = ui.available_size();
         let gap = space::M;
+        ui.spacing_mut().item_spacing.y = gap;
+        // The main waveform takes what the decks don't need, within sensible bounds.
+        let lane_h = ((ui.available_height() - DECK_MIN_H - gap - 2.0 * MAIN_WAVE_PAD - 4.0) / 2.0)
+            .clamp(LANE_MIN_H, LANE_MAX_H);
+        self.main_waveform(ui, snap, lane_h);
+        let avail = ui.available_size();
         let deck_w = ((avail.x - MIXER_WIDTH - 2.0 * gap) / 2.0).max(360.0);
         let h = avail.y;
         let theme = self.theme;
@@ -905,17 +943,95 @@ impl WheelsyncApp {
         });
     }
 
+    /// The deck's loaded track metadata, if it matches what the engine reports as loaded.
+    fn meta(&self, deck: DeckId, s: &DeckState) -> Option<Arc<TrackMeta>> {
+        self.deps
+            .engine
+            .track_meta(deck)
+            .filter(|m| Some(m.track_id) == s.track_id)
+    }
+
+    /// Display normalisation for a deck's waveforms, measured once per waveform.
+    fn levels(&mut self, deck: DeckId, m: &TrackMeta) -> Arc<LevelsCache> {
+        let key = LevelsCache::key(m);
+        let slot = &mut self.wave_levels[deck.index()];
+        match slot {
+            Some(c) if c.key == key => c.clone(),
+            _ => slot
+                .insert(Arc::new(LevelsCache {
+                    key,
+                    detail: WaveLevels::measure(&m.detail.bins),
+                    overview: WaveLevels::measure(&m.overview.bins),
+                }))
+                .clone(),
+        }
+    }
+
+    /// The main scrolling waveform: both decks stacked on one real-time scale (each lane
+    /// shows `ZOOM_WINDOW_S × tempo` of its track), so synced beat grids line up across
+    /// the lanes, with one playhead through both. Mirrors the iPad's waveform band.
+    fn main_waveform(&mut self, ui: &mut Ui, snap: &EngineSnapshot, lane_h: f32) {
+        let theme = self.theme;
+        let p = theme.p;
+        let gap = 2.0;
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(radius::LARGE))
+            .inner_margin(MAIN_WAVE_PAD)
+            .show(ui, |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), 2.0 * lane_h + gap),
+                    Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                for deck in [DeckId::A, DeckId::B] {
+                    let i = deck.index();
+                    let s = &snap.decks[i];
+                    let meta = self.meta(deck, s);
+                    let cache = meta.as_deref().map(|m| self.levels(deck, m));
+                    let unmeasured = WaveLevels::default();
+                    let levels = cache.as_deref().map_or(&unmeasured, |c| &c.detail);
+                    let (bins, spb, sr) = meta
+                        .as_deref()
+                        .map(|m| {
+                            (
+                                m.detail.bins.as_slice(),
+                                m.detail.samples_per_bin,
+                                m.sample_rate,
+                            )
+                        })
+                        .unwrap_or((&[], 1, 1));
+                    let lane = widgets::Lane {
+                        label: if deck == DeckId::A { "A" } else { "B" },
+                        accent: theme.deck(deck),
+                        bins,
+                        levels,
+                        samples_per_bin: spb,
+                        sample_rate: sr,
+                        position_s: s.position_s,
+                        window_s: wave::ZOOM_WINDOW_S * s.tempo_ratio.clamp(0.25, 4.0) as f64,
+                        grid: (s.original_bpm, s.beat_offset_s),
+                        markers: markers(s),
+                    };
+                    let top = rect.top() + i as f32 * (lane_h + gap);
+                    let lane_rect = Rect::from_x_y_ranges(rect.x_range(), top..=top + lane_h);
+                    widgets::wave_lane(&painter, lane_rect, &theme, &lane, &mut self.zoom_cols[i]);
+                }
+                if snap.decks.iter().any(|d| d.track_id.is_some()) {
+                    let x = painter.round_to_pixel_center(rect.center().x);
+                    painter.vline(x, rect.y_range(), Stroke::new(2.0, p.text));
+                }
+            });
+    }
+
     fn deck_panel(&mut self, ui: &mut Ui, deck: DeckId, s: &DeckState) {
         let theme = self.theme;
         let p = theme.p;
         let i = deck.index();
         let accent = theme.deck(deck);
         let loaded = s.track_id.is_some();
-        let meta = self
-            .deps
-            .engine
-            .track_meta(deck)
-            .filter(|m| Some(m.track_id) == s.track_id);
+        let meta = self.meta(deck, s);
         ui.spacing_mut().item_spacing = vec2(space::S, space::S);
 
         // ---- header
@@ -980,38 +1096,11 @@ impl WheelsyncApp {
             });
         });
 
-        // ---- waveforms
-        let markers = Markers {
-            cue_s: loaded.then_some(s.cue_point_s),
-            hot_cues: &s.hot_cues,
-            loop_s: match (s.loop_in_s, s.loop_out_s) {
-                (Some(a), Some(b)) if s.loop_active => Some((a, b)),
-                _ => None,
-            },
-        };
-        let (detail, spb, sr) = meta
-            .as_ref()
-            .map(|m| {
-                (
-                    m.detail.bins.as_slice(),
-                    m.detail.samples_per_bin,
-                    m.sample_rate,
-                )
-            })
-            .unwrap_or((&[], 1, 1));
-        widgets::zoomed(
-            ui,
-            &theme,
-            accent,
-            detail,
-            spb,
-            sr,
-            &mut self.zoom_cols[i],
-            s.position_s,
-            (s.original_bpm, s.beat_offset_s),
-            &markers,
-            72.0,
-        );
+        // ---- overview (the scrolling waveform is the shared main view above the decks)
+        let markers = markers(s);
+        let cache = meta.as_deref().map(|m| self.levels(deck, m));
+        let unmeasured = WaveLevels::default();
+        let ov_levels = cache.as_deref().map_or(&unmeasured, |c| &c.overview);
         let overview_bins = meta
             .as_ref()
             .map(|m| m.overview.bins.as_slice())
@@ -1021,11 +1110,12 @@ impl WheelsyncApp {
             &theme,
             accent,
             overview_bins,
+            ov_levels,
             &mut self.overview_cols[i],
             s.duration_s,
             s.position_s,
             &markers,
-            30.0,
+            40.0,
         ) && loaded
         {
             self.control(ControlEvent::Seek {
@@ -1040,9 +1130,11 @@ impl WheelsyncApp {
         let pitch_w = 56.0;
         let full_w = ui.available_width();
         let ctrl_w = (full_w * 0.42).clamp(200.0, 270.0);
+        // The platter is a control, not the centrepiece: it gets at most ~3/4 of the row
+        // height and never more than PLATTER_MAX_D, leaving the waveforms the visual weight.
         let platter_d = (full_w - pitch_w - ctrl_w - 2.0 * space::M)
-            .min(mid_h)
-            .max(120.0);
+            .min(mid_h * 0.75)
+            .clamp(110.0, PLATTER_MAX_D);
         ui.allocate_ui_with_layout(
             vec2(full_w, mid_h),
             Layout::left_to_right(Align::Center),
@@ -2393,6 +2485,18 @@ impl eframe::App for WheelsyncApp {
 }
 
 // ================================================================ helpers
+
+/// Cue, hot cues and active loop of a deck, for the waveform views.
+fn markers(s: &DeckState) -> Markers<'_> {
+    Markers {
+        cue_s: s.track_id.is_some().then_some(s.cue_point_s),
+        hot_cues: &s.hot_cues,
+        loop_s: match (s.loop_in_s, s.loop_out_s) {
+            (Some(a), Some(b)) if s.loop_active => Some((a, b)),
+            _ => None,
+        },
+    }
+}
 
 fn card(theme: &Theme) -> Frame {
     Frame::new()

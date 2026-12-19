@@ -30,7 +30,11 @@ struct SurfaceLayout: Equatable {
             available -= SurfaceLayout.bannerHeight + SurfaceLayout.spacing
         }
         available = max(available, 0)
-        let waveforms = min(max(size.height * 0.16, 100), 190)
+        // The two stacked waveforms get ~22 % of the height, but only from room the full
+        // (non-compact) decks and mixer don't need; never less than the old 16 % band.
+        let baseline = min(max(size.height * 0.16, 100), 190)
+        let spare = available - SurfaceLayout.controlsMinimum(isLandscape, compact: false)
+        let waveforms = max(baseline, min(min(max(size.height * 0.22, 120), 280), spare))
 
         var top = waveforms
         var compact = false

@@ -9,6 +9,9 @@ struct Waveform {
     private(set) var bins: [UInt8] = []
     /// Changes whenever data arrives, so renderers know when to rebuild.
     private(set) var revision = 0
+    /// Display scaling measured over the loaded bins (`WaveformLevels`); re-measured as chunks
+    /// arrive.
+    private(set) var levels = WaveformLevels()
 
     /// Sanity limit: about 12 h of detail data. A corrupt header must not allocate gigabytes.
     static let maximumBins = 8_000_000
@@ -44,6 +47,7 @@ struct Waveform {
         }
         let first = start * WaveformData.bytesPerBin
         bins.replaceSubrange(first..<(first + data.bins.count), with: data.bins)
+        levels = WaveformLevels(bins: bins)
         revision += 1
         return true
     }

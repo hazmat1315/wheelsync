@@ -199,17 +199,24 @@ pub fn detail_waveform(buf: &AudioBuffer) -> Waveform {
     }
 }
 
-/// Overview: reduce the detail waveform to at most [`OVERVIEW_BINS`] columns (max-hold).
+/// Overview: reduce the detail waveform to at most [`OVERVIEW_BINS`] columns. `peak` is
+/// max-held (it is a sample peak); the bands are averaged as power (RMS over the group), so
+/// the overview keeps the track's loudness structure. Max-holding band RMS over ~150 ms
+/// groups catches a kick in every group and flattens a dance track to a solid bar.
 pub fn overview_waveform(detail: &Waveform) -> Waveform {
     let group = detail.bins.len().div_ceil(OVERVIEW_BINS).max(1);
+    let rms = |c: &[WaveBin], f: fn(&WaveBin) -> u8| -> u8 {
+        let e: f32 = c.iter().map(|b| (f(b) as f32).powi(2)).sum();
+        (e / c.len().max(1) as f32).sqrt().round().clamp(0.0, 255.0) as u8
+    };
     let bins = detail
         .bins
         .chunks(group)
         .map(|c| WaveBin {
             peak: c.iter().map(|b| b.peak).max().unwrap_or(0),
-            low: c.iter().map(|b| b.low).max().unwrap_or(0),
-            mid: c.iter().map(|b| b.mid).max().unwrap_or(0),
-            high: c.iter().map(|b| b.high).max().unwrap_or(0),
+            low: rms(c, |b| b.low),
+            mid: rms(c, |b| b.mid),
+            high: rms(c, |b| b.high),
         })
         .collect();
     Waveform {
@@ -334,5 +341,34 @@ pub(crate) mod tests {
         let ov = overview_waveform(&long);
         assert_eq!(ov.bins.len(), 2000);
         assert_eq!(ov.samples_per_bin, 256 * 5);
+    }
+
+    #[test]
+    fn overview_averages_band_power_and_holds_peaks() {
+        let loud = WaveBin {
+            peak: 250,
+            low: 200,
+            mid: 0,
+            high: 0,
+        };
+        let quiet = WaveBin {
+            peak: 10,
+            low: 0,
+            mid: 0,
+            high: 0,
+        };
+        // 5 bins per overview bin: one "kick" and four gaps.
+        let mut bins = Vec::new();
+        for _ in 0..2048 {
+            bins.extend([loud, quiet, quiet, quiet, quiet]);
+        }
+        let ov = overview_waveform(&Waveform {
+            samples_per_bin: 256,
+            bins,
+        });
+        let b = ov.bins[7];
+        assert_eq!(b.peak, 250);
+        // RMS of [200, 0, 0, 0, 0] = 200/√5 ≈ 89, not the max-held 200.
+        assert_eq!(b.low, 89);
     }
 }
