@@ -54,6 +54,7 @@ struct ConnectView: View {
                 } else {
                     desktopList
                     manualEntry
+                    nameEntry
                 }
             }
             .frame(maxWidth: 520)
@@ -138,6 +139,28 @@ struct ConnectView: View {
                 .font(.footnote)
             }
         }
+    }
+
+    private var nameEntry: some View {
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Name of this iPad")
+                .font(.footnote)
+                .foregroundStyle(Theme.dimText)
+            TextField("iPad", text: customName)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .padding(10)
+                .background(Theme.track)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityLabel("Name of this iPad")
+        }
+    }
+
+    /// Saved on every keystroke, so an automatic reconnect can't lose it.
+    private var customName: Binding<String> {
+        return Binding(
+            get: { link.customDeviceName },
+            set: { link.setCustomDeviceName($0) })
     }
 
     private func connectTyped() {

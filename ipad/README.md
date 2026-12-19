@@ -45,8 +45,10 @@ Loading onto a playing deck needs a second tap on the same button within 4 secon
 
 ## Device name
 
-The desktop lists this iPad as `<device name> (<model>, iOS <version>) #<id>`, and the connection screen shows the same text. iOS only reveals the user's own device name to apps with a special entitlement, so the first part is usually just "iPad". The id is the start of the per-install client id.
+The desktop lists this iPad as `<name> (<model>, iOS <version>) #<id>`, and the connection screen shows the same text. Set the name in the field on that screen. It is kept in UserDefaults and used from the next connection on; pairings are not affected. If the field is empty, the name is the one iOS reports, which is usually just "iPad" because iOS only reveals the real device name to apps with a special entitlement. The id is the start of the per-install client id.
 
 ## Headphone cue
 
-The app asks for the PCM fallback. Current desktops refuse every stream request, and the app then greys out the monitor button. To add a codec, write a `CueDecoder` and add its row to `CueCodecTable`; the first row is the one requested. Codec numbers the app doesn't know are turned down politely.
+The "iPad phones" button in the mixer plays the desktop's headphone cue mix on this iPad. The app asks for PCM, and desktops stream it: 16-bit stereo at the rate of the desktop's sound card, about 1.5 Mbit/s. Playback keeps a jitter buffer of about 50 ms, so it suits cueing, not scratching. If a desktop declines the stream (older builds did), the app greys out the button, and tapping it shows the reason.
+
+Opus is the compressed codec of the protocol (PROTOCOL.md §10.3), with PCM as the fallback. Neither side implements it yet. To add a codec, write a `CueDecoder` and add its row to `CueCodecTable`; the first row is the one requested. Codec numbers the app doesn't know are turned down politely.

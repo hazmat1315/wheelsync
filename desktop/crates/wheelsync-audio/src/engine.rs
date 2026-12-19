@@ -109,6 +109,16 @@ pub struct HotCueChange {
     pub position_s: Option<f64>,
 }
 
+/// Beat grid and key of a file, without preparing it for a deck (blocking). A known tempo
+/// or key is kept, as in [`AnalysisSource::Detect`].
+pub fn analyse_file(
+    path: &Path,
+    bpm: Option<f32>,
+    key: Option<MusicalKey>,
+) -> Result<TrackAnalysis, DecodeError> {
+    Ok(AnalysisSource::Detect { bpm, key }.resolve(&decode_file(path)?))
+}
+
 /// Decode and analyse a file (blocking; run on a worker thread).
 pub fn prepare_track(
     path: &Path,

@@ -3,11 +3,12 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wheelsync_audio::{EngineHandle, EngineSnapshot};
 use wheelsync_core::*;
 use wheelsync_library::{
-    DownloadEvent, Library, Track, YouTubeBackend, YtSearchResult, fetch_youtube_track,
+    AnalysisStatus, DownloadEvent, Library, Track, YouTubeBackend, YtSearchResult,
+    fetch_youtube_track,
 };
 use wheelsync_link::LinkStatusHandle;
 use wheelsync_link::services::load_library_track;
@@ -51,12 +52,27 @@ struct DownloadRow {
     finished: bool,
 }
 
+/// How often the track list is read again while listed tracks are being analysed.
+const ANALYSIS_REFRESH: Duration = Duration::from_secs(1);
+
+/// BPM or key column: the value, or why there is none.
+fn analysed_label(value: Option<String>, status: AnalysisStatus) -> String {
+    value.unwrap_or_else(|| {
+        match status {
+            AnalysisStatus::Pending => "analysing…",
+            AnalysisStatus::Done | AnalysisStatus::Failed => "–",
+        }
+        .into()
+    })
+}
+
 pub struct WheelsyncApp {
     deps: UiDeps,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
     search: String,
     last_search: Option<String>,
+    library_read_at: Instant,
     tracks: Vec<Track>,
     total_tracks: u32,
     yt_query: String,
@@ -86,6 +102,7 @@ impl WheelsyncApp {
             rx,
             search: String::new(),
             last_search: None,
+            library_read_at: Instant::now(),
             tracks: vec![],
             total_tracks: 0,
             yt_query: String::new(),
@@ -109,7 +126,12 @@ impl WheelsyncApp {
     }
 
     fn refresh_library(&mut self, force: bool) {
-        if !force && self.last_search.as_deref() == Some(self.search.as_str()) {
+        let analysed_since = self.library_read_at.elapsed() >= ANALYSIS_REFRESH
+            && self
+                .tracks
+                .iter()
+                .any(|t| t.analysis_status == AnalysisStatus::Pending);
+        if !force && !analysed_since && self.last_search.as_deref() == Some(self.search.as_str()) {
             return;
         }
         match self
@@ -126,6 +148,7 @@ impl WheelsyncApp {
             Err(e) => self.status_line = format!("library error: {e}"),
         }
         self.last_search = Some(self.search.clone());
+        self.library_read_at = Instant::now();
     }
 
     fn load(&mut self, deck: DeckId, track: &Track) {
@@ -332,8 +355,10 @@ impl WheelsyncApp {
                         for t in &self.tracks {
                             ui.label(&t.title);
                             ui.label(&t.artist);
-                            ui.label(t.bpm.map_or("–".into(), |b| format!("{b:.1}")));
-                            ui.label(t.key.map_or("–".into(), |k| k.camelot()));
+                            let bpm = t.bpm.map(|b| format!("{b:.1}"));
+                            ui.label(analysed_label(bpm, t.analysis_status));
+                            let key = t.key.map(|k| k.camelot());
+                            ui.label(analysed_label(key, t.analysis_status));
                             ui.label(format_time(t.duration_ms as f64 / 1000.0));
                             ui.horizontal(|ui| {
                                 for d in DeckId::ALL {
@@ -814,5 +839,21 @@ impl eframe::App for WheelsyncApp {
         });
         // Playheads and meters move continuously.
         ctx.request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analysed_columns_show_the_value_or_the_status() {
+        use AnalysisStatus::*;
+        for status in [Pending, Done, Failed] {
+            assert_eq!(analysed_label(Some("8A".into()), status), "8A");
+        }
+        assert_eq!(analysed_label(None, Pending), "analysing…");
+        assert_eq!(analysed_label(None, Done), "–");
+        assert_eq!(analysed_label(None, Failed), "–");
     }
 }

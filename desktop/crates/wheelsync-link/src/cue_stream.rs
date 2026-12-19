@@ -193,10 +193,7 @@ mod tests {
     fn pcm_is_used_only_when_the_client_allows_it() {
         assert!(pcm_acceptable(CueCodec::PcmS16, 0));
         assert!(!pcm_acceptable(CueCodec::Opus, 0));
-        assert!(!pcm_acceptable(
-            CueCodec::AacLc,
-            CueCodec::Opus.accept_bit()
-        ));
+        assert!(!pcm_acceptable(CueCodec::Opus, CueCodec::Opus.accept_bit()));
         assert!(pcm_acceptable(
             CueCodec::Opus,
             CueCodec::PcmS16.accept_bit()

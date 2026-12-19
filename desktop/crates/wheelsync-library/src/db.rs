@@ -22,6 +22,16 @@ pub enum LibraryError {
 
 pub type Result<T> = std::result::Result<T, LibraryError>;
 
+/// Where a track is in the background analysis (beat grid and key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisStatus {
+    /// Waiting for, or in, analysis.
+    Pending,
+    Done,
+    /// The file could not be analysed. Loading or importing the track tries again.
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub id: i64,
@@ -39,6 +49,7 @@ pub struct Track {
     /// Beat grid and key, if this track has been analysed by the current algorithms.
     /// When `None`, `bpm` and `key` may still hold values from elsewhere.
     pub analysis: Option<TrackAnalysis>,
+    pub analysis_status: AnalysisStatus,
 }
 
 impl Track {
@@ -74,7 +85,7 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
@@ -140,10 +151,18 @@ CREATE TABLE hot_cues (
 ) WITHOUT ROWID;
 "#;
 
-/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
-const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2];
+/// v3: analysis status, so imports can be analysed in the background. A row whose
+/// `analysis_version` is not current counts as pending, whatever its status says.
+const SCHEMA_V3: &str = r#"
+ALTER TABLE tracks ADD COLUMN analysis_status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (analysis_status IN ('pending', 'done', 'failed'));
+UPDATE tracks SET analysis_status = 'done' WHERE analysis_version > 0;
+"#;
 
-const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version";
+/// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+
+const TRACK_COLS: &str = "t.id, t.title, t.artist, t.duration_ms, t.bpm, t.musical_key, t.path, t.added_at, t.source, t.source_id, t.beat_offset_s, t.analysis_version, t.analysis_status";
 
 fn source_str(s: TrackSource) -> &'static str {
     match s {
@@ -159,7 +178,13 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
     let bpm = r.get::<_, Option<f64>>(4)?.map(|b| b as f32);
     let key = key.and_then(|k| MusicalKey::parse_camelot(&k));
     let beat_offset_s = r.get(10)?;
-    let analysed = r.get::<_, i32>(11)? == ANALYSIS_VERSION;
+    let status: String = r.get(12)?;
+    let analysis_status = match status.as_str() {
+        _ if r.get::<_, i32>(11)? != ANALYSIS_VERSION => AnalysisStatus::Pending,
+        "done" => AnalysisStatus::Done,
+        "failed" => AnalysisStatus::Failed,
+        _ => AnalysisStatus::Pending,
+    };
     Ok(Track {
         id: r.get(0)?,
         title: r.get(1)?,
@@ -175,11 +200,12 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
             TrackSource::Local
         },
         source_id: r.get(9)?,
-        analysis: analysed.then_some(TrackAnalysis {
+        analysis: (analysis_status == AnalysisStatus::Done).then_some(TrackAnalysis {
             bpm,
             beat_offset_s,
             key,
         }),
+        analysis_status,
     })
 }
 
@@ -247,6 +273,7 @@ impl Library {
     }
 
     /// Insert a track, or update the metadata of the track already stored at that path.
+    /// It is left pending analysis, unless the stored analysis still applies.
     pub fn add_track(&self, t: &NewTrack) -> Result<i64> {
         if t.title.trim().is_empty() {
             return Err(LibraryError::Invalid("title must not be empty"));
@@ -257,8 +284,10 @@ impl Library {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(path) DO UPDATE SET
                 title = excluded.title, artist = excluded.artist, duration_ms = excluded.duration_ms,
+                analysis_status = CASE WHEN excluded.bpm IS NULL AND excluded.musical_key IS NULL
+                    AND analysis_status = 'done' THEN 'done' ELSE 'pending' END,
                 analysis_version = CASE WHEN excluded.bpm IS NULL AND excluded.musical_key IS NULL
-                    THEN analysis_version ELSE 0 END,
+                    AND analysis_status = 'done' THEN analysis_version ELSE 0 END,
                 bpm = COALESCE(excluded.bpm, bpm), musical_key = COALESCE(excluded.musical_key, musical_key),
                 source = excluded.source, source_id = excluded.source_id
              RETURNING id",
@@ -308,7 +337,8 @@ impl Library {
             return Err(LibraryError::Invalid("beat offset must be finite"));
         }
         let n = self.conn.execute(
-            "UPDATE tracks SET bpm = ?2, musical_key = ?3, beat_offset_s = ?4, analysis_version = ?5
+            "UPDATE tracks SET bpm = ?2, musical_key = ?3, beat_offset_s = ?4,
+                analysis_version = ?5, analysis_status = 'done'
              WHERE id = ?1",
             params![
                 id,
@@ -323,6 +353,30 @@ impl Library {
         } else {
             Ok(())
         }
+    }
+
+    /// Record that a track can't be analysed, so it isn't tried over and over. Known BPM and
+    /// key values stay.
+    pub fn mark_analysis_failed(&self, id: i64) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE tracks SET analysis_version = ?2, analysis_status = 'failed' WHERE id = ?1",
+            params![id, ANALYSIS_VERSION],
+        )?;
+        if n == 0 {
+            Err(LibraryError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The next track to analyse: the newest one that is pending.
+    pub fn next_pending_analysis(&self) -> Result<Option<Track>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {TRACK_COLS} FROM tracks t
+             WHERE t.analysis_status = 'pending' OR t.analysis_version <> ?1
+             ORDER BY t.added_at DESC, t.id DESC LIMIT 1"
+        ))?;
+        Ok(st.query_row([ANALYSIS_VERSION], row_to_track).optional()?)
     }
 
     /// Stored hot cues of a track, seconds. All empty for unknown tracks.
@@ -805,6 +859,64 @@ mod tests {
                 .unwrap();
             assert_eq!(v, SCHEMA_VERSION);
         }
+    }
+
+    #[test]
+    fn v2_analysis_results_migrate_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "BEGIN; {SCHEMA_V1} {SCHEMA_V2} PRAGMA user_version = 2; COMMIT;
+                 INSERT INTO tracks (title, bpm, beat_offset_s, analysis_version, path, added_at, source)
+                 VALUES ('Analysed', 120, 0.25, 1, '/a', 1, 'local'), ('New', NULL, 0, 0, '/b', 1, 'local');"
+            ))
+            .unwrap();
+        let lib = Library::open(&path).unwrap();
+        let a = lib.get_track(1).unwrap().unwrap();
+        assert_eq!(a.analysis_status, AnalysisStatus::Done);
+        assert_eq!(a.analysis.map(|a| a.beat_offset_s), Some(0.25));
+        let b = lib.next_pending_analysis().unwrap().unwrap();
+        assert_eq!(
+            (b.title.as_str(), b.analysis_status),
+            ("New", AnalysisStatus::Pending)
+        );
+    }
+
+    #[test]
+    fn analysis_status_lifecycle() {
+        let lib = Library::open_in_memory().unwrap();
+        let status = |id| lib.get_track(id).unwrap().unwrap().analysis_status;
+        let next = || lib.next_pending_analysis().unwrap().map(|t| t.id);
+        assert_eq!(next(), None);
+        let a = lib.add_track(&nt("A", "", "/a")).unwrap();
+        let b = lib.add_track(&nt("B", "", "/b")).unwrap();
+        assert_eq!((status(a), next()), (AnalysisStatus::Pending, Some(b)));
+
+        // Finding nothing still counts as analysed.
+        lib.update_analysis(b, &TrackAnalysis::default()).unwrap();
+        assert_eq!((status(b), next()), (AnalysisStatus::Done, Some(a)));
+        lib.mark_analysis_failed(a).unwrap();
+        assert_eq!((status(a), next()), (AnalysisStatus::Failed, None));
+        assert_eq!(lib.get_track(a).unwrap().unwrap().analysis, None);
+
+        // Importing again retries a failure and keeps a result.
+        lib.add_track(&nt("A", "", "/a")).unwrap();
+        lib.add_track(&nt("B", "", "/b")).unwrap();
+        assert_eq!(
+            (status(a), status(b)),
+            (AnalysisStatus::Pending, AnalysisStatus::Done)
+        );
+        // Results of an older algorithm are pending again.
+        lib.conn
+            .execute("UPDATE tracks SET analysis_version = -1 WHERE id = ?1", [b])
+            .unwrap();
+        assert_eq!((status(b), next()), (AnalysisStatus::Pending, Some(b)));
+        assert!(matches!(
+            lib.mark_analysis_failed(999),
+            Err(LibraryError::NotFound)
+        ));
     }
 
     #[test]

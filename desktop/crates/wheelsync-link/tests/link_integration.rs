@@ -16,7 +16,7 @@ use wheelsync_core::protocol::*;
 use wheelsync_core::*;
 use wheelsync_library::youtube::watch_url;
 use wheelsync_library::*;
-use wheelsync_link::services::HotCueSaver;
+use wheelsync_link::services::{AnalysisQueue, HotCueSaver};
 use wheelsync_link::{LinkConfig, LinkContext, LinkServer};
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -104,14 +104,14 @@ impl YouTubeBackend for FakeYt {
         }
         progress(DownloadEvent::Converting);
         let path = dest.join(format!("{id}.wav"));
-        click_wav(&path, 120.0, 4.0);
+        click_wav(&path, 120.0, 12.0);
         Ok(Downloaded {
             path,
             meta: YtMetadata {
                 video_id: id.clone(),
                 title: "Fake Artist - Fake Song (Official Audio)".into(),
                 uploader: "Fake Artist".into(),
-                duration_s: Some(4.0),
+                duration_s: Some(12.0),
                 url: watch_url(&id),
                 ..Default::default()
             },
@@ -564,16 +564,16 @@ async fn full_session_controls_the_engine() {
     })
     .await;
 
-    // --- A client that only takes AAC is declined (the desktop has no encoder).
+    // --- A client that only takes Opus is declined (the desktop has no encoder yet).
     send(
         &mut c,
         16,
         Message::CueStreamRequest {
             enable: true,
-            codec: CueCodec::AacLc,
+            codec: CueCodec::Opus,
             sample_rate: 48_000,
             channels: 2,
-            bitrate_kbps: 192,
+            bitrate_kbps: 128,
             accept_codecs: 0,
         },
     )
@@ -1102,5 +1102,69 @@ async fn hot_cues_grid_and_key_are_stored_and_reloaded() {
     let lib = Library::open(&h.dir.path().join("lib.sqlite")).unwrap();
     assert_eq!(lib.hot_cues(id).unwrap(), want);
     assert_eq!(lib.get_track(id).unwrap().unwrap().analysis, Some(edited));
+    h.server.shutdown().await;
+}
+
+/// Poll the library until `id` is no longer waiting for analysis.
+async fn analysed(library: &Mutex<Library>, id: u64) -> Track {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let t = library.lock().unwrap().get_track(id as i64).unwrap();
+            let t = t.expect("track exists");
+            if t.analysis_status != AnalysisStatus::Pending {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("track was not analysed")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn downloads_are_analysed_in_the_background() {
+    let h = start().await;
+    let (mut c, _) = pair(&h, 1).await;
+    let url = "https://youtu.be/bbbbbbbbbbb".into();
+    let download = Message::YouTubeDownload { request_id: 5, url };
+    send(&mut c, 10, download).await;
+    let id = until(&mut c, |m| match m {
+        Message::DownloadProgress {
+            state: DownloadState::Done,
+            track_id,
+            ..
+        } => *track_id,
+        _ => None,
+    })
+    .await;
+    // The download is reported without waiting for the analysis: nothing has run yet.
+    let waiting = h.library.lock().unwrap().get_track(id as i64).unwrap();
+    let waiting = waiting.unwrap();
+    assert_eq!(waiting.analysis_status, AnalysisStatus::Pending);
+    assert_eq!(waiting.bpm, None);
+
+    let _queue = AnalysisQueue::start(h.library.clone());
+    let t = analysed(&h.library, id).await;
+    assert_eq!(t.analysis_status, AnalysisStatus::Done);
+    let bpm = t.bpm.expect("bpm found");
+    assert!((bpm - 120.0).abs() < 1.0, "bpm {bpm}");
+    // Tracks that were already waiting (say, from before a restart) get their turn too.
+    let chord = analysed(&h.library, h.chord_id).await;
+    assert_eq!(chord.key.map(|k| k.camelot()).as_deref(), Some("8B"));
+
+    // Controllers see the stored values without loading the track.
+    let query = Message::LibraryQuery {
+        request_id: 6,
+        query: "fake song".into(),
+        offset: 0,
+        limit: 10,
+    };
+    send(&mut c, 11, query).await;
+    let listed = until(&mut c, |m| match m {
+        Message::LibraryResults { tracks, .. } if tracks.len() == 1 => Some(tracks[0].bpm),
+        _ => None,
+    })
+    .await;
+    assert_eq!(listed, Some(bpm));
     h.server.shutdown().await;
 }

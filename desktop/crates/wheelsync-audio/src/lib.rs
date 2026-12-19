@@ -26,5 +26,5 @@ pub use cue_tap::{CueBlock, CueTap, TapClosed};
 pub use decode::{AudioBuffer, DecodeError, decode_file};
 pub use engine::{
     AnalysisSource, Engine, EngineHandle, EngineSnapshot, HotCueChange, PreparedTrack, TrackMeta,
-    prepare_track,
+    analyse_file, prepare_track,
 };

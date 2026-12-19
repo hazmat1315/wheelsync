@@ -1,10 +1,13 @@
 //! Operations shared by the Link server and the desktop UI.
 
+use std::panic::catch_unwind;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use thiserror::Error;
-use wheelsync_audio::{AnalysisSource, DecodeError, EngineHandle, TrackMeta, prepare_track};
+use wheelsync_audio::{
+    AnalysisSource, DecodeError, EngineHandle, TrackMeta, analyse_file, prepare_track,
+};
 use wheelsync_core::DeckId;
 use wheelsync_library::{Library, LibraryError};
 
@@ -75,9 +78,73 @@ impl Drop for HotCueSaver {
     }
 }
 
+/// Background thread that finds the beat grid and key of imported tracks, one at a time and
+/// newest first. The library itself is the queue (tracks with a pending analysis), so every
+/// kind of import is covered and work that was cut short resumes at the next start.
+///
+/// Dropping it stops the thread after the current track, without waiting for it.
+pub struct AnalysisQueue {
+    _stop: mpsc::Sender<()>,
+}
+
+impl AnalysisQueue {
+    /// How often to look for new imports when there is nothing to do.
+    const INTERVAL: Duration = Duration::from_millis(500);
+
+    pub fn start(library: Arc<Mutex<Library>>) -> AnalysisQueue {
+        let (stop, stopped) = mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("wheelsync-analysis".into())
+            .spawn(move || {
+                loop {
+                    let wait = match analyse_next(&library) {
+                        Ok(true) => Duration::ZERO,
+                        Ok(false) => Self::INTERVAL,
+                        Err(e) => {
+                            tracing::warn!("background analysis: {e}");
+                            Self::INTERVAL
+                        }
+                    };
+                    if stopped.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn analysis thread");
+        AnalysisQueue { _stop: stop }
+    }
+}
+
+/// Analyse one pending track and store the result. `false` if none is pending.
+fn analyse_next(library: &Mutex<Library>) -> Result<bool, LibraryError> {
+    let Some(track) = library.lock().unwrap().next_pending_analysis()? else {
+        return Ok(false);
+    };
+    // The library stays unlocked while this runs. A decoder panic on a broken file must not
+    // end the queue.
+    let result = catch_unwind(|| analyse_file(&track.path, track.bpm, track.key));
+    let lib = library.lock().unwrap();
+    if lib.get_track(track.id)?.as_ref() != Some(&track) {
+        // Deleted, edited or analysed by a deck load meanwhile. If it is still pending, it
+        // comes up again.
+        return Ok(true);
+    }
+    let reason = match result {
+        Ok(Ok(analysis)) => match lib.update_analysis(track.id, &analysis) {
+            Err(LibraryError::Invalid(e)) => e.to_owned(),
+            stored => return stored.map(|()| true),
+        },
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "the decoder crashed".to_owned(),
+    };
+    tracing::warn!("could not analyse {}: {reason}", track.path.display());
+    lib.mark_analysis_failed(track.id)?;
+    Ok(true)
+}
+
 /// Decode a library track and load it onto `deck` with its stored hot cues (blocking; call
-/// from a worker thread). The first load analyses the beat grid and key and stores them;
-/// later loads reuse them.
+/// from a worker thread). Uses the stored beat grid and key; a track that [`AnalysisQueue`]
+/// hasn't reached yet is analysed here and the result stored.
 pub fn load_library_track(
     engine: &EngineHandle,
     library: &Mutex<Library>,
@@ -111,4 +178,86 @@ pub fn load_library_track(
         return Err(LoadError::Engine);
     }
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use wheelsync_audio::AudioBuffer;
+    use wheelsync_audio::decode::write_wav_pcm16;
+    use wheelsync_core::{TrackAnalysis, TrackSource};
+    use wheelsync_library::{AnalysisStatus, NewTrack, Track};
+
+    /// Two seconds of silence: decodes fine, has no beat and no key.
+    fn silence(dir: &Path) -> PathBuf {
+        let path = dir.join("silence.wav");
+        let audio = AudioBuffer {
+            sample_rate: 44_100,
+            samples: vec![0.0; 2 * 2 * 44_100],
+        };
+        write_wav_pcm16(&path, &audio).unwrap();
+        path
+    }
+
+    fn add(library: &Mutex<Library>, path: PathBuf, bpm: Option<f32>) -> i64 {
+        let new = NewTrack {
+            title: "T".into(),
+            artist: String::new(),
+            duration_ms: 0,
+            bpm,
+            key: None,
+            path,
+            source: TrackSource::Local,
+            source_id: None,
+        };
+        library.lock().unwrap().add_track(&new).unwrap()
+    }
+
+    fn get(library: &Mutex<Library>, id: i64) -> Track {
+        library.lock().unwrap().get_track(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn analysis_queue_survives_bad_files_and_keeps_known_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Mutex::new(Library::open_in_memory().unwrap());
+        assert!(!analyse_next(&library).unwrap(), "nothing to do");
+        let good = add(&library, silence(dir.path()), Some(100.0));
+        let garbage = dir.path().join("garbage.m4a");
+        std::fs::write(&garbage, b"not audio").unwrap();
+        let garbage = add(&library, garbage, Some(90.0));
+        let missing = add(&library, dir.path().join("missing.wav"), None);
+
+        for _ in 0..3 {
+            assert!(analyse_next(&library).unwrap());
+        }
+        assert!(!analyse_next(&library).unwrap(), "failures are not retried");
+        for id in [garbage, missing] {
+            assert_eq!(get(&library, id).analysis_status, AnalysisStatus::Failed);
+        }
+        assert_eq!(get(&library, garbage).bpm, Some(90.0));
+        let good = get(&library, good);
+        assert_eq!(good.analysis_status, AnalysisStatus::Done);
+        assert_eq!((good.bpm, good.key), (Some(100.0), None));
+    }
+
+    #[test]
+    fn analysis_queue_leaves_finished_tracks_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Mutex::new(Library::open_in_memory().unwrap());
+        let id = add(&library, silence(dir.path()), None);
+        let edited = TrackAnalysis {
+            bpm: Some(93.0),
+            beat_offset_s: 0.5,
+            key: None,
+        };
+        library
+            .lock()
+            .unwrap()
+            .update_analysis(id, &edited)
+            .unwrap();
+        assert!(!analyse_next(&library).unwrap());
+        assert_eq!(get(&library, id).analysis, Some(edited));
+    }
 }

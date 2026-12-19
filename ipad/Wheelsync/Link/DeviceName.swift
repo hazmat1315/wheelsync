@@ -1,9 +1,33 @@
 import Foundation
 
 /// The name this iPad goes by on the desktop and on its own connection screen. Since iOS 16 the system
-/// reports every iPad as just "iPad", so the model, system version and a short id tell them apart:
+/// reports every iPad as just "iPad", so the user can set a name, and the model, system version and a short id tell them apart:
 /// `iPad (iPad Pro 11-inch M4, iOS 26.1) #3F9A`.
 enum DeviceName {
+    /// What the system says about this device.
+    struct Device: Equatable {
+        var systemName: String
+        var model: String
+        var systemVersion: String
+    }
+
+    /// Longest custom name sent to the desktop.
+    static let maximumLength = 40
+
+    /// `custom` is what the user typed; the system's name is used if it is blank.
+    static func compose(custom: String, device: Device, clientID: [UInt8]) -> String {
+        let name = cleaned(custom)
+        return compose(
+            name: name.isEmpty ? device.systemName : name, model: device.model,
+            systemVersion: device.systemVersion, clientID: clientID)
+    }
+
+    /// One line without surrounding spaces, cut to `maximumLength`.
+    static func cleaned(_ custom: String) -> String {
+        let words = custom.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        return String(words.joined(separator: " ").prefix(maximumLength))
+    }
+
     static func compose(
         name: String, model: String, systemVersion: String, clientID: [UInt8]
     ) -> String {

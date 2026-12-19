@@ -95,10 +95,9 @@ wire_enum!(
     DownloadState { Queued = 0, Downloading = 1, Converting = 2, Done = 3, Failed = 4 }
 );
 
+// 0 belonged to a codec that was removed before anything streamed it. Never reuse it.
 wire_enum!(
     CueCodec {
-        /// AAC-LC, raw access units (no ADTS); AudioSpecificConfig sent in CueStreamConfig.
-        AacLc = 0,
         /// Signed 16-bit little-endian interleaved PCM (fallback every server can send).
         PcmS16 = 1,
         /// Opus (RFC 6716), one bare packet per CueAudio; OpusHead in CueStreamConfig.
@@ -208,7 +207,7 @@ pub struct CueStreamConfig {
     pub channels: u8,
     pub bitrate_kbps: u16,
     pub frames_per_packet: u16,
-    /// AAC AudioSpecificConfig (empty for PCM / when rejected).
+    /// `OpusHead` for Opus, empty for PCM and when rejected.
     pub codec_config: Vec<u8>,
     /// Human-readable reason when `accepted == false`.
     pub reason: String,
@@ -1651,21 +1650,21 @@ mod tests {
             },
             Message::CueStreamRequest {
                 enable: true,
-                codec: CueCodec::AacLc,
+                codec: CueCodec::Opus,
                 sample_rate: 48000,
                 channels: 2,
-                bitrate_kbps: 192,
+                bitrate_kbps: 128,
                 accept_codecs: CueCodec::PcmS16.accept_bit(),
             },
             Message::CueStreamConfig(CueStreamConfig {
                 accepted: false,
                 stream_id: 0,
-                codec: CueCodec::AacLc,
+                codec: CueCodec::Opus,
                 sample_rate: 48000,
                 channels: 2,
-                bitrate_kbps: 192,
-                frames_per_packet: 1024,
-                codec_config: vec![0x11, 0x90],
+                bitrate_kbps: 128,
+                frames_per_packet: 480,
+                codec_config: b"OpusHead\x01\x02\x38\x01\x80\xBB\0\0\0\0\0".to_vec(),
                 reason: "not yet".into(),
             }),
             Message::CueAudio {
@@ -1835,6 +1834,12 @@ mod tests {
         );
         // Clients that predate `accept_codecs` send one byte less.
         assert_eq!(decode(&b[..b.len() - 1]).unwrap().msg, opus(0));
+        // Codec 0 is retired and unassigned numbers are unknown: both are malformed.
+        for codec in [0, 3] {
+            let mut bad = b.clone();
+            bad[9] = codec;
+            assert!(matches!(decode(&bad), Err(CodecError::InvalidValue(_))));
+        }
     }
 
     /// PROTOCOL.md §10.3 example: Opus config with its 19-byte OpusHead.

@@ -10,6 +10,8 @@ protocol PairingStore: AnyObject {
     var lastServerID: String? { get set }
     /// Addresses the user typed, most recent first.
     var typedAddresses: [String] { get set }
+    /// The name the user gave this iPad, as typed. Empty means none.
+    var customDeviceName: String { get set }
     func token(forServer serverID: String) -> String?
     func setToken(_ token: String?, forServer serverID: String)
     /// Which desktop answered at a typed address last time.
@@ -25,6 +27,7 @@ final class SystemPairingStore: PairingStore {
         static let lastServer = "lastServerID"
         static let typed = "typedAddresses"
         static let serverByAddress = "serverIDByAddress"
+        static let deviceName = "customDeviceName"
     }
 
     private static let service = "au.henry.wheelsync.pairing"
@@ -57,6 +60,11 @@ final class SystemPairingStore: PairingStore {
     var typedAddresses: [String] {
         get { return defaults.stringArray(forKey: Key.typed) ?? [] }
         set { defaults.set(newValue, forKey: Key.typed) }
+    }
+
+    var customDeviceName: String {
+        get { return defaults.string(forKey: Key.deviceName) ?? "" }
+        set { defaults.set(newValue, forKey: Key.deviceName) }
     }
 
     func serverID(forAddress address: String) -> String? {

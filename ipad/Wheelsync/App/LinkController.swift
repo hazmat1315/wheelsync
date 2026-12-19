@@ -42,11 +42,14 @@ final class LinkController: ObservableObject {
     private(set) var waveforms = WaveformStore()
 
     /// What the desktop shows for this iPad.
-    let deviceName: String
+    @Published private(set) var deviceName: String
+    /// The friendly name as typed by the user; empty if none is set.
+    @Published private(set) var customDeviceName: String
 
     // MARK: Dependencies
 
     private let store: any PairingStore
+    private let device: DeviceName.Device
     private let browser: any DesktopBrowsing
     private let cueOutput: any CueOutput
     private let makeTransport: (DesktopAddress) -> any LinkTransport
@@ -94,7 +97,7 @@ final class LinkController: ObservableObject {
         store: any PairingStore,
         browser: any DesktopBrowsing,
         cueOutput: any CueOutput,
-        deviceName: String,
+        device: DeviceName.Device,
         appVersion: String,
         clock: @escaping () -> Double = LinkController.monotonicSeconds,
         makeTransport: @escaping (DesktopAddress) -> any LinkTransport
@@ -102,11 +105,16 @@ final class LinkController: ObservableObject {
         self.store = store
         self.browser = browser
         self.cueOutput = cueOutput
-        self.deviceName = deviceName
+        self.device = device
         self.clock = clock
         self.makeTransport = makeTransport
+        let custom = store.customDeviceName
+        let composedName = DeviceName.compose(
+            custom: custom, device: device, clientID: store.clientID)
+        customDeviceName = custom
+        deviceName = composedName
         let identity = LinkSession.Identity(
-            clientID: store.clientID, deviceName: deviceName, appVersion: appVersion)
+            clientID: store.clientID, deviceName: composedName, appVersion: appVersion)
         session = LinkSession(identity: identity) { serverID in
             MainActor.assumeIsolated {
                 store.token(forServer: serverID)
@@ -200,6 +208,17 @@ final class LinkController: ObservableObject {
 
     var typedAddresses: [String] {
         return store.typedAddresses
+    }
+
+    /// Stores the friendly name. The desktop hears about it at the next connection.
+    func setCustomDeviceName(_ name: String) {
+        guard name != customDeviceName else {
+            return
+        }
+        customDeviceName = name
+        store.customDeviceName = name
+        deviceName = DeviceName.compose(custom: name, device: device, clientID: store.clientID)
+        session.rename(to: deviceName)
     }
 
     func disconnect() {

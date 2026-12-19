@@ -54,8 +54,14 @@ enum GoldenFrames {
         totalBins: 3, startBin: 0, bins: [255, 1, 2, 3, 0, 0, 0, 0, 9, 8, 7, 6])
 
     static let cueConfig = CueStreamConfig(
-        accepted: false, streamID: 0, codec: .aacLC, sampleRate: 48_000, channels: 2,
-        bitrateKbps: 192, framesPerPacket: 1024, codecConfig: [0x11, 0x90], reason: "not yet")
+        accepted: false, streamID: 0, codec: .opus, sampleRate: 48_000, channels: 2,
+        bitrateKbps: 128, framesPerPacket: 480, codecConfig: opusHead, reason: "not yet")
+
+    /// The example in PROTOCOL.md §10.3.
+    static let opusHead: [UInt8] = [
+        0x4F, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x38, 0x01, 0x80, 0xBB, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ]
 
     /// In `seq` order: the first frame has seq 1.
     static var all: [Frame] {
@@ -196,11 +202,11 @@ enum GoldenFrames {
             .waveformData(waveform),
             "110300002c0000000a0000002a000000000000000044ac000000020000030000000000000003000000ff0102030000000009080706")
         add(
-            .cueStreamRequest(CueStreamRequest(enable: true, codec: .aacLC, sampleRate: 48_000, channels: 2, bitrateKbps: 192)),
-            "000400002d000000010080bb000002c000")
+            .cueStreamRequest(CueStreamRequest(enable: true, codec: .opus, sampleRate: 48_000, channels: 2, bitrateKbps: 128)),
+            "000400002d000000010280bb0000028000")
         add(
             .cueStreamConfig(cueConfig),
-            "010400002e00000000000000000080bb000002c00000040200119007006e6f7420796574")
+            "010400002e00000000000000000280bb0000028000e00113004f707573486561640102380180bb000000000007006e6f7420796574")
         add(
             .cueAudio(CueAudio(streamID: 1, seq: 2, ptsSamples: 3, payload: [1, 2, 3, 4, 5])),
             "020400002f00000001000000020000000300000000000000050000000102030405")

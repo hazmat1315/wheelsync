@@ -66,6 +66,7 @@ final class FakeStore: PairingStore {
     let clientID = [UInt8](repeating: 1, count: 16)
     var lastServerID: String?
     var typedAddresses: [String] = []
+    var customDeviceName = ""
     var tokens: [String: String] = [:]
     var servers: [String: String] = [:]
 
@@ -115,6 +116,9 @@ final class FakeCueOutput: CueOutput {
 final class Rig {
     static let serverID = String(repeating: "cd", count: 16)
 
+    static let device = DeviceName.Device(
+        systemName: "Test iPad", model: "iPad mini A17 Pro", systemVersion: "26.1")
+
     let store = FakeStore()
     let browser = FakeBrowser()
     let cueOutput = FakeCueOutput()
@@ -127,7 +131,7 @@ final class Rig {
             return existing
         }
         let created = LinkController(
-            store: store, browser: browser, cueOutput: cueOutput, deviceName: "Test iPad",
+            store: store, browser: browser, cueOutput: cueOutput, device: Rig.device,
             appVersion: "0.1.0",
             clock: { [unowned self] in
                 MainActor.assumeIsolated {

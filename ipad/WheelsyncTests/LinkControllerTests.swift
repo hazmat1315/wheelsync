@@ -416,7 +416,7 @@ struct LinkControllerTests {
         rig.link.toggleCueMonitor()
         #expect(rig.transport.messages == [.cueStreamRequest(.pcmFallback)])
         #expect(CueStreamRequest.pcmFallback.codec == .pcmS16)
-        // What the v1 desktop answers today.
+        // How a desktop turns a stream down.
         var config = GoldenFrames.cueConfig
         config.codec = .pcmS16
         rig.transport.serverSends(.cueStreamConfig(config))

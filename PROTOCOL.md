@@ -171,7 +171,7 @@ The client's **first frame must be `Hello`**, sent within 5 s of the WebSocket o
 | `u16` | `protocol_version` | Highest version the client speaks (`1`) |
 | `u16` | `min_protocol_version` | Lowest version the client accepts (`1`) |
 | `bytes16` | `client_id` | Random UUID created once per install and persisted. It identifies the device for pairing. |
-| `str` | `device_name` | e.g. `Henry's iPad`. Shown on the desktop. |
+| `str` | `device_name` | e.g. `Henry's iPad`. Shown on the desktop. May change between sessions: `client_id` is what identifies the device. |
 | `str` | `app_version` | Client app version |
 | `str` | `pairing_token` | Token from an earlier `PairResult`, or empty |
 
@@ -391,7 +391,7 @@ Every word in `query` must prefix-match the title or artist. Matching ignores ca
 **PlaylistTracksRequest `0x0204`**: `u32 request_id`, `u64 playlist_id`, `u32 offset`, `u16 limit`. The reply is a **LibraryResults** with the same `request_id`, in playlist order. A playlist may contain the same track more than once.
 
 ### 8.3 LoadTrack `0x0210`
-`deck`, `u64 track_id`. The server decodes the track, which takes about 0.2–2 s, then loads it. The first load also analyses BPM, beat grid and key; the results are stored and reused. The deck stops, its cue point and loops reset, and the track's stored hot cues are restored (they are already in the first `DeckState` with the new `track_id`).
+`deck`, `u64 track_id`. The server decodes the track, which takes about 0.2–2 s, then loads it. BPM, beat grid and key are analysed in the background after import, stored and reused. If that hasn't happened yet, loading does it and takes a little longer. The deck stops, its cue point and loops reset, and the track's stored hot cues are restored (they are already in the first `DeckState` with the new `track_id`).
 * Success: `DeckState` with the new `track_id`, then `TrackInfo`.
 * Failure: `Error(TrackNotFound | LoadFailed | Busy, ref_seq)`.
 
@@ -411,6 +411,8 @@ Errors: `Error(Unsupported)` if yt-dlp is missing on the desktop, `Error(Downloa
 | 2 | Converting (ffmpeg is extracting audio to M4A/AAC) |
 | 3 | Done: `track_id` is the new (or existing) library track; `message` = title |
 | 4 | Failed: `message` = reason |
+
+`Done` doesn't wait for the BPM and key analysis, so the new track's `bpm` and `key` may be missing from LibraryResults at first. Query again later, or load the track.
 
 If the video is already in the library, the server skips the download and replies Done straight away with the existing `track_id`.
 
@@ -504,11 +506,10 @@ The iPad can monitor the **headphone cue bus**: the channels with HeadphoneCue e
 
 | `codec` | Name | CueAudio payload | `codec_config` | Desktop status |
 |---|---|---|---|---|
-| `0` | AAC-LC | One raw access unit, no ADTS header | AudioSpecificConfig (ISO 14496-3) | Declined (no encoder) |
 | `1` | PCM s16le | Interleaved signed 16-bit little-endian samples | Empty | **Streams** |
 | `2` | Opus | One Opus packet (§10.3) | `OpusHead`, 19 bytes (§10.3) | Declined (encoder planned) |
 
-PCM is the baseline: every server that streams at all can send it. Other values are reserved and make the frame malformed.
+Opus is the compressed codec. PCM is the baseline and fallback: every server that streams at all can send it. Other values make the frame malformed. `0` is retired: early drafts assigned it to a codec that no release ever streamed, and it must not be reused.
 
 ### 10.2 Messages
 
@@ -541,8 +542,8 @@ Desktops released before Opus was assigned answer `codec = 2` with `Error(Malfor
 | `u32` | `sample_rate` | **Actual rate. It may differ from the request**, so configure the decoder from this field. |
 | `u8` | `channels` | Actual channel count |
 | `u16` | `bitrate_kbps` | Actual bitrate (PCM: `sample_rate × channels × 16 / 1000`) |
-| `u16` | `frames_per_packet` | Sample frames per CueAudio: 1024 for AAC-LC, 480 for PCM, see §10.3 for Opus |
-| `u16` + n bytes | `codec_config` | See §10.1. AAC example: `11 90` for 48 kHz stereo LC. |
+| `u16` | `frames_per_packet` | Sample frames per CueAudio: 480 for PCM, see §10.3 for Opus |
+| `u16` + n bytes | `codec_config` | See §10.1 |
 | `str` | `reason` | Why there is no stream, if `accepted` is false |
 
 The server sends it in reply to every CueStreamRequest, always before the first CueAudio of the stream. The reply to `enable = false` has `accepted = false`. The server may also send `accepted = false` on its own later, which means the running stream has ended.
@@ -559,8 +560,6 @@ The server sends it in reply to every CueStreamRequest, always before the first 
 **PCM payload:** exactly `frames_per_packet × channels × 2` bytes. Each frame is left then right, each sample is little-endian two's complement: L = 0.5, R = −1.0 is `00 40 01 80`. The desktop does not resample PCM: it sends the audio engine's own rate, which is that of its sound card (48000 or 44100 Hz on most machines).
 
 **Gaps:** the transport is TCP, so packets are never lost or reordered on the way. If the client or the network is too slow, the server drops audio and skips `seq` by about the number of packets missing (at least 1). `pts_samples` gives the exact gap, which need not be a multiple of `frames_per_packet`.
-
-**AAC payload:** feed the access units to `AVAudioConverter` / `AudioConverter` with the AudioSpecificConfig as the magic cookie.
 
 Client guidance: keep a jitter buffer of about 40–60 ms and conceal gaps on `seq` with silence (or the codec's loss concealment). The desktop's clock and the iPad's drift apart slowly, so trim or stretch the buffer now and then. Expect headphone latency of roughly 60–90 ms. That works for cueing and pre-listening. It is too slow for scratching on headphones, and that is expected.
 

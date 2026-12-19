@@ -59,7 +59,7 @@ struct LinkSession {
     private(set) var backoff = ReconnectBackoff()
     private(set) var clock = ClockSync()
 
-    private let identity: Identity
+    private var identity: Identity
     private let tokenForServer: (String) -> String?
 
     private var phaseStarted: Double = 0
@@ -86,6 +86,11 @@ struct LinkSession {
     }
 
     // MARK: - User actions
+
+    /// Takes effect with the next Hello: the desktop reads the name only there.
+    mutating func rename(to deviceName: String) {
+        identity.deviceName = deviceName
+    }
 
     /// Connects to a (new) desktop. `knownServerID` comes from mDNS TXT `id` or a remembered address.
     mutating func start(knownServerID: String?, now: Double) -> [Effect] {

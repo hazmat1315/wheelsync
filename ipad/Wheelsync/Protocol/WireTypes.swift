@@ -129,8 +129,8 @@ enum DownloadStage: UInt8, CaseIterable {
 struct CueCodec: RawRepresentable, Hashable {
     let rawValue: UInt8
 
-    static let aacLC = CueCodec(rawValue: 0)
     static let pcmS16 = CueCodec(rawValue: 1)
+    static let opus = CueCodec(rawValue: 2)
 }
 
 enum NoticeLevel: UInt8, CaseIterable {

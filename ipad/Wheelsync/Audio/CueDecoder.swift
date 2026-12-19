@@ -6,7 +6,7 @@ enum CueDecoderError: Error, Equatable {
     case badPacket
 }
 
-/// Turns `CueAudio` payloads into samples. A compressed codec (Opus, AAC) slots in by adding a
+/// Turns `CueAudio` payloads into samples. A compressed codec (Opus) slots in by adding a
 /// conforming type and one row in `CueCodecTable`; nothing downstream changes.
 protocol CueDecoder {
     /// Interleaved stereo float samples in −1…1. Mono sources are duplicated to both sides.

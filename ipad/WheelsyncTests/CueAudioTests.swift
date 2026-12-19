@@ -55,8 +55,8 @@ struct CueAudioTests {
     }
 
     @Test func factoryRefusesWhatItCannotPlay() {
-        #expect(throws: CueDecoderError.unsupportedCodec(.aacLC)) {
-            _ = try CueDecoderFactory.make(for: self.config(codec: .aacLC))
+        #expect(throws: CueDecoderError.unsupportedCodec(.opus)) {
+            _ = try CueDecoderFactory.make(for: self.config(codec: .opus))
         }
         #expect(throws: CueDecoderError.self) {
             _ = try CueDecoderFactory.make(for: self.config(channels: 6))
