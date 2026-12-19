@@ -81,6 +81,8 @@ pub struct DeckTrack {
     pub bpm: Option<f32>,
     pub beat_offset_s: f64,
     pub key: Option<MusicalKey>,
+    /// Where the music starts (first downbeat), seconds. Load and JumpToStart go here.
+    pub start_s: f64,
     /// Stored hot cues to restore, seconds.
     pub hot_cues: [Option<f64>; NUM_HOT_CUES],
 }
@@ -90,6 +92,9 @@ pub struct Deck {
     out_sr: u32,
     track: Option<DeckTrack>,
     pos: f64,
+    /// The track's musical start (frames): where load, the default cue and JumpToStart put
+    /// the playhead. Literal 0 is still reachable with `Seek { position_s: 0.0 }`.
+    start: f64,
     playing: bool,
     pitch_position: f32,
     pitch_range_pct: u8,
@@ -129,6 +134,7 @@ impl Deck {
             out_sr,
             track: None,
             pos: 0.0,
+            start: 0.0,
             playing: false,
             pitch_position: 0.0,
             pitch_range_pct: PITCH_RANGES[0],
@@ -152,20 +158,21 @@ impl Deck {
 
     /// Load a track; returns the previous one so the caller can free it off the audio thread.
     pub fn load(&mut self, track: DeckTrack) -> Option<DeckTrack> {
-        let hot_cues = track.hot_cues;
+        let (hot_cues, start_s) = (track.hot_cues, track.start_s);
         let old = self.track.replace(track);
-        self.pos = 0.0;
-        self.playing = false;
-        self.cue_point = 0.0;
-        self.cue_preview = false;
         let (sr, total) = (self.src_sr(), self.frames_total());
+        self.start = Self::start_frames(start_s, sr, total);
+        self.pos = self.start;
+        self.playing = false;
+        self.cue_point = self.start;
+        self.cue_preview = false;
         self.hot_cues = hot_cues.map(|c| c.map(|s| (s * sr).clamp(0.0, total)));
         self.loop_in = None;
         self.loop_out = None;
         self.loop_active = false;
         self.fx[FxKind::BeatLoop as usize].enabled = false;
         self.bend = 0.0;
-        self.scratch_target = 0.0;
+        self.scratch_target = self.start;
         self.stalled = false;
         self.retire_fade();
         old
@@ -192,7 +199,11 @@ impl Deck {
         self.hot_cues = self.hot_cues.map(|c| c.map(scale));
         self.loop_in = self.loop_in.map(scale);
         self.loop_out = self.loop_out.map(scale);
+        // The new source's analysis may place the start elsewhere (a stream has none); the
+        // playhead and cue point stay put.
+        self.start = Self::start_frames(new.start_s, new.audio.sample_rate() as f64, new_total);
         let old_audio = std::mem::replace(&mut cur.audio, new.audio);
+        cur.start_s = new.start_s;
         cur.bpm = new.bpm;
         cur.beat_offset_s = new.beat_offset_s;
         cur.key = new.key;
@@ -226,8 +237,17 @@ impl Deck {
         old
     }
 
+    fn start_frames(start_s: f64, sr: f64, total: f64) -> f64 {
+        if start_s.is_finite() {
+            (start_s * sr).clamp(0.0, total)
+        } else {
+            0.0
+        }
+    }
+
     fn load_reset_empty(&mut self) {
         self.pos = 0.0;
+        self.start = 0.0;
         self.playing = false;
         self.cue_preview = false;
         self.loop_active = false;
@@ -435,7 +455,7 @@ impl Deck {
                     self.seek_frames(self.cue_point);
                 }
             }
-            TransportAction::JumpToStart => self.seek_frames(0.0),
+            TransportAction::JumpToStart => self.seek_frames(self.start),
         }
     }
 
@@ -688,6 +708,7 @@ mod tests {
             bpm,
             beat_offset_s: 0.0,
             key: None,
+            start_s: 0.0,
             hot_cues: [None; NUM_HOT_CUES],
         }
     }
@@ -754,6 +775,65 @@ mod tests {
         // Away from the track edge (which pads with zeros), Hermite interpolation
         // reproduces a linear ramp exactly.
         assert_eq!(&out[4..8], &[1.0, 1.0, 1.5, 1.5]);
+    }
+
+    #[test]
+    fn load_and_jump_to_start_use_the_first_downbeat() {
+        let mut track = ramp(10_000, Some(120.0));
+        track.start_s = 2.5; // frame 2500
+        track.hot_cues[0] = Some(1.0);
+        let mut d = Deck::new(DeckId::A, SR);
+        d.load(track);
+        // Load parks the playhead and the default cue on the start, not on 0.
+        assert_eq!(d.position_frames(), 2500.0);
+        assert_eq!(d.state().cue_point_s, 2.5);
+        // Hot cues are their own thing.
+        assert_eq!(d.state().hot_cues[0], Some(1.0));
+
+        t(&mut d, TransportAction::Play);
+        render(&mut d, 1000);
+        t(&mut d, TransportAction::JumpToStart);
+        assert_eq!(d.position_frames(), 2500.0);
+        assert!(d.is_playing(), "JumpToStart keeps the play state");
+        // Literal 0 stays reachable with a seek.
+        d.apply(&ControlEvent::Seek {
+            deck: DeckId::A,
+            position_s: 0.0,
+        });
+        assert_eq!(d.position_frames(), 0.0);
+        // CUE while playing returns to the (start) cue point.
+        t(&mut d, TransportAction::CueDown);
+        assert_eq!((d.position_frames(), d.is_playing()), (2500.0, false));
+
+        // A start past the end, or garbage, is clamped / ignored.
+        let mut track = ramp(1000, None);
+        track.start_s = 99.0;
+        d.load(track);
+        assert_eq!(d.position_frames(), 1000.0);
+        let mut track = ramp(1000, None);
+        track.start_s = f64::NAN;
+        d.load(track);
+        assert_eq!(d.position_frames(), 0.0);
+        // Unloading forgets the start.
+        d.unload();
+        d.load(ramp(1000, None));
+        t(&mut d, TransportAction::JumpToStart);
+        assert_eq!(d.position_frames(), 0.0);
+    }
+
+    #[test]
+    fn replacing_audio_updates_the_start_without_moving_the_playhead() {
+        // A stream has no analysis (start 0); the downloaded file brings one.
+        let mut d = deck(10_000, None);
+        t(&mut d, TransportAction::Play);
+        render(&mut d, 300);
+        let mut file = ramp(10_000, Some(120.0));
+        file.start_s = 1.5;
+        d.replace_audio(file).unwrap();
+        assert_eq!(d.position_frames(), 300.0);
+        assert_eq!(d.state().cue_point_s, 0.0);
+        t(&mut d, TransportAction::JumpToStart);
+        assert_eq!(d.position_frames(), 1500.0);
     }
 
     #[test]

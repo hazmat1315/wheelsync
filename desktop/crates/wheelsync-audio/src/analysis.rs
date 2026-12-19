@@ -145,6 +145,74 @@ pub fn estimate_beats(buf: &AudioBuffer) -> Option<BeatInfo> {
     })
 }
 
+/// RMS window of the onset scan behind [`start_position`], seconds.
+const START_WINDOW_S: f64 = 0.01;
+/// An onset is the first window within this many dB of the loudest window.
+const START_REL_DB: f32 = -20.0;
+/// ...and never quieter than this (dBFS), so a near-silent file doesn't count noise.
+const START_ABS_DB: f32 = -50.0;
+/// A grid line this far before the detected onset still counts as "at" it: the onset is
+/// found on a window grid and the beat phase has a few ms of error.
+const START_TOLERANCE_S: f64 = 0.05;
+
+fn db_to_amp(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// Time of the first significant onset, seconds: the start of the first 10 ms window whose
+/// RMS is within 20 dB of the loudest window (scanning at most the first
+/// [`MAX_ANALYSIS_SECONDS`]) and above −50 dBFS. Lead-in silence, hiss and quiet intro
+/// noise are skipped. `None` if nothing qualifies (silence).
+pub fn first_onset_s(buf: &AudioBuffer) -> Option<f64> {
+    let win = ((START_WINDOW_S * buf.sample_rate as f64) as usize).max(1);
+    let max_frames = (MAX_ANALYSIS_SECONDS * buf.sample_rate as f64) as usize;
+    let frames = buf.frames().min(max_frames);
+    let rms: Vec<f32> = buf.samples[..frames * 2]
+        .chunks(win * 2)
+        .map(|c| {
+            let n = (c.len() / 2).max(1) as f32;
+            let e: f32 = c
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| {
+                    let m = 0.5 * (f[0] + f[1]);
+                    m * m
+                })
+                .sum();
+            (e / n).sqrt()
+        })
+        .collect();
+    let loudest = rms.iter().copied().fold(0.0f32, f32::max);
+    let threshold = (loudest * db_to_amp(START_REL_DB)).max(db_to_amp(START_ABS_DB));
+    let i = rms.iter().position(|r| *r >= threshold)?;
+    Some((i * win) as f64 / buf.sample_rate as f64)
+}
+
+/// The first grid line (`offset + k·60/bpm`, k any integer) at or after `onset_s`, allowing
+/// [`START_TOLERANCE_S`] of slack, and never before 0.
+pub fn grid_start(onset_s: f64, bpm: f32, beat_offset_s: f64) -> f64 {
+    let beat = 60.0 / bpm as f64;
+    let tol = START_TOLERANCE_S.min(beat / 4.0);
+    let k = ((onset_s - tol - beat_offset_s) / beat).ceil();
+    let t = beat_offset_s + k * beat;
+    if t < 0.0 { t + beat } else { t }
+}
+
+/// Where the music starts, seconds: the first beat-grid line at or after the first
+/// significant onset ([`first_onset_s`]). Without a usable grid, the onset itself; for
+/// silence, 0. Never past the end of the audio.
+pub fn start_position(buf: &AudioBuffer, bpm: Option<f32>, beat_offset_s: f64) -> f64 {
+    let Some(onset) = first_onset_s(buf) else {
+        return 0.0;
+    };
+    let start = match bpm.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(bpm) if beat_offset_s.is_finite() => grid_start(onset, bpm, beat_offset_s),
+        _ => onset,
+    };
+    start.clamp(0.0, buf.duration_s())
+}
+
 /// Detail-waveform resolution in source frames per bin (≈172 bins/s at 44.1 kHz).
 pub const DETAIL_SAMPLES_PER_BIN: u32 = 256;
 /// Target overview width.
@@ -296,6 +364,87 @@ pub(crate) mod tests {
             samples: vec![0.1; 1000],
         };
         assert!(estimate_beats(&short).is_none());
+    }
+
+    /// `lead_s` of quiet hiss (−45 dBFS), then kicks at `bpm` from `lead_s` on, with a
+    /// sustained pad joining after four beats ("the music").
+    pub fn late_start_track(bpm: f64, lead_s: f64, seconds: f64, sr: u32) -> AudioBuffer {
+        let mut buf = click_track(bpm, lead_s, seconds, sr);
+        let hiss = db_to_amp(-45.0) * 3f32.sqrt(); // uniform noise RMS = amp/√3
+        let music_at = lead_s + 4.0 * 60.0 / bpm;
+        let mut seed = 0x9e37_79b9u32;
+        for (i, f) in buf.samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * 2.0 * hiss;
+            let pad = if t >= music_at {
+                0.1 * (2.0 * std::f64::consts::PI * 220.0 * t).sin() as f32
+            } else {
+                0.0
+            };
+            f[0] += noise + pad;
+            f[1] += noise + pad;
+        }
+        buf
+    }
+
+    #[test]
+    fn start_lands_on_the_first_downbeat_not_zero() {
+        for (bpm, lead) in [(128.0, 3.0), (100.0, 7.3), (140.0, 1.234)] {
+            let buf = late_start_track(bpm, lead, 30.0, 44_100);
+            let b = estimate_beats(&buf).unwrap();
+            assert!((b.bpm as f64 - bpm).abs() < 0.15, "bpm {}", b.bpm);
+            let onset = first_onset_s(&buf).unwrap();
+            assert!((onset - lead).abs() < 0.011, "onset {onset} vs {lead}");
+            let start = start_position(&buf, Some(b.bpm), b.beat_offset_s);
+            assert!(
+                (start - lead).abs() < 0.015,
+                "start {start} vs first kick {lead}"
+            );
+            // It is a grid line.
+            let beats = (start - b.beat_offset_s) * b.bpm as f64 / 60.0;
+            assert!((beats - beats.round()).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn start_without_a_grid_is_the_onset_and_silence_starts_at_zero() {
+        let buf = late_start_track(120.0, 2.5, 10.0, 48_000);
+        let onset = first_onset_s(&buf).unwrap();
+        assert_eq!(start_position(&buf, None, 0.0), onset);
+        assert!((onset - 2.5).abs() < 0.011, "{onset}");
+        // An implausible grid is ignored too.
+        assert_eq!(start_position(&buf, Some(0.0), 0.0), onset);
+        assert_eq!(start_position(&buf, Some(120.0), f64::NAN), onset);
+
+        let silence = AudioBuffer {
+            sample_rate: 44_100,
+            samples: vec![0.0; 44_100 * 2 * 5],
+        };
+        assert_eq!(first_onset_s(&silence), None);
+        assert_eq!(start_position(&silence, Some(120.0), 0.25), 0.0);
+        let empty = AudioBuffer {
+            sample_rate: 44_100,
+            samples: vec![],
+        };
+        assert_eq!(start_position(&empty, None, 0.0), 0.0);
+        // Music from the first sample starts at 0.
+        let buf = click_track(128.0, 0.0, 10.0, 44_100);
+        assert_eq!(start_position(&buf, Some(128.0), 0.0), 0.0);
+    }
+
+    #[test]
+    fn grid_start_picks_the_first_line_at_or_after_the_onset() {
+        // 120 BPM: lines every 0.5 s at 0.1 + k·0.5.
+        assert_eq!(grid_start(2.0, 120.0, 0.1), 2.1);
+        assert_eq!(grid_start(2.1, 120.0, 0.1), 2.1);
+        // A line just before the onset (within the tolerance) is the start.
+        assert!((grid_start(2.13, 120.0, 0.1) - 2.1).abs() < 1e-9);
+        assert!((grid_start(2.2, 120.0, 0.1) - 2.6).abs() < 1e-9);
+        // Grid offsets past the onset or negative still give the nearest line ≥ 0.
+        assert!((grid_start(0.0, 120.0, 10.3) - 0.3).abs() < 1e-9);
+        assert!((grid_start(0.0, 120.0, -0.2) - 0.3).abs() < 1e-9);
+        assert!(grid_start(0.01, 120.0, 0.0) >= 0.0);
     }
 
     #[test]

@@ -168,8 +168,14 @@ pub fn load_library_track(
     save_hot_cues(engine, library);
     {
         let lib = library.lock().unwrap();
-        if track.analysis.is_none() {
-            lib.update_analysis(track.id, &prepared.meta.analysis())?;
+        match track.analysis {
+            None => lib.update_analysis(track.id, &prepared.meta.analysis())?,
+            // Analysed before start offsets existed (or the grid was edited since): keep
+            // the start computed from the stored grid during preparation.
+            Some(a) if a.start_offset_s.is_none() => {
+                lib.fill_start_offset(track.id, &prepared.meta.analysis())?;
+            }
+            Some(_) => {}
         }
         prepared.hot_cues = lib.hot_cues(track.id)?;
     }
@@ -251,6 +257,7 @@ mod tests {
             bpm: Some(93.0),
             beat_offset_s: 0.5,
             key: None,
+            start_offset_s: None,
         };
         library
             .lock()
@@ -259,5 +266,95 @@ mod tests {
             .unwrap();
         assert!(!analyse_next(&library).unwrap());
         assert_eq!(get(&library, id).analysis, Some(edited));
+    }
+
+    /// `lead_s` of silence, then a kick every half second (120 BPM) until `seconds`.
+    fn late_start(dir: &Path, lead_s: f64, seconds: f64) -> PathBuf {
+        let sr = 44_100usize;
+        let mut samples = vec![0.0f32; (seconds * sr as f64) as usize * 2];
+        let mut t = lead_s;
+        while t < seconds {
+            let start = (t * sr as f64) as usize;
+            for i in 0..sr / 20 {
+                let Some(f) = samples.get_mut((start + i) * 2..(start + i) * 2 + 2) else {
+                    break;
+                };
+                let env = (-(i as f32) / (sr as f32 * 0.01)).exp();
+                let v =
+                    0.8 * env * (2.0 * std::f32::consts::PI * 60.0 * i as f32 / sr as f32).sin();
+                f.fill(v);
+            }
+            t += 0.5;
+        }
+        let path = dir.join("late.wav");
+        write_wav_pcm16(
+            &path,
+            &AudioBuffer {
+                sample_rate: sr as u32,
+                samples,
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn loading_a_pre_v5_track_computes_and_stores_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Mutex::new(Library::open_in_memory().unwrap());
+        let id = add(&library, late_start(dir.path(), 3.0, 12.0), None);
+        // Analysed before start offsets existed: grid known (lines at 0.25 + k·0.5, so the
+        // kick at 3.0 s is between lines and the start must snap to 3.25), start unknown.
+        let legacy = TrackAnalysis {
+            bpm: Some(120.0),
+            beat_offset_s: 0.25,
+            key: None,
+            start_offset_s: None,
+        };
+        library
+            .lock()
+            .unwrap()
+            .update_analysis(id, &legacy)
+            .unwrap();
+        let (mut engine, handle) = wheelsync_audio::Engine::new(44_100);
+        let meta = load_library_track(&handle, &library, DeckId::A, id as u64).unwrap();
+        assert!(
+            (meta.start_offset_s - 3.25).abs() < 1e-9,
+            "{}",
+            meta.start_offset_s
+        );
+        let stored = get(&library, id).analysis.unwrap();
+        assert_eq!(stored.start_offset_s, Some(meta.start_offset_s));
+        assert_eq!((stored.bpm, stored.beat_offset_s), (Some(120.0), 0.25));
+
+        // The deck is parked on the start; JumpToStart returns to it, Seek 0 still reaches 0.
+        let pos = |engine: &mut wheelsync_audio::Engine| {
+            engine.render(&mut [0.0; 128]);
+            handle.snapshot().decks[DeckId::A.index()].position_s
+        };
+        assert!((pos(&mut engine) - 3.25).abs() < 1e-4);
+        handle.control(wheelsync_core::ControlEvent::Seek {
+            deck: DeckId::A,
+            position_s: 0.0,
+        });
+        assert_eq!(pos(&mut engine), 0.0);
+        handle.control(wheelsync_core::ControlEvent::Transport {
+            deck: DeckId::A,
+            action: wheelsync_core::TransportAction::JumpToStart,
+        });
+        assert!((pos(&mut engine) - 3.25).abs() < 1e-4);
+
+        // Never analysed at all: the load analyses and stores the start with the grid.
+        let other = dir.path().join("other.wav");
+        std::fs::copy(late_start(dir.path(), 2.0, 12.0), &other).unwrap();
+        let other = add(&library, other, None);
+        let meta = load_library_track(&handle, &library, DeckId::B, other as u64).unwrap();
+        assert!(
+            (meta.start_offset_s - 2.0).abs() < 0.015,
+            "{}",
+            meta.start_offset_s
+        );
+        let stored = get(&library, other).analysis.unwrap();
+        assert_eq!(stored.start_offset_s, Some(meta.start_offset_s));
     }
 }

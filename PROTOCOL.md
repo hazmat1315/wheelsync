@@ -317,7 +317,7 @@ Controls are **fire-and-forget**: there is no per-message ack. The result shows 
 | 2 | TogglePlay | Play ↔ Pause |
 | 3 | CueDown | CDJ-style CUE press. **Playing**: jump to the cue point and pause. **Paused at the cue point**: preview (play while held). **Paused elsewhere**: set the cue point here. |
 | 4 | CueUp | CUE release. If previewing: return to the cue point and pause. |
-| 5 | JumpToStart | Seek to 0 and keep the play state |
+| 5 | JumpToStart | Seek to the track's **start** and keep the play state. The start is where the music begins: the first beat-grid line at or after the first audible onset (the onset itself without a grid; 0 for silence, or for a stream that is still downloading). The literal file start stays reachable with `Seek(0)`. |
 
 Send CueDown on touch-down and CueUp on touch-up.
 
@@ -426,7 +426,7 @@ Every word in `query` must prefix-match the title or artist. Matching ignores ca
 ### 8.3 LoadTrack `0x0210`
 Active controller only (§5.4).
 
-`deck`, `u64 track_id`. The server decodes the track, which takes about 0.2–2 s, then loads it. BPM, beat grid and key are analysed in the background after import, stored and reused. If that hasn't happened yet, loading does it and takes a little longer. The deck stops, its cue point and loops reset, and the track's stored hot cues are restored (they are already in the first `DeckState` with the new `track_id`).
+`deck`, `u64 track_id`. The server decodes the track, which takes about 0.2–2 s, then loads it. BPM, beat grid and key are analysed in the background after import, stored and reused. If that hasn't happened yet, loading does it and takes a little longer. The deck stops with the playhead and cue point on the track's start (see JumpToStart, §7), loops reset, and the track's stored hot cues are restored (they are already in the first `DeckState` with the new `track_id`).
 * Success: `DeckState` with the new `track_id`, then `TrackInfo`.
 * Failure: `Error(TrackNotFound | LoadFailed | Busy, ref_seq)`.
 

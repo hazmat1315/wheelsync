@@ -392,6 +392,11 @@ pub struct TrackAnalysis {
     /// Time of a beat-grid line, seconds; grid = offset + k·60/bpm.
     pub beat_offset_s: f64,
     pub key: Option<MusicalKey>,
+    /// Where the music starts, seconds: the first beat-grid line at or after the first
+    /// audible onset (or that onset when there is no grid; 0 for silence). "Jump to start"
+    /// and track load put the playhead here. `None` = not computed yet (analysed before
+    /// this existed); it is filled in from the audio on the next load.
+    pub start_offset_s: Option<f64>,
 }
 
 /// Library track summary as exposed to controllers.
