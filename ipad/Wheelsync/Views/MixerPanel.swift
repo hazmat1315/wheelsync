@@ -111,7 +111,8 @@ struct ChannelStrip: View {
                 mid
                 low
                 filter
-                cueButton.frame(height: 46)
+                // The caption fits inside the old height: `SurfaceFitTests` holds this layout to 500 pt.
+                cueButton.frame(height: 36)
                 volume.frame(minHeight: 90)
             }
         }
