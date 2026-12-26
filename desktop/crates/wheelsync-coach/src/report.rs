@@ -212,12 +212,20 @@ pub fn weighted_overall(axes: &[AxisReport], weights: &[u8; 5]) -> Option<f32> {
 // ------------------------------------------------------------------ JSON / rows
 
 fn findings_json(f: &[Finding]) -> Value {
-    Value::Array(f.iter().map(|f| json!({"at_s": f.at_s, "text": f.text})).collect())
+    Value::Array(
+        f.iter()
+            .map(|f| json!({"at_s": f.at_s, "text": f.text}))
+            .collect(),
+    )
 }
 
 fn strings(v: &Value) -> Vec<String> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -333,7 +341,10 @@ impl SessionReport {
     }
 
     pub fn to_rows(&self) -> Vec<TransitionRow> {
-        self.transitions.iter().map(TransitionReport::to_row).collect()
+        self.transitions
+            .iter()
+            .map(TransitionReport::to_row)
+            .collect()
     }
 
     /// Rebuild from what the library stored.
@@ -479,7 +490,11 @@ mod tests {
             } else {
                 vec![]
             },
-            tips: if fault { vec!["Start the incoming track earlier.".into()] } else { vec![] },
+            tips: if fault {
+                vec!["Start the incoming track earlier.".into()]
+            } else {
+                vec![]
+            },
             metrics: json!({"x": 1.5}),
         };
         let axes = vec![
@@ -552,7 +567,10 @@ mod tests {
     fn markdown_has_scores_findings_tips_and_warnings() {
         let md = sample().to_markdown("Practice mix");
         assert!(md.starts_with("# Practice mix\n"));
-        assert!(md.contains("overall **68**/100") || md.contains("overall **67**/100"), "{md}");
+        assert!(
+            md.contains("overall **68**/100") || md.contains("overall **67**/100"),
+            "{md}"
+        );
         assert!(md.contains("| Dead air | 0 |"));
         assert!(md.contains("| Beat drift | – |"));
         assert!(md.contains("Dead air / measured"), "pipes are escaped");

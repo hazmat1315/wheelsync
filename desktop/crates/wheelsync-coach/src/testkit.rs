@@ -138,12 +138,26 @@ impl MixScript {
     }
 
     /// `n` evenly spaced events from `t0` to `t1`, `f(0..=1)` giving each.
-    pub fn ramp(mut self, t0: f64, t1: f64, n: usize, human: bool, f: impl Fn(f32) -> ControlEvent) -> MixScript {
+    pub fn ramp(
+        mut self,
+        t0: f64,
+        t1: f64,
+        n: usize,
+        human: bool,
+        f: impl Fn(f32) -> ControlEvent,
+    ) -> MixScript {
         for i in 0..=n {
             let x = i as f32 / n as f32;
             let ev = f(x);
             let t = t0 + (t1 - t0) * x as f64;
-            self.steps.push((t, if human { Step::Human(ev) } else { Step::Auto(ev) }));
+            self.steps.push((
+                t,
+                if human {
+                    Step::Human(ev)
+                } else {
+                    Step::Auto(ev)
+                },
+            ));
         }
         self
     }
@@ -165,7 +179,8 @@ pub fn record(script: MixScript, seconds: f64, dir: &Path, bits: BitDepth) -> Se
     steps.sort_by(|a, b| a.0.total_cmp(&b.0));
     let tap = h.tap_master().expect("tap");
     let log = h.log_events();
-    let mut rec = RecordingTap::new(tap, &dir.join(crate::session::WAV_FILE), SR, bits, None).expect("wav");
+    let mut rec =
+        RecordingTap::new(tap, &dir.join(crate::session::WAV_FILE), SR, bits, None).expect("wav");
     let mut tracks: Vec<TrackRef> = Vec::new();
     let mut events: Vec<LoggedEvent> = Vec::new();
     let chunk = (SR / 100) as usize;
@@ -176,7 +191,10 @@ pub fn record(script: MixScript, seconds: f64, dir: &Path, bits: BitDepth) -> Se
     while done < total {
         let t = done as f64 / SR as f64;
         while next < steps.len() && steps[next].0 <= t + 1e-9 {
-            match std::mem::replace(&mut steps[next].1, Step::Human(ControlEvent::MasterVolume { value: 0.8 })) {
+            match std::mem::replace(
+                &mut steps[next].1,
+                Step::Human(ControlEvent::MasterVolume { value: 0.8 }),
+            ) {
                 Step::Load(d, track) => {
                     tracks.retain(|r| r.track_id != track.meta.track_id);
                     tracks.push(TrackRef::from_meta(&track.meta, None));

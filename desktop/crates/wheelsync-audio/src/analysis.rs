@@ -234,8 +234,12 @@ impl OnsetEnvelope {
 
     /// Largest value within ±`radius_s` of `t_s`.
     pub fn max_near(&self, t_s: f64, radius_s: f64) -> f32 {
-        let a = ((t_s - radius_s - self.start_s) / self.hop_s).floor().max(0.0) as usize;
-        let b = ((t_s + radius_s - self.start_s) / self.hop_s).ceil().max(0.0) as usize;
+        let a = ((t_s - radius_s - self.start_s) / self.hop_s)
+            .floor()
+            .max(0.0) as usize;
+        let b = ((t_s + radius_s - self.start_s) / self.hop_s)
+            .ceil()
+            .max(0.0) as usize;
         self.values
             .get(a..=b.min(self.values.len().saturating_sub(1)))
             .map_or(0.0, |s| s.iter().copied().fold(0.0, f32::max))
@@ -276,7 +280,10 @@ fn spectra(
     while at + FLUX_FFT <= end {
         for (i, c) in x.iter_mut().enumerate() {
             let fr = (at + i) * 2;
-            *c = Complex::new(0.5 * (buf.samples[fr] + buf.samples[fr + 1]) * window[i], 0.0);
+            *c = Complex::new(
+                0.5 * (buf.samples[fr] + buf.samples[fr + 1]) * window[i],
+                0.0,
+            );
         }
         fft.process_with_scratch(&mut x, &mut scratch);
         for (m, c) in mag.iter_mut().zip(&x) {
@@ -303,11 +310,7 @@ pub fn spectral_flux(buf: &AudioBuffer, start_s: f64, end_s: f64) -> OnsetEnvelo
             first = Some(t);
             values.push(0.0);
         } else {
-            let rise: f32 = logm
-                .iter()
-                .zip(&prev)
-                .map(|(a, b)| (a - b).max(0.0))
-                .sum();
+            let rise: f32 = logm.iter().zip(&prev).map(|(a, b)| (a - b).max(0.0)).sum();
             values.push(rise / logm.len() as f32);
         }
         prev = logm;
@@ -329,7 +332,10 @@ pub fn band_energy_db(buf: &AudioBuffer, start_s: f64, end_s: f64, lo_hz: f64, h
     let hi = ((hi_hz / bin_hz).floor() as usize).min(FLUX_FFT / 2);
     let (mut sum, mut n) = (0.0f64, 0usize);
     spectra(buf, start_s, end_s, FLUX_FFT / 2, |_, mag| {
-        sum += mag[lo..=hi.max(lo)].iter().map(|m| (*m as f64).powi(2)).sum::<f64>();
+        sum += mag[lo..=hi.max(lo)]
+            .iter()
+            .map(|m| (*m as f64).powi(2))
+            .sum::<f64>();
         n += 1;
     });
     if n == 0 || sum <= 0.0 {
@@ -569,13 +575,20 @@ pub(crate) mod tests {
         // Offset is in buffer time: a grid line on the late kicks (250.2 + k·60/128).
         assert!(late.beat_offset_s >= 250.0);
         // 16 kHz → 16 ms hops: phase is resolved to about a hop and a half.
-        assert!(phase_error(late.beat_offset_s, 250.2, 128.0) < 0.025, "{}", late.beat_offset_s);
+        assert!(
+            phase_error(late.beat_offset_s, 250.2, 128.0) < 0.025,
+            "{}",
+            late.beat_offset_s
+        );
         let chunks = estimate_beats_chunked(&buf, 200.0, 280.0, 25.0);
         let bpms: Vec<f32> = chunks.iter().map(|(_, b)| b.bpm).collect();
         // 200–225, 225–250, then 250–280 (the 5 s remainder joins the last window).
         assert_eq!(chunks.len(), 3, "{bpms:?}");
         assert_eq!(chunks[2].0, 250.0);
-        assert!((bpms[0] - 120.0).abs() < 0.2 && (bpms[2] - 128.0).abs() < 0.2, "{bpms:?}");
+        assert!(
+            (bpms[0] - 120.0).abs() < 0.2 && (bpms[2] - 128.0).abs() < 0.2,
+            "{bpms:?}"
+        );
     }
 
     #[test]
@@ -586,7 +599,9 @@ pub(crate) mod tests {
         assert!((env.hop_s - 256.0 / 44_100.0).abs() < 1e-12);
         // On-beat (every 0.5 s from 0.5) vs half a beat later.
         let on: f32 = (5..15).map(|k| env.max_near(0.5 * k as f64, 0.02)).sum();
-        let off: f32 = (5..15).map(|k| env.max_near(0.5 * k as f64 + 0.25, 0.02)).sum();
+        let off: f32 = (5..15)
+            .map(|k| env.max_near(0.5 * k as f64 + 0.25, 0.02))
+            .sum();
         assert!(on > 10.0 * off.max(1e-6), "on {on} off {off}");
         assert!(env.start_s >= 2.0 && env.start_s < 2.02);
         // A 60 Hz tone is in the sub band, not above 1 kHz.

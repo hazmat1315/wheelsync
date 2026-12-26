@@ -65,12 +65,19 @@ impl Recorder {
         let sr = engine.sample_rate();
         let max_frames = (opts.max_seconds.max(1.0) * sr as f64) as u64;
         std::fs::create_dir_all(&dir)?;
-        let mut rec = RecordingTap::new(tap, &dir.join(crate::session::WAV_FILE), sr, opts.bits, Some(max_frames))?;
+        let mut rec = RecordingTap::new(
+            tap,
+            &dir.join(crate::session::WAV_FILE),
+            sr,
+            opts.bits,
+            Some(max_frames),
+        )?;
         let log = engine.log_events();
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
-        let (stop2, frames2, done2, dir2) = (stop.clone(), frames.clone(), done.clone(), dir.clone());
+        let (stop2, frames2, done2, dir2) =
+            (stop.clone(), frames.clone(), done.clone(), dir.clone());
         let thread = std::thread::Builder::new()
             .name("wheelsync-coach-rec".into())
             .spawn(move || {
@@ -92,7 +99,7 @@ impl Recorder {
                     frames2.store(rec.frames(), Ordering::Relaxed);
                     events.extend(log.try_iter());
                     polls += 1;
-                    if polls % 20 == 0 {
+                    if polls.is_multiple_of(20) {
                         note_tracks(&mut tracks);
                     }
                     if rec.is_done() {
@@ -143,7 +150,9 @@ impl Recorder {
         self.stop.store(true, Ordering::Relaxed);
         match self.thread.take().map(|t| t.join()) {
             Some(Ok(r)) => r,
-            _ => Err(SessionError::Io(std::io::Error::other("recorder thread panicked"))),
+            _ => Err(SessionError::Io(std::io::Error::other(
+                "recorder thread panicked",
+            ))),
         }
     }
 }
@@ -169,7 +178,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (engine, h) = wheelsync_audio::Engine::new(testkit::SR);
         let out = NullOutput::start(engine, 256);
-        h.load(DeckId::A, testkit::synth_track(5, "Five", &testkit::Synth::new(124.0, 10.0)));
+        h.load(
+            DeckId::A,
+            testkit::synth_track(5, "Five", &testkit::Synth::new(124.0, 10.0)),
+        );
         let session_dir = new_session_dir(dir.path());
         let rec = Recorder::start(
             h.clone(),
@@ -195,7 +207,11 @@ mod tests {
         assert!(s.duration_s > 0.3 && s.duration_s < 5.0, "{}", s.duration_s);
         assert_eq!(s.tracks.len(), 1);
         assert_eq!(s.tracks[0].title, "Five");
-        let kinds: Vec<(&str, bool)> = s.events.iter().map(|e| (e.kind.as_str(), e.human)).collect();
+        let kinds: Vec<(&str, bool)> = s
+            .events
+            .iter()
+            .map(|e| (e.kind.as_str(), e.human))
+            .collect();
         assert!(kinds.contains(&("transport", true)), "{kinds:?}");
         assert!(kinds.contains(&("crossfader", false)), "{kinds:?}");
         assert!(s.timeline.iter().any(|f| f.decks[0].playing));

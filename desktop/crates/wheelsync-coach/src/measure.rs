@@ -147,7 +147,9 @@ pub fn dropouts(
             end_s: end as f64 * WINDOW_S,
             floor_lufs: floor,
         };
-        let ours = !ignore.iter().any(|(g0, g1)| d.start_s < *g1 + 0.2 && *g0 - 0.2 < d.end_s);
+        let ours = !ignore
+            .iter()
+            .any(|(g0, g1)| d.start_s < *g1 + 0.2 && *g0 - 0.2 < d.end_s);
         if d.len_s() >= DEAD_AIR_MIN_S - 1e-9 && ours {
             out.push(d);
         }
@@ -326,7 +328,10 @@ pub fn deck_beat_times(
         if tl[i + 1].t_s < t0 || tl[i].t_s >= t1 || !smooth_step(tl, i, deck, track) {
             continue;
         }
-        let (p0, p1) = (tl[i].decks[deck].position_s, tl[i + 1].decks[deck].position_s);
+        let (p0, p1) = (
+            tl[i].decks[deck].position_s,
+            tl[i + 1].decks[deck].position_s,
+        );
         let (b0, b1) = (grid.beat_at(p0), grid.beat_at(p1));
         let mut k = b0.ceil();
         if k == b0 && i > 0 && smooth_step(tl, i - 1, deck, track) {
@@ -366,10 +371,7 @@ pub(crate) fn fit_envelope(env: &OnsetEnvelope, env_offset_s: f64, beats: &[f64]
             .sum()
     };
     let lags: Vec<(f64, f32)> = (-60..=60).map(|l| (l as f64, score(l as f64))).collect();
-    let (best, best_score) = lags
-        .iter()
-        .copied()
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (best, best_score) = lags.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1))?;
     // Salience: the best alignment against what the envelope gives at random phases.
     let mean = env.mean() * beats.len() as f32;
     if best_score <= 0.0 || best_score < 2.0 * mean {
@@ -427,8 +429,18 @@ pub fn phase_track(
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
-    let bpm_out = median(frames.iter().map(|f| out_grid.bpm * f.decks[out_deck].tempo_ratio as f64).collect());
-    let bpm_in = median(frames.iter().map(|f| in_grid.bpm * f.decks[in_deck].tempo_ratio as f64).collect());
+    let bpm_out = median(
+        frames
+            .iter()
+            .map(|f| out_grid.bpm * f.decks[out_deck].tempo_ratio as f64)
+            .collect(),
+    );
+    let bpm_in = median(
+        frames
+            .iter()
+            .map(|f| in_grid.bpm * f.decks[in_deck].tempo_ratio as f64)
+            .collect(),
+    );
     let ratio = bpm_in / bpm_out;
     let multiple = [0.5, 1.0, 2.0]
         .into_iter()
@@ -473,8 +485,17 @@ pub fn percentile(v: &[f64], q: f64) -> f64 {
 }
 
 /// Median of a timeline quantity over `[t0, t1)`.
-pub fn timeline_median(tl: &[TimelineFrame], t0: f64, t1: f64, f: impl Fn(&TimelineFrame) -> f64) -> Option<f64> {
-    let v: Vec<f64> = tl.iter().filter(|x| x.t_s >= t0 && x.t_s < t1).map(f).collect();
+pub fn timeline_median(
+    tl: &[TimelineFrame],
+    t0: f64,
+    t1: f64,
+    f: impl Fn(&TimelineFrame) -> f64,
+) -> Option<f64> {
+    let v: Vec<f64> = tl
+        .iter()
+        .filter(|x| x.t_s >= t0 && x.t_s < t1)
+        .map(f)
+        .collect();
     (!v.is_empty()).then(|| percentile(&v, 0.5))
 }
 
@@ -531,7 +552,10 @@ mod tests {
         let base = m.gated_lufs(0.0, 5.0).unwrap();
         let d = dropouts(&m, 0.0, 20.0, base, &[(15.0, 17.0)]);
         assert_eq!(d.len(), 1, "{d:?}");
-        assert!((d[0].start_s - 5.0).abs() <= 0.11 && (d[0].len_s() - 4.0).abs() <= 0.21, "{d:?}");
+        assert!(
+            (d[0].start_s - 5.0).abs() <= 0.11 && (d[0].len_s() - 4.0).abs() <= 0.21,
+            "{d:?}"
+        );
         assert_eq!(d[0].floor_lufs, SILENCE_LUFS);
         assert_eq!(dropouts(&m, 0.0, 20.0, base, &[(0.0, 20.0)]).len(), 0);
     }
@@ -556,7 +580,9 @@ mod tests {
             sample_rate: sr,
             samples: (0..4800)
                 .flat_map(|i| {
-                    let v = 0.9 * (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4).sin();
+                    let v = 0.9
+                        * (std::f32::consts::FRAC_PI_2 * i as f32 + std::f32::consts::FRAC_PI_4)
+                            .sin();
                     [v, v]
                 })
                 .collect(),
@@ -597,11 +623,17 @@ mod tests {
     #[test]
     fn beat_times_invert_the_playhead() {
         let tl = frames(1.0, 0.0, 10.0);
-        let g = TrackGrid { bpm: 120.0, offset_s: 0.1 };
+        let g = TrackGrid {
+            bpm: 120.0,
+            offset_s: 0.1,
+        };
         let b = deck_beat_times(&tl, 1, Some(2), g, 2.0, 5.0);
         // Beats at 0.1 + k/2 s of track time = recording time here.
         assert_eq!(b.len(), 6, "{b:?}");
-        assert!((b[0] - 2.1).abs() < 1e-9 && (b[5] - 4.6).abs() < 1e-9, "{b:?}");
+        assert!(
+            (b[0] - 2.1).abs() < 1e-9 && (b[5] - 4.6).abs() < 1e-9,
+            "{b:?}"
+        );
         // A paused deck has no beats.
         let mut paused = tl.clone();
         for f in &mut paused {
@@ -612,18 +644,41 @@ mod tests {
 
     #[test]
     fn phase_track_measures_offset_and_drift_in_ms() {
-        let g = TrackGrid { bpm: 120.0, offset_s: 0.0 };
+        let g = TrackGrid {
+            bpm: 120.0,
+            offset_s: 0.0,
+        };
         // Same tempo, incoming 20 ms behind (its playhead 20 ms earlier in its track).
-        let PhaseResult::Tracked(p) =
-            phase_track(&frames(1.0, 100.0 - 0.02, 8.0), 0, Some(1), g, 1, Some(2), g, 0.0, 8.0)
-        else {
+        let PhaseResult::Tracked(p) = phase_track(
+            &frames(1.0, 100.0 - 0.02, 8.0),
+            0,
+            Some(1),
+            g,
+            1,
+            Some(2),
+            g,
+            0.0,
+            8.0,
+        ) else {
             panic!()
         };
-        assert!(p.points.iter().all(|(_, ms)| (ms - 20.0).abs() < 1e-6), "{:?}", &p.points[..3]);
+        assert!(
+            p.points.iter().all(|(_, ms)| (ms - 20.0).abs() < 1e-6),
+            "{:?}",
+            &p.points[..3]
+        );
         // 1% fast: the incoming beat moves ahead by 10 ms per second.
-        let PhaseResult::Tracked(p) =
-            phase_track(&frames(1.01, 100.0, 8.0), 0, Some(1), g, 1, Some(2), g, 0.0, 8.0)
-        else {
+        let PhaseResult::Tracked(p) = phase_track(
+            &frames(1.01, 100.0, 8.0),
+            0,
+            Some(1),
+            g,
+            1,
+            Some(2),
+            g,
+            0.0,
+            8.0,
+        ) else {
             panic!()
         };
         let last = p.points.last().unwrap();
@@ -631,14 +686,35 @@ mod tests {
         assert!((p.bpm_in - 121.2).abs() < 1e-3 && p.multiple == 1.0);
         // Way off and not a half/double: unmatched.
         assert!(matches!(
-            phase_track(&frames(1.2, 100.0, 4.0), 0, Some(1), g, 1, Some(2), g, 0.0, 4.0),
+            phase_track(
+                &frames(1.2, 100.0, 4.0),
+                0,
+                Some(1),
+                g,
+                1,
+                Some(2),
+                g,
+                0.0,
+                4.0
+            ),
             PhaseResult::Unmatched { .. }
         ));
         // Drift beyond half a beat stays continuous (unwrapped): 5% fast over 8 s = 400 ms.
-        let g70 = TrackGrid { bpm: 120.0, offset_s: 0.0 };
-        if let PhaseResult::Tracked(p) =
-            phase_track(&frames(1.03, 100.0, 12.0), 0, Some(1), g70, 1, Some(2), g70, 0.0, 12.0)
-        {
+        let g70 = TrackGrid {
+            bpm: 120.0,
+            offset_s: 0.0,
+        };
+        if let PhaseResult::Tracked(p) = phase_track(
+            &frames(1.03, 100.0, 12.0),
+            0,
+            Some(1),
+            g70,
+            1,
+            Some(2),
+            g70,
+            0.0,
+            12.0,
+        ) {
             let last = p.points.last().unwrap().1;
             assert!((last - (-30.0 * 11.95)).abs() < 2.0, "{last}");
         } else {

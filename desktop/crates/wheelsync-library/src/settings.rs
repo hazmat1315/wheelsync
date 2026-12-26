@@ -310,7 +310,8 @@ mod tests {
                 auto_analyse: false,
             }
         );
-        let bad = Settings::parse("coach_bit_depth = 20\ncoach_max_minutes = 1\ncoach_weights = 1,2\n");
+        let bad =
+            Settings::parse("coach_bit_depth = 20\ncoach_max_minutes = 1\ncoach_weights = 1,2\n");
         assert_eq!(bad.coach.bit_depth, 16);
         assert_eq!(bad.coach.max_minutes, COACH_MIN_MINUTES);
         assert_eq!(bad.coach.weights, [1; COACH_AXES]);

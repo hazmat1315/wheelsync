@@ -1,0 +1,861 @@
+//! Mix Coach: the panel (a tab of the library card) — record a practice mix, list past
+//! sessions, show a session's report card (five measured axes per transition, with tips),
+//! export it as Markdown and play transitions back.
+//!
+//! Recording, stopping (which finishes the WAV and saves the timeline), analysis and
+//! playback preparation all run on worker threads; the panel only polls their results.
+
+use crate::icons::Icon;
+use crate::theme::{Theme, mix, radius, space};
+use crate::widgets::{Pad, caption, format_date, progress_bar};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, pos2,
+    vec2,
+};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use wheelsync_audio::{AnalysisSource, EngineHandle};
+use wheelsync_coach::practice::{self, Practice};
+use wheelsync_coach::report::clock;
+use wheelsync_coach::wav::WavReader;
+use wheelsync_coach::{Axis, MIN_SESSION_S, Session, SessionReport, TransitionReport};
+use wheelsync_core::{ControlEvent, DeckId, TransportAction};
+use wheelsync_library::settings::CoachSettings;
+use wheelsync_library::{Library, SessionRow, SessionStatus};
+
+/// Track id of transition previews loaded onto a deck (not a library track).
+pub(crate) const PREVIEW_TRACK_ID: u64 = u64::MAX;
+/// Audio before/after a transition when playing it back, seconds.
+const PREROLL_S: f64 = 4.0;
+const LIST_REFRESH: Duration = Duration::from_secs(5);
+const LIST_WIDTH: f32 = 330.0;
+
+enum Job {
+    /// A recording stopped and was saved (and analysed, if set to).
+    Finished {
+        id: i64,
+        result: Result<String, String>,
+    },
+    Analysed {
+        id: i64,
+        result: Result<(), String>,
+    },
+    Played(Result<String, String>),
+}
+
+pub(crate) struct CoachView {
+    engine: Option<EngineHandle>,
+    library: Arc<Mutex<Library>>,
+    /// Sessions are stored under here, one directory each.
+    root: PathBuf,
+    active: Option<Practice>,
+    sessions: Vec<SessionRow>,
+    list_read: Option<Instant>,
+    selected: Option<i64>,
+    /// The selected session's report, loaded from the library.
+    report: Option<(i64, SessionReport)>,
+    /// Sessions being stopped/analysed on a worker thread.
+    busy: Vec<i64>,
+    playing: bool,
+    notice: Option<(bool, String)>,
+    tx: Sender<Job>,
+    rx: Receiver<Job>,
+}
+
+impl CoachView {
+    pub fn new(engine: Option<EngineHandle>, library: Arc<Mutex<Library>>, root: PathBuf) -> Self {
+        // A recording the app quit in the middle of can't be finished (the event log is
+        // gone with the process).
+        match library.lock().unwrap().fail_interrupted_sessions() {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("{n} interrupted practice recording(s) marked failed"),
+            Err(e) => tracing::warn!("could not check practice sessions: {e}"),
+        }
+        let (tx, rx) = channel();
+        CoachView {
+            engine,
+            library,
+            root,
+            active: None,
+            sessions: vec![],
+            list_read: None,
+            selected: None,
+            report: None,
+            busy: vec![],
+            playing: false,
+            notice: None,
+            tx,
+            rx,
+        }
+    }
+
+    /// Show fixed sessions and a report (screenshots, tests).
+    pub fn preview(&mut self, sessions: Vec<SessionRow>, report: SessionReport) {
+        self.selected = sessions.first().map(|s| s.id);
+        if let Some(id) = self.selected {
+            self.report = Some((id, report));
+        }
+        self.sessions = sessions;
+        self.list_read = Some(Instant::now() + Duration::from_secs(3600));
+        self.engine = None;
+    }
+
+    /// Recording time so far, for the top bar.
+    pub fn elapsed_s(&self) -> Option<f64> {
+        self.active.as_ref().map(|a| a.recorder.elapsed_s())
+    }
+
+    /// Poll worker results; stop a recording that reached its length limit. Call every
+    /// frame (the panel may be hidden while recording).
+    pub fn refresh(&mut self, settings: &CoachSettings) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.recorder.finished_by_itself())
+        {
+            self.notice = Some((
+                true,
+                format!("Recording reached its {} min limit.", settings.max_minutes),
+            ));
+            self.stop(settings);
+        }
+        while let Ok(job) = self.rx.try_recv() {
+            match job {
+                Job::Finished { id, result } => {
+                    self.busy.retain(|b| *b != id);
+                    match result {
+                        Ok(msg) => self.notice = Some((true, msg)),
+                        Err(e) => self.notice = Some((false, e)),
+                    }
+                    self.forget_report(id);
+                }
+                Job::Analysed { id, result } => {
+                    self.busy.retain(|b| *b != id);
+                    if let Err(e) = result {
+                        self.notice = Some((false, format!("Analysis failed: {e}")));
+                    }
+                    self.forget_report(id);
+                }
+                Job::Played(r) => {
+                    self.playing = false;
+                    match r {
+                        Ok(msg) => self.notice = Some((true, msg)),
+                        Err(e) => self.notice = Some((false, e)),
+                    }
+                }
+            }
+            self.list_read = None;
+        }
+    }
+
+    fn forget_report(&mut self, id: i64) {
+        if self.report.as_ref().is_some_and(|(r, _)| *r == id) {
+            self.report = None;
+        }
+    }
+
+    fn reload_list(&mut self) {
+        if self.list_read.is_some_and(|t| t.elapsed() < LIST_REFRESH) {
+            return;
+        }
+        self.list_read = Some(Instant::now());
+        let lib = self.library.lock().unwrap();
+        match lib.list_sessions() {
+            Ok(list) => self.sessions = list,
+            Err(e) => self.notice = Some((false, format!("Library error: {e}"))),
+        }
+        if self
+            .selected
+            .is_none_or(|s| !self.sessions.iter().any(|r| r.id == s))
+        {
+            self.selected = self.sessions.first().map(|s| s.id);
+        }
+        if let Some(id) = self.selected
+            && self.report.as_ref().is_none_or(|(r, _)| *r != id)
+            && let Some(row) = self.sessions.iter().find(|r| r.id == id)
+            && row.status == SessionStatus::Analysed
+        {
+            match wheelsync_coach::load_report(&lib, row) {
+                Ok(r) => self.report = Some((id, r)),
+                Err(e) => self.notice = Some((false, format!("Could not read the report: {e}"))),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    fn start(&mut self, settings: &CoachSettings) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        match practice::start(engine, &self.library, &self.root, settings) {
+            Ok(p) => {
+                self.active = Some(p);
+                self.notice = None;
+                self.list_read = None;
+            }
+            Err(e) => self.notice = Some((false, format!("Could not start recording: {e}"))),
+        }
+    }
+
+    fn stop(&mut self, settings: &CoachSettings) {
+        let Some(p) = self.active.take() else {
+            return;
+        };
+        let id = p.id;
+        self.busy.push(id);
+        self.selected = Some(id);
+        let (lib, tx, settings) = (self.library.clone(), self.tx.clone(), *settings);
+        std::thread::spawn(move || {
+            let result = practice::finish(p, &lib, &settings)
+                .map(|f| f.message())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Job::Finished { id, result });
+        });
+    }
+
+    fn analyse(&mut self, row: &SessionRow, settings: &CoachSettings) {
+        self.busy.push(row.id);
+        let (id, dir, lib, tx) = (
+            row.id,
+            row.dir.clone(),
+            self.library.clone(),
+            self.tx.clone(),
+        );
+        let weights = settings.sanitized().weights;
+        std::thread::spawn(move || {
+            let result = Session::load(&dir)
+                .map_err(practice::PracticeError::from)
+                .and_then(|s| practice::analyse_and_store(&s, id, &lib, &weights))
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Job::Analysed { id, result });
+        });
+    }
+
+    fn export(&mut self, row: &SessionRow, report: &SessionReport) {
+        self.notice = Some(
+            match practice::export_markdown(&row.dir, row.started_at, report) {
+                Ok(path) => (true, format!("Report saved to {}", path.display())),
+                Err(e) => (false, format!("Could not save the report: {e}")),
+            },
+        );
+    }
+
+    fn delete(&mut self, row: &SessionRow) {
+        let r = self.library.lock().unwrap().delete_session(row.id);
+        match r {
+            Ok(_) => {
+                if let Err(e) = std::fs::remove_dir_all(&row.dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.notice = Some((false, format!("Could not delete the recording: {e}")));
+                }
+                self.forget_report(row.id);
+                self.selected = None;
+                self.list_read = None;
+            }
+            Err(e) => self.notice = Some((false, format!("Library error: {e}"))),
+        }
+    }
+
+    /// Play a stretch of the recording on a deck that isn't playing.
+    fn play_region(&mut self, dir: &Path, start_s: f64, end_s: f64, from_s: f64, label: String) {
+        let Some((engine, deck)) = self.free_deck() else {
+            return;
+        };
+        self.playing = true;
+        let (wav, tx) = (
+            dir.join(wheelsync_coach::session::WAV_FILE),
+            self.tx.clone(),
+        );
+        std::thread::spawn(move || {
+            let r = WavReader::open(&wav)
+                .and_then(|mut w| w.read_region(start_s, end_s))
+                .map_err(|e| format!("Could not read the recording: {e}"))
+                .map(|audio| {
+                    let track = wheelsync_audio::engine::prepare_buffer(
+                        audio,
+                        PREVIEW_TRACK_ID,
+                        &label,
+                        "Mix Coach",
+                        AnalysisSource::Detect {
+                            bpm: None,
+                            key: None,
+                        },
+                    );
+                    engine.load(deck, track);
+                    play_from(&engine, deck, (from_s - start_s).max(0.0));
+                    format!("Playing {label} on deck {deck}")
+                });
+            let _ = tx.send(Job::Played(r));
+        });
+    }
+
+    /// Play one of the transition's tracks (from the library) on its own.
+    fn play_track(&mut self, track_id: u64, position_s: f64, label: String) {
+        let Some((engine, deck)) = self.free_deck() else {
+            return;
+        };
+        self.playing = true;
+        let (lib, tx) = (self.library.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let r = wheelsync_link::services::load_library_track(&engine, &lib, deck, track_id)
+                .map_err(|e| format!("Could not load {label}: {e}"))
+                .map(|_| {
+                    play_from(&engine, deck, (position_s - PREROLL_S).max(0.0));
+                    format!("Playing {label} on its own on deck {deck}")
+                });
+            let _ = tx.send(Job::Played(r));
+        });
+    }
+
+    fn free_deck(&mut self) -> Option<(EngineHandle, DeckId)> {
+        let engine = self.engine.clone()?;
+        let snap = engine.snapshot();
+        let deck = DeckId::ALL
+            .into_iter()
+            .find(|d| !snap.decks[d.index()].playing);
+        if deck.is_none() {
+            self.notice = Some((
+                false,
+                "Both decks are playing: stop one to listen back.".into(),
+            ));
+        }
+        Some((engine, deck?))
+    }
+
+    // ------------------------------------------------------------------ panel
+
+    pub fn panel(&mut self, ui: &mut Ui, theme: &Theme, settings: &CoachSettings) {
+        self.reload_list();
+        let p = theme.p;
+        let avail = ui.available_size();
+        let left_w = LIST_WIDTH.min(avail.x * 0.4);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = space::L;
+            ui.allocate_ui_with_layout(vec2(left_w, avail.y), Layout::top_down(Align::Min), |ui| {
+                ui.set_min_height(avail.y);
+                self.record_header(ui, theme, settings);
+                ui.add_space(space::S);
+                caption(ui, theme, "PRACTICE SESSIONS");
+                egui::ScrollArea::vertical()
+                    .id_salt("coach-sessions")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.session_list(ui, theme));
+            });
+            let (r, _) = ui.allocate_exact_size(vec2(1.0, avail.y), Sense::hover());
+            ui.painter()
+                .vline(r.center().x, r.y_range(), Stroke::new(1.0, p.border));
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), avail.y),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("coach-report")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.report_card(ui, theme, settings));
+                },
+            );
+        });
+    }
+
+    fn record_header(&mut self, ui: &mut Ui, theme: &Theme, settings: &CoachSettings) {
+        let p = theme.p;
+        let recording = self.active.is_some();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            let pad = Pad::new(theme, if recording { "STOP" } else { "RECORD PRACTICE" })
+                .accent(p.danger)
+                .on(recording)
+                .solid(recording)
+                .size(if recording { 80.0 } else { 160.0 }, 32.0)
+                .enabled(self.engine.is_some());
+            if ui.add(pad).clicked() {
+                if recording {
+                    self.stop(settings);
+                } else {
+                    self.start(settings);
+                }
+            }
+            if let Some(a) = &self.active {
+                let t = a.recorder.elapsed_s();
+                let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, p.danger);
+                ui.label(
+                    RichText::new(clock(t))
+                        .font(Theme::mono(15.0))
+                        .color(p.text),
+                );
+                let limit = settings.sanitized().max_minutes as f64 * 60.0;
+                ui.label(
+                    RichText::new(format!("of {}", clock(limit)))
+                        .size(12.0)
+                        .color(p.text_faint),
+                );
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        });
+        let hint = if recording {
+            format!(
+                "Mix as usual. Under {} min isn't kept.",
+                (MIN_SESSION_S / 60.0) as u32
+            )
+        } else {
+            "Records the master output and your moves, then scores every transition.".into()
+        };
+        ui.label(RichText::new(hint).size(12.0).color(p.text_faint));
+        if let Some((ok, msg)) = &self.notice {
+            ui.label(
+                RichText::new(msg)
+                    .size(12.0)
+                    .color(if *ok { p.success } else { p.danger }),
+            );
+        }
+    }
+
+    fn session_list(&mut self, ui: &mut Ui, theme: &Theme) {
+        let p = theme.p;
+        if self.sessions.is_empty() {
+            ui.add_space(space::M);
+            ui.label(
+                RichText::new("No sessions yet. Record a practice mix of 2 minutes or more.")
+                    .color(p.text_dim),
+            );
+            return;
+        }
+        let mut clicked = None;
+        for row in &self.sessions {
+            let selected = self.selected == Some(row.id);
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+            let fill = if selected {
+                p.control_active
+            } else if resp.hovered() {
+                p.control_hover
+            } else {
+                p.raised
+            };
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(radius::MEDIUM), fill);
+            painter.text(
+                pos2(rect.left() + space::M, rect.top() + 13.0),
+                egui::Align2::LEFT_CENTER,
+                format_date(row.started_at),
+                Theme::strong(13.0),
+                p.text,
+            );
+            let busy = self.busy.contains(&row.id);
+            let detail = match row.status {
+                SessionStatus::Analysed => format!(
+                    "{} · {} transition{}",
+                    clock(row.duration_s),
+                    row.transition_count,
+                    if row.transition_count == 1 { "" } else { "s" }
+                ),
+                _ if busy => format!("{} · analysing…", clock(row.duration_s)),
+                SessionStatus::Recording => "recording…".into(),
+                SessionStatus::Recorded => format!("{} · not analysed", clock(row.duration_s)),
+                SessionStatus::Failed => "failed".into(),
+            };
+            painter.text(
+                pos2(rect.left() + space::M, rect.bottom() - 12.0),
+                egui::Align2::LEFT_CENTER,
+                detail,
+                egui::FontId::proportional(11.5),
+                p.text_dim,
+            );
+            if let Some(avg) = row.overall_score {
+                painter.text(
+                    pos2(rect.right() - space::M, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{avg:.0}"),
+                    Theme::mono(18.0),
+                    score_color(theme, avg),
+                );
+            }
+            if resp.clicked() {
+                clicked = Some(row.id);
+            }
+            ui.add_space(2.0);
+        }
+        if let Some(id) = clicked {
+            self.selected = Some(id);
+            self.list_read = None;
+        }
+    }
+
+    fn report_card(&mut self, ui: &mut Ui, theme: &Theme, settings: &CoachSettings) {
+        let p = theme.p;
+        ui.spacing_mut().item_spacing.y = space::S;
+        let Some(row) = self
+            .selected
+            .and_then(|id| self.sessions.iter().find(|r| r.id == id))
+            .cloned()
+        else {
+            ui.add_space(space::XL);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Pick a session to see its report card").color(p.text_dim))
+            });
+            return;
+        };
+        let busy = self.busy.contains(&row.id);
+        let report = self
+            .report
+            .as_ref()
+            .filter(|(id, _)| *id == row.id)
+            .map(|(_, r)| r.clone());
+        // Header.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            ui.label(
+                RichText::new(format_date(row.started_at))
+                    .font(Theme::strong(17.0))
+                    .color(p.text),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} Hz · {}-bit",
+                    clock(row.duration_s),
+                    row.sample_rate,
+                    row.bit_depth
+                ))
+                .size(12.0)
+                .color(p.text_faint),
+            );
+            if let Some(r) = &report
+                && let Some(o) = r.overall
+            {
+                ui.label(
+                    RichText::new(format!("{o:.0}"))
+                        .font(Theme::mono(20.0))
+                        .color(score_color(theme, o)),
+                )
+                .on_hover_text("Average of the transitions' overall scores");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let idle = !busy && self.active.as_ref().is_none_or(|a| a.id != row.id);
+                if ui
+                    .add(Pad::new(theme, "Delete").size(70.0, 28.0).enabled(idle))
+                    .clicked()
+                {
+                    self.delete(&row);
+                }
+                let can_analyse =
+                    idle && matches!(
+                        row.status,
+                        SessionStatus::Recorded | SessionStatus::Analysed
+                    ) || row.status == SessionStatus::Failed && row.duration_s > 0.0;
+                let label = if row.status == SessionStatus::Analysed {
+                    "Re-analyse"
+                } else {
+                    "Analyse"
+                };
+                if ui
+                    .add(
+                        Pad::new(theme, label)
+                            .size(96.0, 28.0)
+                            .enabled(can_analyse && !busy),
+                    )
+                    .clicked()
+                {
+                    self.analyse(&row, settings);
+                }
+                if let Some(r) = &report
+                    && ui
+                        .add(
+                            Pad::new(theme, "Export Markdown")
+                                .with_icon(Icon::Download)
+                                .size(150.0, 28.0),
+                        )
+                        .clicked()
+                {
+                    self.export(&row, r);
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+        });
+        let Some(report) = report else {
+            let msg = match row.status {
+                _ if busy => "Analysing…".to_owned(),
+                SessionStatus::Recording => "Recording…".to_owned(),
+                SessionStatus::Recorded => "Not analysed yet.".to_owned(),
+                SessionStatus::Failed => failure_text(&row),
+                SessionStatus::Analysed => "Loading…".to_owned(),
+            };
+            ui.label(RichText::new(msg).color(p.text_dim));
+            return;
+        };
+        for n in &report.notes {
+            ui.label(RichText::new(n).size(12.0).color(p.warning));
+        }
+        if report.transitions.is_empty() {
+            ui.label(
+                RichText::new("No transitions found: one track played on its own.")
+                    .color(p.text_dim),
+            );
+        }
+        if !report.energy.is_empty() {
+            energy_strip(ui, theme, &report);
+        }
+        let can_play = self.active.is_none() && !self.playing && self.engine.is_some();
+        for t in &report.transitions {
+            self.transition_card(ui, theme, &row, t, can_play);
+        }
+    }
+
+    fn transition_card(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        row: &SessionRow,
+        t: &TransitionReport,
+        can_play: bool,
+    ) {
+        let p = theme.p;
+        Frame::new()
+            .fill(p.raised)
+            .corner_radius(CornerRadius::same(radius::MEDIUM))
+            .inner_margin(Margin::same(space::M as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = space::XS;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}  {} → {}",
+                            t.index + 1,
+                            clock(t.start_s),
+                            t.from_deck,
+                            t.to_deck
+                        ))
+                        .font(Theme::strong(13.0))
+                        .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!("{}  →  {}", t.from_track.label, t.to_track.label))
+                            .size(12.5)
+                            .color(p.text_dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(o) = t.overall {
+                            ui.label(
+                                RichText::new(format!("{o:.0}"))
+                                    .font(Theme::mono(18.0))
+                                    .color(score_color(theme, o)),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                if t.blend { "blend" } else { "cut" },
+                                t.mixed_by.label()
+                            ))
+                            .size(11.5)
+                            .color(p.text_faint),
+                        );
+                    });
+                });
+                for a in Axis::ALL {
+                    let Some(ax) = t.axis(a) else { continue };
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            vec2(118.0, 18.0),
+                            egui::Label::new(RichText::new(a.label()).size(12.0).color(p.text_dim)),
+                        );
+                        let (frac, color) = match ax.score {
+                            Some(s) => (s / 100.0, score_color(theme, s)),
+                            None => (0.0, p.text_faint),
+                        };
+                        progress_bar(ui, theme, frac, vec2(120.0, 6.0), color);
+                        ui.add_sized(
+                            vec2(30.0, 18.0),
+                            egui::Label::new(
+                                RichText::new(ax.score.map_or("n/a".into(), |s| format!("{s:.0}")))
+                                    .font(Theme::mono(12.0))
+                                    .color(color),
+                            ),
+                        );
+                        ui.label(RichText::new(&ax.headline).size(12.0).color(if ax.fault {
+                            p.text
+                        } else {
+                            p.text_faint
+                        }));
+                    });
+                }
+                for ax in &t.axes {
+                    for f in &ax.findings {
+                        ui.label(
+                            RichText::new(format!("{}  {}", clock(f.at_s), f.text))
+                                .size(12.0)
+                                .color(p.text_dim),
+                        );
+                    }
+                    for tip in &ax.tips {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("TIP")
+                                    .font(Theme::strong(11.0))
+                                    .color(p.success),
+                            );
+                            ui.label(RichText::new(tip).size(12.5).color(p.text));
+                        });
+                    }
+                }
+                if let Some(k) = &t.key_warning {
+                    ui.label(RichText::new(k).size(12.0).color(p.warning));
+                }
+                ui.add_space(space::XS);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    let dur = row.duration_s.max(t.end_s);
+                    let (a, b) = (
+                        (t.start_s - PREROLL_S).max(0.0),
+                        (t.end_s + PREROLL_S).min(dur),
+                    );
+                    if ui
+                        .add(
+                            Pad::new(theme, "Play blend")
+                                .with_icon(Icon::Play)
+                                .size(110.0, 26.0)
+                                .enabled(can_play),
+                        )
+                        .on_hover_text("Play this transition from the recording")
+                        .clicked()
+                    {
+                        let label = format!("transition {}", t.index + 1);
+                        self.play_region(&row.dir, a, b, a, label);
+                    }
+                    for (name, track, pos) in [
+                        ("Solo outgoing", &t.from_track, t.from_position_s),
+                        ("Solo incoming", &t.to_track, t.to_position_s),
+                    ] {
+                        let id = track.id.filter(|id| *id != PREVIEW_TRACK_ID);
+                        let r = ui
+                            .add(
+                                Pad::new(theme, name)
+                                    .with_icon(Icon::Headphones)
+                                    .size(128.0, 26.0)
+                                    .enabled(can_play && id.is_some()),
+                            )
+                            .on_hover_text(format!("{} on its own, from the library", track.label));
+                        if r.clicked()
+                            && let Some(id) = id
+                        {
+                            self.play_track(id, pos.unwrap_or(0.0), track.label.clone());
+                        }
+                    }
+                    if let Some(d) = t.drift_point_s {
+                        let (a, b) = ((d - 2.0).max(0.0), (d + 2.0 * PREROLL_S).min(dur));
+                        if ui
+                            .add(
+                                Pad::new(theme, "Jump to drift")
+                                    .with_icon(Icon::Warning)
+                                    .size(124.0, 26.0)
+                                    .enabled(can_play),
+                            )
+                            .on_hover_text(format!("Play from {} (worst drift)", clock(d)))
+                            .clicked()
+                        {
+                            self.play_region(&row.dir, a, b, a, format!("drift at {}", clock(d)));
+                        }
+                    }
+                });
+            });
+    }
+}
+
+/// Load-and-play: seek and start the deck.
+fn play_from(engine: &EngineHandle, deck: DeckId, position_s: f64) {
+    engine.control(ControlEvent::Seek { deck, position_s });
+    engine.control(ControlEvent::Transport {
+        deck,
+        action: TransportAction::Play,
+    });
+}
+
+fn failure_text(row: &SessionRow) -> String {
+    match practice::failure_reason(row.summary_json.as_deref()) {
+        Some(w) => format!("Failed: {w}"),
+        None if row.duration_s > 0.0 => "Analysis failed. Try Analyse again.".into(),
+        None => "The app closed while this was recording; it can't be analysed.".into(),
+    }
+}
+
+fn score_color(theme: &Theme, score: f32) -> Color32 {
+    let p = theme.p;
+    if score >= 80.0 {
+        p.success
+    } else if score >= 60.0 {
+        p.warning
+    } else {
+        p.danger
+    }
+}
+
+/// Loudness through the set (descriptive only, never scored).
+fn energy_strip(ui: &mut Ui, theme: &Theme, report: &SessionReport) {
+    let p = theme.p;
+    caption(ui, theme, "ENERGY (SHORT-TERM LOUDNESS, NOT SCORED)");
+    let w = ui.available_width().min(560.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius::SMALL), p.well);
+    let (lo, hi) = report
+        .energy
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), (_, v)| {
+            (lo.min(*v), hi.max(*v))
+        });
+    let span = (hi - lo).max(6.0);
+    let dur = report.duration_s.max(1.0);
+    let pts: Vec<_> = report
+        .energy
+        .iter()
+        .map(|(t, v)| {
+            pos2(
+                rect.left() + (*t / dur) as f32 * rect.width(),
+                rect.bottom() - 4.0 - (v - lo) / span * (rect.height() - 8.0),
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(1.5, mix(p.text_dim, p.success, 0.4)),
+    ));
+    for t in &report.transitions {
+        let x = rect.left() + (t.start_s / dur) as f32 * rect.width();
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, p.border));
+    }
+    for n in &report.energy_notes {
+        ui.label(RichText::new(n).size(12.0).color(p.text_dim));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_text_names_the_stored_reason() {
+        let row = SessionRow {
+            id: 1,
+            started_at: 0,
+            dir: PathBuf::new(),
+            duration_s: 200.0,
+            sample_rate: 48_000,
+            bit_depth: 16,
+            status: SessionStatus::Failed,
+            scoring_version: None,
+            overall_score: None,
+            transition_count: 0,
+            analysed_at: None,
+            summary_json: Some(practice::error_json(&"no audio")),
+        };
+        assert_eq!(failure_text(&row), "Failed: no audio");
+    }
+}

@@ -88,6 +88,13 @@ fn main() {
         &shoot(&mut app, &mut off, 6),
     );
 
+    // 6. Mix Coach: practice sessions and a report card.
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = demo::app(&d, &off.ctx);
+    let (rows, report) = demo::coach_sessions();
+    app.preview_coach(rows, report);
+    write_png(&out_dir.join("06-coach.png"), &shoot(&mut app, &mut off, 6));
+
     // 4. First run: empty library, nothing connected.
     let first = demo::build(Scene::FirstRun, conf);
     let mut off = Offscreen::new(w, h, 1.0);

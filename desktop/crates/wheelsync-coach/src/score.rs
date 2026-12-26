@@ -65,7 +65,11 @@ impl Ctx<'_> {
         self.seg.to_deck.index()
     }
     fn deck_name(&self, incoming: bool) -> String {
-        let d = if incoming { self.seg.to_deck } else { self.seg.from_deck };
+        let d = if incoming {
+            self.seg.to_deck
+        } else {
+            self.seg.from_deck
+        };
         format!("deck {d}")
     }
     /// Pre context limited to the last `SOLO_S`; post to the first.
@@ -73,7 +77,10 @@ impl Ctx<'_> {
         (self.seg.pre.0.max(self.seg.pre.1 - SOLO_S), self.seg.pre.1)
     }
     fn post(&self) -> (f64, f64) {
-        (self.seg.post.0, self.seg.post.1.min(self.seg.post.0 + SOLO_S))
+        (
+            self.seg.post.0,
+            self.seg.post.1.min(self.seg.post.0 + SOLO_S),
+        )
     }
     fn audio_region(&self, t0: f64, t1: f64) -> AudioBuffer {
         let sr = self.audio.sample_rate as f64;
@@ -259,7 +266,8 @@ pub fn gain_match(c: &Ctx) -> AxisReport {
     );
     let tl = &c.session.timeline;
     let (od, id) = (c.out_deck(), c.in_deck());
-    let in_trim = timeline_median(tl, post.0, post.1, |f| f.decks[id].trim_db as f64).unwrap_or(0.0);
+    let in_trim =
+        timeline_median(tl, post.0, post.1, |f| f.decks[id].trim_db as f64).unwrap_or(0.0);
     let in_gain = timeline_median(tl, post.0, post.1, |f| f.decks[id].gain as f64).unwrap_or(1.0);
     let out_trim = timeline_median(tl, pre.0, pre.1, |f| f.decks[od].trim_db as f64).unwrap_or(0.0);
     let metrics = json!({
@@ -348,7 +356,9 @@ pub fn clipping(c: &Ctx) -> AxisReport {
     // 15 points per percent of the time on the limiter: the fault line (2 %) scores 70,
     // and a blend that squashes its kicks a tenth of the time scores 0.
     let score = clamp_score(
-        100.0 - 1500.0 * s.limiter_fraction as f64 - 3.0 * s.hard_clips.min(20) as f64
+        100.0
+            - 1500.0 * s.limiter_fraction as f64
+            - 3.0 * s.hard_clips.min(20) as f64
             - if over { 10.0 } else { 0.0 },
     );
     let fault = s.limiter_fraction > LIMITER_FAULT_FRACTION || s.hard_clips > 0 || over;
@@ -360,7 +370,13 @@ pub fn clipping(c: &Ctx) -> AxisReport {
     let mut sub = json!(null);
     if seg.blend && seg.end_s - seg.start_s >= 2.0 {
         let band = |a: f64, b: f64| {
-            band_energy_db(&c.audio_region(a, b), 0.0, b - a, SUB_BASS_HZ.0, SUB_BASS_HZ.1)
+            band_energy_db(
+                &c.audio_region(a, b),
+                0.0,
+                b - a,
+                SUB_BASS_HZ.0,
+                SUB_BASS_HZ.1,
+            )
         };
         let (pre, post) = (c.pre(), c.post());
         let b_pre = band((pre.1 - 8.0).max(pre.0), pre.1);
@@ -372,14 +388,15 @@ pub fn clipping(c: &Ctx) -> AxisReport {
             .filter(|f| f.t_s >= seg.start_s && f.t_s <= seg.end_s)
             .filter(|f| {
                 let (o, i) = (&f.decks[od], &f.decks[id]);
-                o.gain >= BASS_GAIN && i.gain >= BASS_GAIN && o.eq_low_db > -6.0 && i.eq_low_db > -6.0
+                o.gain >= BASS_GAIN
+                    && i.gain >= BASS_GAIN
+                    && o.eq_low_db > -6.0
+                    && i.eq_low_db > -6.0
             })
             .map(|f| f.t_s)
             .collect();
         let both_s = both_bass.len() as f64 * wheelsync_audio::output::TIMELINE_STEP_S;
-        let bar_s = c
-            .grid(c.out_track())
-            .map_or(2.0, |g| 4.0 * 60.0 / g.bpm);
+        let bar_s = c.grid(c.out_track()).map_or(2.0, |g| 4.0 * 60.0 / g.bpm);
         let has_sub = b_pre > SUB_PRESENT_DB && b_post > SUB_PRESENT_DB;
         sub = json!({"pre_db": b_pre, "post_db": b_post, "blend_db": b_blend, "both_bass_open_s": both_s, "both_bass_open_bars": both_s / bar_s});
         if has_sub && both_s >= BASS_OVERLAP_BARS * bar_s {
@@ -424,7 +441,11 @@ pub fn clipping(c: &Ctx) -> AxisReport {
     if s.hard_clips > 0 {
         findings.push(Finding {
             at_s: t0,
-            text: format!("{} hard clip{} (full-scale runs) in the recording", s.hard_clips, if s.hard_clips == 1 { "" } else { "s" }),
+            text: format!(
+                "{} hard clip{} (full-scale runs) in the recording",
+                s.hard_clips,
+                if s.hard_clips == 1 { "" } else { "s" }
+            ),
         });
         tips.push(
             "Full-scale runs mean the source itself is clipped or gain was pushed past the \
@@ -452,7 +473,10 @@ pub fn clipping(c: &Ctx) -> AxisReport {
                 s.true_peak_dbtp
             )
         } else {
-            format!("Clean: peak {:.1} dBTP, limiter never engaged", s.true_peak_dbtp)
+            format!(
+                "Clean: peak {:.1} dBTP, limiter never engaged",
+                s.true_peak_dbtp
+            )
         },
         findings,
         tips,
@@ -496,7 +520,9 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
     let both: Vec<f64> = tl
         .iter()
         .filter(|f| f.t_s >= seg.start_s && f.t_s <= seg.end_s)
-        .filter(|f| f.decks[c.out_deck()].gain >= AUDIBLE_GAIN && f.decks[c.in_deck()].gain >= AUDIBLE_GAIN)
+        .filter(|f| {
+            f.decks[c.out_deck()].gain >= AUDIBLE_GAIN && f.decks[c.in_deck()].gain >= AUDIBLE_GAIN
+        })
         .map(|f| f.t_s)
         .collect();
     let (Some(&t0), Some(&t1)) = (both.first(), both.last()) else {
@@ -519,7 +545,10 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
     let p = match r {
         PhaseResult::NoData => {
             return (
-                AxisReport::not_applicable(Axis::BeatDrift, "One deck wasn't playing through the blend"),
+                AxisReport::not_applicable(
+                    Axis::BeatDrift,
+                    "One deck wasn't playing through the blend",
+                ),
                 None,
             );
         }
@@ -562,7 +591,10 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
         .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         .unwrap();
     let window = |a: f64, b: f64| -> Vec<f64> {
-        pts.iter().filter(|(t, _)| *t >= a && *t <= b).map(|(_, m)| *m).collect()
+        pts.iter()
+            .filter(|(t, _)| *t >= a && *t <= b)
+            .map(|(_, m)| *m)
+            .collect()
     };
     let start_off = percentile(&window(t0, t0 + 2.0), 0.5);
     let end_off = percentile(&window(t1 - 2.0, t1), 0.5);
@@ -573,7 +605,9 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
     let fault = p90 > DRIFT_FAULT_MS;
     let nudges = c
         .events_in(t0, t1)
-        .filter(|e| e.human && e.deck == Some(seg.to_deck) && matches!(e.kind.as_str(), "jog" | "pitch"))
+        .filter(|e| {
+            e.human && e.deck == Some(seg.to_deck) && matches!(e.kind.as_str(), "jog" | "pitch")
+        })
         .count();
     let mut findings = Vec::new();
     let mut tips = Vec::new();
@@ -615,7 +649,10 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
     if nudges > 0 && fault {
         findings.push(Finding {
             at_s: t0,
-            text: format!("You nudged {} {nudges} times during the blend", c.deck_name(true)),
+            text: format!(
+                "You nudged {} {nudges} times during the blend",
+                c.deck_name(true)
+            ),
         });
     }
     let mut hedge = Vec::new();
@@ -646,7 +683,11 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
         "{:.0} ms typical, {:.0} ms worst over {bars:.0} bars{}",
         p90,
         worst.abs(),
-        if hedge.is_empty() { "" } else { " (grid unconfirmed)" }
+        if hedge.is_empty() {
+            ""
+        } else {
+            " (grid unconfirmed)"
+        }
     );
     (
         AxisReport {
@@ -701,7 +742,8 @@ impl Bars {
     }
     /// 1-based bar within its phrase.
     fn bar_in_phrase(&self, pos_s: f64) -> u32 {
-        ((self.beat(pos_s) + 0.5).div_euclid(self.bpb) as i64).rem_euclid(PHRASE_BARS as i64) as u32 + 1
+        ((self.beat(pos_s) + 0.5).div_euclid(self.bpb) as i64).rem_euclid(PHRASE_BARS as i64) as u32
+            + 1
     }
 }
 
@@ -726,7 +768,10 @@ pub fn phrase_alignment(c: &Ctx) -> AxisReport {
         return AxisReport::not_applicable(Axis::PhraseAlignment, "Unknown track on one deck");
     };
     let (Some(go), Some(gi)) = (c.grid(Some(to)), c.grid(Some(ti))) else {
-        return AxisReport::not_applicable(Axis::PhraseAlignment, "No beat grid for one of the tracks");
+        return AxisReport::not_applicable(
+            Axis::PhraseAlignment,
+            "No beat grid for one of the tracks",
+        );
     };
     let tl = &c.session.timeline;
     let (bo, bi) = (Bars::of(to, go), Bars::of(ti, gi));
@@ -809,7 +854,9 @@ pub fn phrase_alignment(c: &Ctx) -> AxisReport {
             score -= 10.0;
             findings.push(Finding {
                 at_s: fade_in,
-                text: format!("The fade lasted {overlap_bars:.1} bars (not a multiple of {PHRASE_BARS})"),
+                text: format!(
+                    "The fade lasted {overlap_bars:.1} bars (not a multiple of {PHRASE_BARS})"
+                ),
             });
         }
     } else {
@@ -833,7 +880,9 @@ pub fn phrase_alignment(c: &Ctx) -> AxisReport {
         fault = true;
         findings.push(Finding {
             at_s: fade_out,
-            text: format!("The outgoing track went out on bar {exit_bar} of {PHRASE_BARS}, mid-phrase"),
+            text: format!(
+                "The outgoing track went out on bar {exit_bar} of {PHRASE_BARS}, mid-phrase"
+            ),
         });
         tips.push(
             "Finish taking the outgoing track out on a phrase change, not mid-phrase — count \
@@ -848,12 +897,20 @@ pub fn phrase_alignment(c: &Ctx) -> AxisReport {
         format!(
             "Phrases {}, {overlap_bars:.0}-bar overlap, out on bar {exit_bar}/{PHRASE_BARS}{}",
             if fault { "misaligned" } else { "aligned" },
-            if assumed { " (bar 1 assumed at the grid)" } else { "" }
+            if assumed {
+                " (bar 1 assumed at the grid)"
+            } else {
+                ""
+            }
         )
     } else {
         format!(
             "Cut: out on bar {exit_bar}/{PHRASE_BARS}{}",
-            if assumed { " (bar 1 assumed at the grid)" } else { "" }
+            if assumed {
+                " (bar 1 assumed at the grid)"
+            } else {
+                ""
+            }
         )
     };
     AxisReport {

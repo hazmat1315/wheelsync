@@ -53,7 +53,8 @@ impl WavReader {
                     bits = u16::from_le_bytes([fmt[14], fmt[15]]);
                 }
                 b"data" => {
-                    if format != 1 || channels != 2 || !matches!(bits, 16 | 24) || sample_rate == 0 {
+                    if format != 1 || channels != 2 || !matches!(bits, 16 | 24) || sample_rate == 0
+                    {
                         return Err(WavError::Format("expected 16/24-bit stereo PCM"));
                     }
                     let data_offset = file.stream_position()?;
@@ -159,7 +160,10 @@ mod tests {
             w.write(&src);
             w.finish().unwrap();
             let mut r = WavReader::open(&path).unwrap();
-            assert_eq!((r.frames(), r.sample_rate, r.bits), (48_000, 48_000, bits.bits()));
+            assert_eq!(
+                (r.frames(), r.sample_rate, r.bits),
+                (48_000, 48_000, bits.bits())
+            );
             let region = r.read_region(0.5, 0.6).unwrap();
             assert_eq!(region.frames(), 4800);
             let tol = if bits == BitDepth::Pcm16 { 1e-4 } else { 1e-6 };

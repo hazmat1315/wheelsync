@@ -266,14 +266,25 @@ pub(crate) mod tests {
     #[test]
     fn a_gap_between_decks_is_a_cut_spanning_the_silence() {
         let tl = timeline(
-            |t| if t < 40.0 { (1.0, 0.0) } else if t < 44.0 { (0.0, 0.0) } else { (0.0, 1.0) },
+            |t| {
+                if t < 40.0 {
+                    (1.0, 0.0)
+                } else if t < 44.0 {
+                    (0.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                }
+            },
             80.0,
         );
         let segs = segment(&tl);
         assert_eq!(segs.len(), 1);
         let s = &segs[0];
         assert!(!s.blend);
-        assert!((s.start_s - 39.95).abs() < 0.06 && (s.end_s - 44.0).abs() < 0.06, "{s:?}");
+        assert!(
+            (s.start_s - 39.95).abs() < 0.06 && (s.end_s - 44.0).abs() < 0.06,
+            "{s:?}"
+        );
         assert_eq!(s.overlap_s(), 0.0);
     }
 

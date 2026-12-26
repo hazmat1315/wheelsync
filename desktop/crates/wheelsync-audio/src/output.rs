@@ -731,7 +731,7 @@ mod tests {
     use crate::engine::{AnalysisSource, PreparedTrack, prepare_buffer};
 
     impl RecordingTap {
-        fn into_gaps_for_test(&self) -> Vec<(f64, f64)> {
+        fn gaps_for_test(&self) -> Vec<(f64, f64)> {
             self.gaps.clone()
         }
     }
@@ -782,7 +782,9 @@ mod tests {
         for bits in [BitDepth::Pcm16, BitDepth::Pcm24] {
             let path = dir.path().join(format!("{}.wav", bits.bits()));
             let mut w = WavWriter::create(&path, 44_100, bits).unwrap();
-            let src: Vec<f32> = (0..4410).flat_map(|i| [(i as f32 * 0.01).sin() * 0.5, -0.25]).collect();
+            let src: Vec<f32> = (0..4410)
+                .flat_map(|i| [(i as f32 * 0.01).sin() * 0.5, -0.25])
+                .collect();
             w.write(&src);
             w.write_silence(10);
             assert_eq!(w.finish().unwrap(), 4420);
@@ -836,7 +838,11 @@ mod tests {
         assert_eq!(a.track_id, Some(7));
         assert!(a.playing && (a.gain - 1.0).abs() < 1e-3, "{a:?}");
         let p0 = r.timeline[0].decks[0].position_s;
-        assert!((a.position_s - p0 - 0.5).abs() < 1e-6, "{} {p0}", a.position_s);
+        assert!(
+            (a.position_s - p0 - 0.5).abs() < 1e-6,
+            "{} {p0}",
+            a.position_s
+        );
         assert!(a.peak > 0.45 && f.master_peak > 0.45);
         assert_eq!(f.decks[1].track_id, None);
     }
@@ -849,8 +855,7 @@ mod tests {
         let mut sink = MemorySink::default();
         render_offline(&mut e, 512, &mut sink); // registers the tap (and is recorded)
         let path = dir.path().join("mix.wav");
-        let mut rec =
-            RecordingTap::new(tap, &path, 48_000, BitDepth::Pcm16, None).unwrap();
+        let mut rec = RecordingTap::new(tap, &path, 48_000, BitDepth::Pcm16, None).unwrap();
         render_offline(&mut e, 48_000, &mut sink);
         rec.drain();
         // Overflow the queue without draining: blocks are lost, not the timing.
@@ -862,7 +867,7 @@ mod tests {
         assert!(!rec.is_done());
         let total = rec.frames();
         assert_eq!(total, (512 + 48_000 + lost + 48_000) as u64);
-        assert_eq!(rec.into_gaps_for_test().len(), 1);
+        assert_eq!(rec.gaps_for_test().len(), 1);
         // Length limit.
         let (mut e, h) = Engine::new(48_000);
         let tap = h.tap_master().unwrap();

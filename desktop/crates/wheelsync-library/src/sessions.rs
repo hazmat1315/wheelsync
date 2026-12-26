@@ -119,7 +119,12 @@ fn finite(v: Option<f32>) -> bool {
 
 impl Library {
     /// Start a session (status `recording`). Returns its id.
-    pub fn create_session(&self, dir: &std::path::Path, sample_rate: u32, bit_depth: u16) -> Result<i64> {
+    pub fn create_session(
+        &self,
+        dir: &std::path::Path,
+        sample_rate: u32,
+        bit_depth: u16,
+    ) -> Result<i64> {
         if !matches!(bit_depth, 16 | 24) {
             return Err(LibraryError::Invalid("bit depth must be 16 or 24"));
         }
@@ -203,7 +208,9 @@ impl Library {
     ) -> Result<()> {
         let all_finite = finite(overall_score)
             && transitions.iter().all(|t| {
-                [t.start_s, t.end_s, t.crossover_s].iter().all(|v| v.is_finite())
+                [t.start_s, t.end_s, t.crossover_s]
+                    .iter()
+                    .all(|v| v.is_finite())
                     && finite(t.overall_score)
                     && t.scores.iter().all(|s| finite(s.score))
             });
@@ -227,7 +234,10 @@ impl Library {
         if n == 0 {
             return Err(LibraryError::NotFound);
         }
-        tx.execute("DELETE FROM session_transitions WHERE session_id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM session_transitions WHERE session_id = ?1",
+            [id],
+        )?;
         for t in transitions {
             tx.execute(
                 "INSERT INTO session_transitions (session_id, idx, start_s, end_s, crossover_s,
@@ -270,9 +280,9 @@ impl Library {
     }
 
     pub fn get_session(&self, id: i64) -> Result<Option<SessionRow>> {
-        let mut st = self
-            .conn
-            .prepare_cached(&format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"))?;
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"
+        ))?;
         Ok(st.query_row([id], row_to_session).optional()?)
     }
 
@@ -325,7 +335,10 @@ impl Library {
 
     /// Delete a session and everything stored for it (not its files). False if unknown.
     pub fn delete_session(&self, id: i64) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM sessions WHERE id = ?1", [id])? > 0)
+        Ok(self
+            .conn
+            .execute("DELETE FROM sessions WHERE id = ?1", [id])?
+            > 0)
     }
 
     /// Sessions the app stopped in the middle of recording become `failed` (their WAV
@@ -408,14 +421,23 @@ mod tests {
             lib.get_session(id).unwrap().unwrap().status,
             SessionStatus::Recorded
         );
-        lib.store_session_report(id, 1, Some(72.5), "{}", &[transition(0, Some(80.0)), transition(1, None)])
-            .unwrap();
+        lib.store_session_report(
+            id,
+            1,
+            Some(72.5),
+            "{}",
+            &[transition(0, Some(80.0)), transition(1, None)],
+        )
+        .unwrap();
         // Re-analysis replaces, not appends.
         lib.store_session_report(id, 1, Some(70.0), "{\"v\":2}", &[transition(0, Some(70.0))])
             .unwrap();
         let s = lib.get_session(id).unwrap().unwrap();
         assert_eq!(s.status, SessionStatus::Analysed);
-        assert_eq!((s.scoring_version, s.overall_score, s.transition_count), (Some(1), Some(70.0), 1));
+        assert_eq!(
+            (s.scoring_version, s.overall_score, s.transition_count),
+            (Some(1), Some(70.0), 1)
+        );
         assert_eq!(s.summary_json.as_deref(), Some("{\"v\":2}"));
         let ts = lib.session_transitions(id).unwrap();
         assert_eq!(ts, vec![transition(0, Some(70.0))]);
@@ -429,7 +451,9 @@ mod tests {
             Err(LibraryError::NotFound)
         ));
 
-        let id2 = lib.create_session(std::path::Path::new("/s2"), 44_100, 16).unwrap();
+        let id2 = lib
+            .create_session(std::path::Path::new("/s2"), 44_100, 16)
+            .unwrap();
         assert_eq!(lib.list_sessions().unwrap().len(), 2);
         assert_eq!(lib.fail_interrupted_sessions().unwrap(), 1);
         assert_eq!(

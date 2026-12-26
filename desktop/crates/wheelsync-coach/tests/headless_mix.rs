@@ -39,9 +39,21 @@ fn scripted_mix_records_analyses_stores_and_exports() {
         .play(0.0, DeckId::A)
         .play(30.0, DeckId::B)
         .crossfade(30.0, 45.0, DeckId::A, true)
-        .human(60.0, ControlEvent::Transport { deck: DeckId::A, action: TransportAction::Pause })
+        .human(
+            60.0,
+            ControlEvent::Transport {
+                deck: DeckId::A,
+                action: TransportAction::Pause,
+            },
+        )
         .load(105.0, DeckId::A, a_again)
-        .human(120.0, ControlEvent::Transport { deck: DeckId::B, action: TransportAction::Pause })
+        .human(
+            120.0,
+            ControlEvent::Transport {
+                deck: DeckId::B,
+                action: TransportAction::Pause,
+            },
+        )
         .human(120.0, ControlEvent::Crossfader { position: -1.0 })
         .play(123.0, DeckId::A);
     let session_dir = dir.path().join("sessions").join("s1");
@@ -78,9 +90,12 @@ fn scripted_mix_records_analyses_stores_and_exports() {
 
     // Stored in the library and read back.
     let lib = Library::open(&dir.path().join("lib.db")).unwrap();
-    let id = lib.create_session(&session_dir, session.sample_rate, 24).unwrap();
+    let id = lib
+        .create_session(&session_dir, session.sample_rate, 24)
+        .unwrap();
     lib.add_session_events(id, &event_rows(&session)).unwrap();
-    lib.finish_session_recording(id, session.duration_s).unwrap();
+    lib.finish_session_recording(id, session.duration_s)
+        .unwrap();
     store_report(&lib, id, &report).unwrap();
     let row = lib.get_session(id).unwrap().unwrap();
     assert_eq!(row.status, SessionStatus::Analysed);
@@ -92,19 +107,36 @@ fn scripted_mix_records_analyses_stores_and_exports() {
     assert_eq!(back.overall, report.overall);
     assert_eq!(back.transitions.len(), report.transitions.len());
     for (b, r) in back.transitions.iter().zip(&report.transitions) {
-        assert_eq!((b.start_s, b.end_s, b.blend, b.mixed_by), (r.start_s, r.end_s, r.blend, r.mixed_by));
+        assert_eq!(
+            (b.start_s, b.end_s, b.blend, b.mixed_by),
+            (r.start_s, r.end_s, r.blend, r.mixed_by)
+        );
         for (x, y) in b.axes.iter().zip(&r.axes) {
-            assert_eq!((x.axis, x.score, x.fault, &x.headline, &x.tips), (y.axis, y.score, y.fault, &y.headline, &y.tips));
-            let texts = |a: &AxisReport| a.findings.iter().map(|f| f.text.clone()).collect::<Vec<_>>();
+            assert_eq!(
+                (x.axis, x.score, x.fault, &x.headline, &x.tips),
+                (y.axis, y.score, y.fault, &y.headline, &y.tips)
+            );
+            let texts = |a: &AxisReport| {
+                a.findings
+                    .iter()
+                    .map(|f| f.text.clone())
+                    .collect::<Vec<_>>()
+            };
             assert_eq!(texts(x), texts(y));
         }
     }
-    assert_eq!(back.to_markdown("Practice mix"), report.to_markdown("Practice mix"));
+    assert_eq!(
+        back.to_markdown("Practice mix"),
+        report.to_markdown("Practice mix")
+    );
 
     // Markdown export.
     let md = back.to_markdown("Practice mix");
     assert!(md.contains("## Transition 1 · 0:3"), "{md}");
-    assert!(md.contains("## Transition 2 · 2:00–2:03 · Deck B → Deck A"), "{md}");
+    assert!(
+        md.contains("## Transition 2 · 2:00–2:03 · Deck B → Deck A"),
+        "{md}"
+    );
     assert!(md.contains("| Dead air |") && md.contains("- *Dead air:*"));
     assert!(md.contains("Length 3:30 · 2 transitions"));
 }

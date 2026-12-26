@@ -81,31 +81,73 @@ pub struct CoachEvent {
 pub fn describe_event(ev: &ControlEvent) -> (&'static str, Option<DeckId>, Value) {
     use ControlEvent as C;
     match *ev {
-        C::Transport { deck, action } => ("transport", Some(deck), json!({"action": format!("{action:?}")})),
+        C::Transport { deck, action } => (
+            "transport",
+            Some(deck),
+            json!({"action": format!("{action:?}")}),
+        ),
         C::JogTouch { deck, touched } => ("jog_touch", Some(deck), json!({"touched": touched})),
-        C::Jog { deck, delta_revs, .. } => ("jog", Some(deck), json!({"revs": delta_revs})),
-        C::Pitch { deck, position, range_pct } => {
-            ("pitch", Some(deck), json!({"position": position, "range_pct": range_pct}))
-        }
+        C::Jog {
+            deck, delta_revs, ..
+        } => ("jog", Some(deck), json!({"revs": delta_revs})),
+        C::Pitch {
+            deck,
+            position,
+            range_pct,
+        } => (
+            "pitch",
+            Some(deck),
+            json!({"position": position, "range_pct": range_pct}),
+        ),
         C::Seek { deck, position_s } => ("seek", Some(deck), json!({"position_s": position_s})),
         C::Crossfader { position } => ("crossfader", None, json!({"position": position})),
-        C::CrossfaderCurve { curve } => ("crossfader_curve", None, json!({"curve": format!("{curve:?}")})),
+        C::CrossfaderCurve { curve } => (
+            "crossfader_curve",
+            None,
+            json!({"curve": format!("{curve:?}")}),
+        ),
         C::ChannelFader { deck, value } => ("fader", Some(deck), json!({"value": value})),
         C::Trim { deck, gain_db } => ("trim", Some(deck), json!({"db": gain_db})),
-        C::Eq { deck, band, gain_db } => ("eq", Some(deck), json!({"band": format!("{band:?}"), "db": gain_db})),
+        C::Eq {
+            deck,
+            band,
+            gain_db,
+        } => (
+            "eq",
+            Some(deck),
+            json!({"band": format!("{band:?}"), "db": gain_db}),
+        ),
         C::Filter { deck, value } => ("filter", Some(deck), json!({"value": value})),
         C::MasterVolume { value } => ("master", None, json!({"value": value})),
-        C::HeadphoneCue { deck, enabled } => ("headphone_cue", Some(deck), json!({"enabled": enabled})),
+        C::HeadphoneCue { deck, enabled } => {
+            ("headphone_cue", Some(deck), json!({"enabled": enabled}))
+        }
         C::HeadphoneMix { value } => ("headphone_mix", None, json!({"value": value})),
-        C::Fx { deck, kind, action, .. } => {
-            ("fx", Some(deck), json!({"kind": format!("{kind:?}"), "action": format!("{action:?}")}))
-        }
-        C::HotCue { deck, index, action } => {
-            ("hot_cue", Some(deck), json!({"index": index, "action": format!("{action:?}")}))
-        }
-        C::Loop { deck, action, beats } => {
-            ("loop", Some(deck), json!({"action": format!("{action:?}"), "beats": beats}))
-        }
+        C::Fx {
+            deck, kind, action, ..
+        } => (
+            "fx",
+            Some(deck),
+            json!({"kind": format!("{kind:?}"), "action": format!("{action:?}")}),
+        ),
+        C::HotCue {
+            deck,
+            index,
+            action,
+        } => (
+            "hot_cue",
+            Some(deck),
+            json!({"index": index, "action": format!("{action:?}")}),
+        ),
+        C::Loop {
+            deck,
+            action,
+            beats,
+        } => (
+            "loop",
+            Some(deck),
+            json!({"action": format!("{action:?}"), "beats": beats}),
+        ),
         C::Sync { deck, action } => ("sync", Some(deck), json!({"action": format!("{action:?}")})),
     }
 }
@@ -232,7 +274,10 @@ impl Session {
     /// Write `timeline.tsv` and `session.json` next to the WAV.
     pub fn save(&self) -> Result<(), SessionError> {
         std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.dir.join(TIMELINE_FILE), timeline_to_tsv(&self.timeline))?;
+        std::fs::write(
+            self.dir.join(TIMELINE_FILE),
+            timeline_to_tsv(&self.timeline),
+        )?;
         let meta = json!({
             "format": 1,
             "sample_rate": self.sample_rate,
@@ -256,7 +301,12 @@ impl Session {
             .map_err(|e| SessionError::Format(e.to_string()))?;
         let timeline = timeline_from_tsv(&std::fs::read_to_string(dir.join(TIMELINE_FILE))?)
             .ok_or_else(|| bad("timeline.tsv"))?;
-        let arr = |k: &str| meta.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        let arr = |k: &str| {
+            meta.get(k)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
         Ok(Session {
             dir: dir.to_owned(),
             sample_rate: meta
@@ -281,7 +331,10 @@ impl Session {
                 .filter_map(|g| Some((g.get(0)?.as_f64()?, g.get(1)?.as_f64()?)))
                 .collect(),
             tracks: arr("tracks").iter().filter_map(track_from_json).collect(),
-            events: arr("events").iter().filter_map(CoachEvent::from_json).collect(),
+            events: arr("events")
+                .iter()
+                .filter_map(CoachEvent::from_json)
+                .collect(),
             timeline,
         })
     }
@@ -293,7 +346,9 @@ fn timeline_to_tsv(timeline: &[TimelineFrame]) -> String {
     let mut out = String::with_capacity(timeline.len() * 96 + 128);
     out.push_str("t\tmaster_peak");
     for d in ["a", "b"] {
-        for c in ["track", "playing", "pos", "tempo", "gain", "trim", "eq_low", "peak"] {
+        for c in [
+            "track", "playing", "pos", "tempo", "gain", "trim", "eq_low", "peak",
+        ] {
             out.push_str(&format!("\t{d}_{c}"));
         }
     }

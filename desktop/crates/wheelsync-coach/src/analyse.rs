@@ -5,8 +5,7 @@
 use crate::SCORING_VERSION;
 use crate::measure::{LoudnessMap, LoudnessMeter, frame_at};
 use crate::report::{
-    Axis, AxisReport, MixedBy, SessionReport, TrackLabel, TransitionReport, clock,
-    weighted_overall,
+    Axis, AxisReport, MixedBy, SessionReport, TrackLabel, TransitionReport, clock, weighted_overall,
 };
 use crate::score::{self, Ctx};
 use crate::segment::{Segment, segment};

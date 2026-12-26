@@ -12,6 +12,8 @@
 //!   alignment) and the passive key-clash warning.
 //! * [`report`] — report cards, Markdown export, library (schema v7) rows.
 //! * [`analyse`] — the pipeline.
+//! * [`practice`] — a session's life in the library (record, keep or drop, analyse,
+//!   export), shared by the Coach tab and the headless recorder.
 //!
 //! Honest limits (see `research/mix-coach-feasibility.md`): scores measure mechanical
 //! faults only — never musicality, creativity or track choice; phrase checks count bars,
@@ -20,6 +22,7 @@
 
 pub mod analyse;
 pub mod measure;
+pub mod practice;
 pub mod recorder;
 pub mod report;
 pub mod score;
