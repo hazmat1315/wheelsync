@@ -21,8 +21,13 @@
 //! are "likely" because key detection mistakes relative major/minor.
 
 pub mod analyse;
+pub mod content;
+pub mod drill;
+pub mod guided;
 pub mod measure;
+pub mod pdf;
 pub mod practice;
+pub mod progress;
 pub mod recorder;
 pub mod report;
 pub mod score;

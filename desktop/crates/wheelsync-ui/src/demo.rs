@@ -601,6 +601,8 @@ pub fn coach_sessions() -> (
         transition_count: n,
         analysed_at: None,
         summary_json: None,
+        kind: wheelsync_library::KIND_FREE.into(),
+        drill_json: None,
     };
     let axis = |axis, score: f32, headline: &str, tip: Option<&str>| AxisReport {
         axis,
@@ -620,6 +622,10 @@ pub fn coach_sessions() -> (
     drift.findings.push(Finding {
         at_s: 151.0,
         text: "Worst drift: 38 ms (deck B ahead)".into(),
+    });
+    drift.metrics = serde_json::json!({
+        "p90_ms": 33.0, "max_ms": 38.0, "worst_at_s": 151.0,
+        "start_offset_ms": 4.0, "end_offset_ms": 34.0, "accumulated_ms": 30.0, "notes": [],
     });
     let t = |index, start_s: f64, from: &str, to: &str, axes: Vec<AxisReport>, overall| {
         TransitionReport {
@@ -676,6 +682,10 @@ pub fn coach_sessions() -> (
         72.0,
     );
     second.drift_point_s = Some(151.0);
+    second.axes[1].metrics = serde_json::json!({
+        "outgoing_lufs": -14.0, "incoming_lufs": -9.4, "step_lu": 4.6, "blend_bump_lu": 0.4,
+        "incoming_trim_db": 0.0, "incoming_gain_db": 0.0,
+    });
     second.key_warning = Some("Likely key clash: 8A into 3A".into());
     let report = SessionReport {
         scoring_version: wheelsync_coach::SCORING_VERSION,
@@ -718,4 +728,85 @@ pub fn coach_sessions() -> (
         row(1, 1_766_600_000, 1_310.0, SessionStatus::Recorded, None, 0),
     ];
     (sessions, report)
+}
+
+/// A few weeks of analysed practice (free mixes and drills over three track pairs) in
+/// `lib`, ending at `now`, for the Coach progress dashboard and library filters.
+pub fn seed_coach_history(lib: &Library, now: i64) {
+    use wheelsync_coach::Axis;
+    use wheelsync_library::{AxisScoreRow, TransitionRow};
+    let pairs = [
+        (1, "Tidal – Orsa", 2, "Night Drive – Kiko"),
+        (2, "Night Drive – Kiko", 3, "Glasshouse – Mera"),
+        (3, "Glasshouse – Mera", 4, "Low Sun – Arro"),
+    ];
+    // (days ago, kind, base score, phrase penalty)
+    let plan: [(i64, &str, f32, f32); 10] = [
+        (20, "free", 52.0, 30.0),
+        (18, "guided", 58.0, 28.0),
+        (17, "free", 61.0, 25.0),
+        (12, "loop", 66.0, 22.0),
+        (11, "loop", 70.0, 18.0),
+        (6, "tempo_ladder", 72.0, 20.0),
+        (3, "free", 76.0, 15.0),
+        (2, "blind", 74.0, 14.0),
+        (1, "free", 80.0, 12.0),
+        (0, "loop", 84.0, 10.0),
+    ];
+    for (n, (ago, kind, base, phrase_pen)) in plan.into_iter().enumerate() {
+        let Ok(id) = lib.create_session_kind(
+            Path::new(&format!("/tmp/wheelsync-demo/history-{n}")),
+            48_000,
+            16,
+            kind,
+            None,
+        ) else {
+            continue;
+        };
+        let _ = lib.set_session_started_at(id, now - ago * 86_400 - 3_600);
+        let _ = lib.finish_session_recording(id, 300.0 + 30.0 * n as f64);
+        let trans: Vec<TransitionRow> = (0..3)
+            .map(|i| {
+                let (a, la, b, lb) = pairs[(n + i) % pairs.len()];
+                let wob = ((n * 7 + i * 3) % 9) as f32 - 4.0;
+                let scores = [
+                    (Axis::DeadAir, (base + 18.0 + wob).min(100.0)),
+                    (Axis::GainMatch, (base + 8.0 - wob).min(100.0)),
+                    (Axis::Clipping, (base + 20.0).min(100.0)),
+                    (Axis::BeatDrift, (base + wob).min(100.0)),
+                    (Axis::PhraseAlignment, (base + 5.0 - phrase_pen).max(0.0)),
+                ];
+                let overall = scores.iter().map(|s| s.1).sum::<f32>() / 5.0;
+                TransitionRow {
+                    idx: i as u32,
+                    start_s: 60.0 + 90.0 * i as f64,
+                    end_s: 84.0 + 90.0 * i as f64,
+                    crossover_s: 72.0 + 90.0 * i as f64,
+                    from_deck: (i % 2) as u8,
+                    to_deck: ((i + 1) % 2) as u8,
+                    from_track_id: Some(a),
+                    to_track_id: Some(b),
+                    overall_score: Some(overall),
+                    details_json: serde_json::json!({"from_label": la, "to_label": lb, "blend": true, "mixed_by": "human"}).to_string(),
+                    scores: scores
+                        .iter()
+                        .map(|(ax, sc)| AxisScoreRow {
+                            axis: ax.key().into(),
+                            score: Some(*sc),
+                            details_json: serde_json::json!({"fault": *sc < 60.0, "headline": "", "findings": [], "tips": [], "metrics": {}}).to_string(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let overall =
+            trans.iter().filter_map(|t| t.overall_score).sum::<f32>() / trans.len() as f32;
+        let _ = lib.store_session_report(
+            id,
+            wheelsync_coach::SCORING_VERSION,
+            Some(overall),
+            "{}",
+            &trans,
+        );
+    }
 }

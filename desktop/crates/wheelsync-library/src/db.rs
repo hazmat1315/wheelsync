@@ -114,7 +114,7 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-pub(crate) const SCHEMA_VERSION: i32 = 7;
+pub(crate) const SCHEMA_VERSION: i32 = 8;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
@@ -283,9 +283,20 @@ CREATE TABLE session_events (
 CREATE INDEX session_events_by_time ON session_events (session_id, t_s);
 "#;
 
+/// v8: Mix Coach Phase 1. `kind` says what a session was (`free` practice, the `guided`
+/// first mix, or a drill: `loop`, `tempo_ladder`, `blind`) and `drill_json` holds the
+/// drill's plan and rep marks (owned by `wheelsync-coach`). Indexes back the recording
+/// library's filters (date range, kind, track pair).
+const SCHEMA_V8: &str = r#"
+ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'free';
+ALTER TABLE sessions ADD COLUMN drill_json TEXT;
+CREATE INDEX sessions_by_start ON sessions (started_at);
+CREATE INDEX session_transitions_by_pair ON session_transitions (from_track_id, to_track_id);
+"#;
+
 /// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
-    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
 ];
 
 const FEATURE_COLS: &str = "track_id, grid_bpm, grid_offset_s, beats_per_bar, downbeat_offset_s, downbeat_confidence, energy, loudness_db, centroid, onset_rate, band_low, band_mid, band_high";

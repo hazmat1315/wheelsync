@@ -4,6 +4,15 @@
 //!
 //! Recording, stopping (which finishes the WAV and saves the timeline), analysis and
 //! playback preparation all run on worker threads; the panel only polls their results.
+//!
+//! Phase 1 adds three modes (sessions with search filters, practice drills, the
+//! progress dashboard), the guided first mix overlay ([`tutorial`]), content-library
+//! coach tips on every card, and Markdown + PDF export.
+
+mod drills;
+mod filters;
+mod progress_view;
+mod tutorial;
 
 use crate::icons::Icon;
 use crate::theme::{Theme, mix, radius, space};
@@ -17,6 +26,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wheelsync_audio::{AnalysisSource, EngineHandle};
+use wheelsync_coach::drill::{DrillPlan, DrillResult};
 use wheelsync_coach::practice::{self, Practice};
 use wheelsync_coach::report::clock;
 use wheelsync_coach::wav::WavReader;
@@ -43,6 +53,19 @@ enum Job {
         result: Result<(), String>,
     },
     Played(Result<String, String>),
+    /// A track pair finished loading onto the decks for a drill or the guided mix.
+    Loaded {
+        purpose: drills::LoadPurpose,
+        result: Result<drills::LoadedPair, String>,
+    },
+}
+
+/// What the Coach panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Sessions,
+    Drills,
+    Progress,
 }
 
 pub(crate) struct CoachView {
@@ -62,6 +85,11 @@ pub(crate) struct CoachView {
     notice: Option<(bool, String)>,
     tx: Sender<Job>,
     rx: Receiver<Job>,
+    mode: Mode,
+    filter: filters::FilterState,
+    drill: drills::DrillState,
+    progress: progress_view::ProgressState,
+    guided: Option<tutorial::GuidedState>,
 }
 
 impl CoachView {
@@ -88,7 +116,20 @@ impl CoachView {
             notice: None,
             tx,
             rx,
+            mode: Mode::Sessions,
+            filter: filters::FilterState::default(),
+            drill: drills::DrillState::default(),
+            progress: progress_view::ProgressState::default(),
+            guided: None,
         }
+    }
+
+    /// Hide BPM and tempo readouts (a blind drill is running).
+    pub fn hide_bpm(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.drill.as_ref())
+            .is_some_and(|d| d.kind.hides_bpm())
     }
 
     /// Show fixed sessions and a report (screenshots, tests).
@@ -100,6 +141,20 @@ impl CoachView {
         self.sessions = sessions;
         self.list_read = Some(Instant::now() + Duration::from_secs(3600));
         self.engine = None;
+    }
+
+    /// Switch mode (screenshots).
+    pub fn preview_mode(&mut self, mode: &str) {
+        self.mode = match mode {
+            "drills" => Mode::Drills,
+            "progress" => Mode::Progress,
+            _ => Mode::Sessions,
+        };
+    }
+
+    /// Open the guided walkthrough (screenshots).
+    pub fn preview_guided(&mut self) {
+        self.open_guided();
     }
 
     /// Recording time so far, for the top bar.
@@ -125,6 +180,7 @@ impl CoachView {
             match job {
                 Job::Finished { id, result } => {
                     self.busy.retain(|b| *b != id);
+                    self.guided_finished(id);
                     match result {
                         Ok(msg) => self.notice = Some((true, msg)),
                         Err(e) => self.notice = Some((false, e)),
@@ -145,9 +201,12 @@ impl CoachView {
                         Err(e) => self.notice = Some((false, e)),
                     }
                 }
+                Job::Loaded { purpose, result } => self.pair_loaded(purpose, result, settings),
             }
             self.list_read = None;
+            self.progress.stale();
         }
+        self.guided_tick(settings);
     }
 
     fn forget_report(&mut self, id: i64) {
@@ -162,7 +221,7 @@ impl CoachView {
         }
         self.list_read = Some(Instant::now());
         let lib = self.library.lock().unwrap();
-        match lib.list_sessions() {
+        match lib.search_sessions(&self.filter.to_filter(now_unix())) {
             Ok(list) => self.sessions = list,
             Err(e) => self.notice = Some((false, format!("Library error: {e}"))),
         }
@@ -236,12 +295,17 @@ impl CoachView {
     }
 
     fn export(&mut self, row: &SessionRow, report: &SessionReport) {
-        self.notice = Some(
-            match practice::export_markdown(&row.dir, row.started_at, report) {
-                Ok(path) => (true, format!("Report saved to {}", path.display())),
-                Err(e) => (false, format!("Could not save the report: {e}")),
-            },
-        );
+        self.notice = Some(match practice::export_session(row, report) {
+            Ok((md, pdf)) => (
+                true,
+                format!(
+                    "Report saved to {} and {}",
+                    md.display(),
+                    pdf.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            ),
+            Err(e) => (false, format!("Could not save the report: {e}")),
+        });
     }
 
     fn delete(&mut self, row: &SessionRow) {
@@ -330,6 +394,42 @@ impl CoachView {
     // ------------------------------------------------------------------ panel
 
     pub fn panel(&mut self, ui: &mut Ui, theme: &Theme, settings: &CoachSettings) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S;
+            crate::widgets::segmented(
+                ui,
+                theme,
+                &mut self.mode,
+                &[
+                    (Mode::Sessions, "SESSIONS"),
+                    (Mode::Drills, "DRILLS"),
+                    (Mode::Progress, "PROGRESS"),
+                ],
+                92.0,
+            );
+            let can_guide = self.engine.is_some() && self.active.is_none() && self.guided.is_none();
+            if ui
+                .add(
+                    Pad::new(theme, "Guided first mix")
+                        .with_icon(Icon::Play)
+                        .size(150.0, 28.0)
+                        .enabled(can_guide),
+                )
+                .on_hover_text("A walkthrough: cue, start, bring the next track in on a phrase, read your first report")
+                .clicked()
+            {
+                self.open_guided();
+            }
+        });
+        ui.add_space(space::S);
+        match self.mode {
+            Mode::Sessions => self.sessions_panel(ui, theme, settings),
+            Mode::Drills => self.drills_panel(ui, theme, settings),
+            Mode::Progress => self.progress_panel(ui, theme),
+        }
+    }
+
+    fn sessions_panel(&mut self, ui: &mut Ui, theme: &Theme, settings: &CoachSettings) {
         self.reload_list();
         let p = theme.p;
         let avail = ui.available_size();
@@ -340,7 +440,10 @@ impl CoachView {
                 ui.set_min_height(avail.y);
                 self.record_header(ui, theme, settings);
                 ui.add_space(space::S);
-                caption(ui, theme, "PRACTICE SESSIONS");
+                caption(ui, theme, "RECORDING LIBRARY");
+                if self.filter_bar(ui, theme) {
+                    self.list_read = None;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("coach-sessions")
                     .auto_shrink([false, false])
@@ -420,10 +523,16 @@ impl CoachView {
         let p = theme.p;
         if self.sessions.is_empty() {
             ui.add_space(space::M);
-            ui.label(
-                RichText::new("No sessions yet. Record a practice mix of 2 minutes or more.")
-                    .color(p.text_dim),
-            );
+            let msg = if self.filter.is_default() {
+                wheelsync_coach::content::content()
+                    .onboarding
+                    .record_prompt
+                    .lines
+                    .join(" ")
+            } else {
+                "No sessions match these filters.".to_owned()
+            };
+            ui.label(RichText::new(msg).color(p.text_dim));
             return;
         }
         let mut clicked = None;
@@ -450,7 +559,8 @@ impl CoachView {
             let busy = self.busy.contains(&row.id);
             let detail = match row.status {
                 SessionStatus::Analysed => format!(
-                    "{} · {} transition{}",
+                    "{}{} · {} transition{}",
+                    filters::kind_prefix(&row.kind),
                     clock(row.duration_s),
                     row.transition_count,
                     if row.transition_count == 1 { "" } else { "s" }
@@ -566,7 +676,7 @@ impl CoachView {
                 if let Some(r) = &report
                     && ui
                         .add(
-                            Pad::new(theme, "Export Markdown")
+                            Pad::new(theme, "Export MD + PDF")
                                 .with_icon(Icon::Download)
                                 .size(150.0, 28.0),
                         )
@@ -592,6 +702,26 @@ impl CoachView {
         };
         for n in &report.notes {
             ui.label(RichText::new(n).size(12.0).color(p.warning));
+        }
+        if let Some(b) = report
+            .overall
+            .and_then(|o| wheelsync_coach::content::content().set_band(o))
+        {
+            ui.label(
+                RichText::new(&b.headline)
+                    .font(Theme::strong(13.0))
+                    .color(p.text),
+            )
+            .on_hover_text(&b.body);
+        }
+        if let Some(plan) = practice::drill_of(&row) {
+            drill_results(
+                ui,
+                theme,
+                &plan,
+                &DrillResult::score(&plan, &report),
+                &report,
+            );
         }
         if report.transitions.is_empty() {
             ui.label(
@@ -706,6 +836,9 @@ impl CoachView {
                         });
                     }
                 }
+                for c in wheelsync_coach::report::coach_tips(t) {
+                    coach_tip(ui, theme, &c);
+                }
                 if let Some(k) = &t.key_warning {
                     ui.label(RichText::new(k).size(12.0).color(p.warning));
                 }
@@ -734,7 +867,9 @@ impl CoachView {
                         ("Solo outgoing", &t.from_track, t.from_position_s),
                         ("Solo incoming", &t.to_track, t.to_position_s),
                     ] {
-                        let id = track.id.filter(|id| *id != PREVIEW_TRACK_ID);
+                        let id = track
+                            .id
+                            .filter(|id| *id != PREVIEW_TRACK_ID && !drills::is_demo(*id));
                         let r = ui
                             .add(
                                 Pad::new(theme, name)
@@ -748,6 +883,16 @@ impl CoachView {
                         {
                             self.play_track(id, pos.unwrap_or(0.0), track.label.clone());
                         }
+                    }
+                    if ui
+                        .add(Pad::new(theme, "Copy").size(60.0, 26.0))
+                        .on_hover_text("Copy this transition's scores and next tip as text")
+                        .clicked()
+                        && let Some(r) = self.report.as_ref().map(|(_, r)| r)
+                        && let Some(text) = practice::share_text(r, t.index)
+                    {
+                        ui.ctx().copy_text(text);
+                        self.notice = Some((true, "Copied to the clipboard.".into()));
                     }
                     if let Some(d) = t.drift_point_s {
                         let (a, b) = ((d - 2.0).max(0.0), (d + 2.0 * PREROLL_S).min(dur));
@@ -836,6 +981,129 @@ fn energy_strip(ui: &mut Ui, theme: &Theme, report: &SessionReport) {
     }
 }
 
+/// Unix seconds now.
+pub(crate) fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A content-library tip (title, what happened, fix, drill) on a report card.
+fn coach_tip(ui: &mut Ui, theme: &Theme, c: &wheelsync_coach::content::RenderedTip) {
+    use wheelsync_coach::content::{Severity, content};
+    let p = theme.p;
+    let color = if c.severity == Severity::Bad {
+        p.danger
+    } else {
+        p.warning
+    };
+    let band = content().band(c.severity).map_or("", |b| b.label.as_str());
+    let axis = Axis::from_key(&c.axis).map_or("", Axis::label);
+    Frame::new()
+        .fill(p.well)
+        .corner_radius(CornerRadius::same(radius::SMALL))
+        .inner_margin(Margin::same(space::S as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(band.to_uppercase())
+                        .font(Theme::strong(10.5))
+                        .color(color),
+                );
+                ui.label(
+                    RichText::new(&c.title)
+                        .font(Theme::strong(12.5))
+                        .color(p.text),
+                );
+                ui.label(RichText::new(axis).size(11.0).color(p.text_faint));
+            });
+            ui.label(RichText::new(&c.what_happened).size(12.0).color(p.text_dim));
+            ui.label(RichText::new(&c.fix).size(12.5).color(p.text));
+            if let Some(d) = &c.drill {
+                ui.label(
+                    RichText::new(format!("Drill: {d}"))
+                        .size(12.0)
+                        .color(p.text_dim),
+                );
+            }
+        });
+}
+
+/// A drill session's per-rep results.
+fn drill_results(
+    ui: &mut Ui,
+    theme: &Theme,
+    plan: &DrillPlan,
+    res: &DrillResult,
+    report: &SessionReport,
+) {
+    let p = theme.p;
+    caption(ui, theme, &plan.kind.label().to_uppercase());
+    ui.label(
+        RichText::new(res.summary())
+            .font(Theme::strong(13.0))
+            .color(p.text),
+    );
+    ui.label(
+        RichText::new(format!(
+            "{} → {} · scored on {}",
+            plan.out_label,
+            plan.in_label,
+            plan.kind.scored_on()
+        ))
+        .size(12.0)
+        .color(p.text_faint),
+    );
+    for r in &res.reps {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                vec2(52.0, 18.0),
+                egui::Label::new(
+                    RichText::new(format!("Rep {}", r.rep + 1))
+                        .size(12.0)
+                        .color(p.text_dim),
+                ),
+            );
+            let (frac, color) = match r.score {
+                Some(s) => (s / 100.0, score_color(theme, s)),
+                None => (0.0, p.text_faint),
+            };
+            progress_bar(ui, theme, frac, vec2(140.0, 6.0), color);
+            ui.label(
+                RichText::new(
+                    r.score
+                        .map_or("no transition".into(), |s| format!("{s:.0}")),
+                )
+                .font(Theme::mono(12.0))
+                .color(color),
+            );
+            if r.offset_pct != 0.0 {
+                ui.label(
+                    RichText::new(format!("{:+.1}%", r.offset_pct))
+                        .size(11.5)
+                        .color(p.text_faint),
+                );
+            }
+            if r.passed {
+                ui.label(
+                    RichText::new("PASS")
+                        .font(Theme::strong(10.5))
+                        .color(p.success),
+                );
+            }
+            if let Some(t) = r.transition.and_then(|i| report.transitions.get(i)) {
+                ui.label(
+                    RichText::new(clock(t.start_s))
+                        .size(11.5)
+                        .color(p.text_faint),
+                );
+            }
+        });
+    }
+    ui.add_space(space::S);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,6 +1123,8 @@ mod tests {
             transition_count: 0,
             analysed_at: None,
             summary_json: Some(practice::error_json(&"no audio")),
+            kind: wheelsync_library::KIND_FREE.into(),
+            drill_json: None,
         };
         assert_eq!(failure_text(&row), "Failed: no audio");
     }

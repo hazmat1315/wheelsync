@@ -17,7 +17,10 @@ pub use import::{
     fetch_youtube_track_cancellable, fetch_youtube_track_with, new_track_from, new_track_from_meta,
 };
 pub use queue::{DownloadQueue, DownloadSlot, MAX_CONCURRENT_DOWNLOADS};
-pub use sessions::{AxisScoreRow, SessionEvent, SessionRow, SessionStatus, TransitionRow};
+pub use sessions::{
+    AxisScoreRow, KIND_FREE, KIND_GUIDED, ScoredTransition, SessionEvent, SessionFilter,
+    SessionRow, SessionStatus, TransitionRow,
+};
 pub use settings::Settings;
 pub use youtube::{
     CONCURRENT_FRAGMENTS, CancelToken, DownloadEvent, Downloaded, StreamInfo, YouTubeBackend,
