@@ -64,3 +64,54 @@ fn headless_serves_the_link_and_logs_to_stdout() {
         stdout.read_to_string(&mut log).unwrap();
     }
 }
+
+/// `--record-practice` records from the engine until Ctrl-C, then hands the session to
+/// the Mix Coach: here it is shorter than the 2-minute minimum, so it is reported and
+/// dropped (row and files). The kept/analysed path is covered in `wheelsync-coach`.
+#[cfg(unix)]
+#[test]
+fn headless_practice_recording_stops_on_ctrl_c_and_drops_short_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = wheelsync()
+        .args(["--headless", "--no-audio", "--no-link", "--record-practice"])
+        .arg("--data-dir")
+        .arg(dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut log = String::new();
+    let session_dir = loop {
+        let start = log.len();
+        assert_ne!(stdout.read_line(&mut log).unwrap(), 0, "it exited:\n{log}");
+        if let Some(d) = log[start..].strip_prefix("WHEELSYNC_COACH_RECORDING ") {
+            break std::path::PathBuf::from(d.trim());
+        }
+    };
+    assert!(
+        session_dir.starts_with(dir.path().join("sessions")),
+        "{log}"
+    );
+    // Recording: the WAV exists while it runs.
+    let wav = session_dir.join("mix.wav");
+    let t = std::time::Instant::now();
+    while !wav.is_file() && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(wav.is_file(), "{log}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    stdout.read_to_string(&mut log).unwrap();
+    assert!(child.wait().unwrap().success(), "{log}");
+    assert!(log.contains("WHEELSYNC_COACH Recording was 0:0"), "{log}");
+    assert!(log.contains("under 2 min isn't kept"), "{log}");
+    assert!(!session_dir.exists(), "short session left behind");
+    assert!(log.contains("bye"), "{log}");
+}

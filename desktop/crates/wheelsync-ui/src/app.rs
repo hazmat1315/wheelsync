@@ -1,4 +1,5 @@
 use crate::autodj_view::AutoDjView;
+use crate::coach_view::CoachView;
 use crate::icons::{self, Icon};
 use crate::library::{DownloadRow, DownloadState, Row, Sort, SortKey, sort_rows};
 use crate::settings_view::{DeviceLister, SettingsView};
@@ -131,6 +132,7 @@ enum Tab {
     Library,
     YouTube,
     AutoDj,
+    Coach,
 }
 
 /// How often the track list is read again while listed tracks are being analysed.
@@ -158,6 +160,7 @@ pub struct WheelsyncApp {
     applied_accents: Option<crate::theme::Accents>,
     settings: SettingsView,
     autodj: AutoDjView,
+    coach: CoachView,
 
     tab: Tab,
     search: String,
@@ -214,8 +217,14 @@ impl WheelsyncApp {
         let snap = deps.engine.snapshot();
         let settings = SettingsView::new(deps.settings_file.clone());
         let autodj = AutoDjView::new(deps.autodj.clone());
+        let coach = CoachView::new(
+            Some(deps.engine.clone()),
+            deps.library.clone(),
+            sessions_dir(&deps.settings_file),
+        );
         let mut app = WheelsyncApp {
             autodj,
+            coach,
             tx,
             rx,
             theme: Theme::default(),
@@ -297,6 +306,17 @@ impl WheelsyncApp {
     pub fn preview_autodj(&mut self, status: wheelsync_autodj::AutoDjStatus) {
         self.tab = Tab::AutoDj;
         self.autodj.preview(status);
+    }
+
+    /// Open the Coach tab showing fixed sessions and the first one's report.
+    #[doc(hidden)]
+    pub fn preview_coach(
+        &mut self,
+        sessions: Vec<wheelsync_library::SessionRow>,
+        report: wheelsync_coach::SessionReport,
+    ) {
+        self.tab = Tab::Coach;
+        self.coach.preview(sessions, report);
     }
 
     #[doc(hidden)]
@@ -632,6 +652,7 @@ impl WheelsyncApp {
         let snap = self.deps.engine.snapshot();
         let dragging = ctx.input(|i| i.pointer.any_down());
         self.autodj.refresh(dragging);
+        self.coach.refresh(self.settings.coach());
         self.sync_from_engine(&snap, dragging);
         self.update_meters(&snap);
         self.refresh_library(false);
@@ -726,6 +747,22 @@ impl WheelsyncApp {
                 divider(ui, &theme);
                 if self.autodj.top_bar_chip(ui, &theme) {
                     self.tab = Tab::AutoDj;
+                }
+            }
+            if let Some(t) = self.coach.elapsed_s() {
+                divider(ui, &theme);
+                let r = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("● REC {}", wheelsync_coach::report::clock(t)))
+                                .font(Theme::mono(13.0))
+                                .color(p.danger),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text("Recording a practice mix: open Coach");
+                if r.clicked() {
+                    self.tab = Tab::Coach;
                 }
             }
 
@@ -1868,6 +1905,7 @@ impl WheelsyncApp {
                     (Tab::Library, "LIBRARY"),
                     (Tab::YouTube, "YOUTUBE"),
                     (Tab::AutoDj, "AUTO-DJ"),
+                    (Tab::Coach, "COACH"),
                 ],
                 92.0,
             );
@@ -1966,6 +2004,16 @@ impl WheelsyncApp {
                         .color(p.text_faint),
                     );
                 }
+                Tab::Coach => {
+                    ui.label(
+                        RichText::new(
+                            "Record a practice mix; every transition gets a measured report \
+                             card: dead air, gain, clipping, beat drift, phrasing.",
+                        )
+                        .size(12.0)
+                        .color(p.text_faint),
+                    );
+                }
             }
         });
 
@@ -1980,6 +2028,11 @@ impl WheelsyncApp {
             Tab::AutoDj => {
                 let theme = self.theme;
                 self.autodj.panel(ui, &theme, &self.deps.library);
+            }
+            Tab::Coach => {
+                let theme = self.theme;
+                let settings = *self.settings.coach();
+                self.coach.panel(ui, &theme, &settings);
             }
         }
     }
@@ -2753,6 +2806,14 @@ fn beats_label(b: f32) -> String {
         x if (x - 0.75).abs() < 1e-3 => "3/4 b".into(),
         x => format!("{x:.0} b"),
     }
+}
+
+/// Practice sessions live next to the settings file (the data directory).
+fn sessions_dir(settings_file: &std::path::Path) -> PathBuf {
+    settings_file
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("sessions")
 }
 
 #[cfg(test)]

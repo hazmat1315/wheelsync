@@ -579,3 +579,143 @@ pub fn app(demo: &Demo, ctx: &eframe::egui::Context) -> WheelsyncApp {
     app.preview_link_status(demo.link.clone());
     app
 }
+
+/// Two practice sessions and the newest one's report card (Coach tab).
+pub fn coach_sessions() -> (
+    Vec<wheelsync_library::SessionRow>,
+    wheelsync_coach::SessionReport,
+) {
+    use wheelsync_coach::report::{AxisReport, Finding, MixedBy, TrackLabel, TransitionReport};
+    use wheelsync_coach::{Axis, SessionReport};
+    use wheelsync_library::{SessionRow, SessionStatus};
+    let row = |id, started_at, duration_s, status, overall, n| SessionRow {
+        id,
+        started_at,
+        dir: PathBuf::from(format!("/tmp/wheelsync-demo/session-{id}")),
+        duration_s,
+        sample_rate: 48_000,
+        bit_depth: 16,
+        status,
+        scoring_version: Some(wheelsync_coach::SCORING_VERSION),
+        overall_score: overall,
+        transition_count: n,
+        analysed_at: None,
+        summary_json: None,
+    };
+    let axis = |axis, score: f32, headline: &str, tip: Option<&str>| AxisReport {
+        axis,
+        score: Some(score),
+        fault: tip.is_some(),
+        headline: headline.into(),
+        findings: vec![],
+        tips: tip.into_iter().map(str::to_owned).collect(),
+        metrics: Default::default(),
+    };
+    let mut drift = axis(
+        Axis::BeatDrift,
+        54.0,
+        "Beats drifted up to 38 ms apart during the blend",
+        Some("Tempos were 1.2% apart: match the pitch faders before bringing B in."),
+    );
+    drift.findings.push(Finding {
+        at_s: 151.0,
+        text: "Worst drift: 38 ms (deck B ahead)".into(),
+    });
+    let t = |index, start_s: f64, from: &str, to: &str, axes: Vec<AxisReport>, overall| {
+        TransitionReport {
+            index,
+            start_s,
+            end_s: start_s + 24.0,
+            crossover_s: start_s + 12.0,
+            from_deck: if index % 2 == 0 { DeckId::A } else { DeckId::B },
+            to_deck: if index % 2 == 0 { DeckId::B } else { DeckId::A },
+            from_track: TrackLabel {
+                id: Some(1),
+                label: from.into(),
+            },
+            to_track: TrackLabel {
+                id: Some(2),
+                label: to.into(),
+            },
+            blend: true,
+            mixed_by: MixedBy::Human,
+            axes,
+            overall: Some(overall),
+            key_warning: None,
+            drift_point_s: None,
+            from_position_s: Some(180.0),
+            to_position_s: Some(0.0),
+        }
+    };
+    let clean = |i| {
+        vec![
+            axis(Axis::DeadAir, 100.0, "No dead air", None),
+            axis(Axis::GainMatch, 96.0, "Levels matched within 0.8 LU", None),
+            axis(Axis::Clipping, 100.0, "No limiting", None),
+            axis(Axis::BeatDrift, 92.0 - i as f32, "Beats within 6 ms", None),
+            axis(Axis::PhraseAlignment, 100.0, "In on the phrase", None),
+        ]
+    };
+    let mut second = t(
+        1,
+        140.0,
+        "Night Drive – Kiko",
+        "Glasshouse – Mera",
+        vec![
+            axis(Axis::DeadAir, 100.0, "No dead air", None),
+            axis(
+                Axis::GainMatch,
+                62.0,
+                "Incoming track 4.6 LU louder",
+                Some("Trim deck B down about 4.5 dB before the blend."),
+            ),
+            axis(Axis::Clipping, 100.0, "No limiting", None),
+            drift,
+            axis(Axis::PhraseAlignment, 100.0, "In on the phrase", None),
+        ],
+        72.0,
+    );
+    second.drift_point_s = Some(151.0);
+    second.key_warning = Some("Likely key clash: 8A into 3A".into());
+    let report = SessionReport {
+        scoring_version: wheelsync_coach::SCORING_VERSION,
+        duration_s: 412.0,
+        transitions: vec![
+            t(
+                0,
+                52.0,
+                "Tidal – Orsa",
+                "Night Drive – Kiko",
+                clean(0),
+                97.0,
+            ),
+            second,
+            t(
+                2,
+                290.0,
+                "Glasshouse – Mera",
+                "Low Sun – Arro",
+                clean(2),
+                95.0,
+            ),
+        ],
+        overall: Some(88.0),
+        energy: (0..14)
+            .map(|i| (i as f64 * 30.0, -12.0 + (i as f32 * 0.7).sin() * 2.5))
+            .collect(),
+        energy_notes: vec!["Energy dipped 3.1 LU around 4:00.".into()],
+        notes: vec![],
+    };
+    let sessions = vec![
+        row(
+            2,
+            1_766_700_000,
+            412.0,
+            SessionStatus::Analysed,
+            Some(88.0),
+            3,
+        ),
+        row(1, 1_766_600_000, 1_310.0, SessionStatus::Recorded, None, 0),
+    ];
+    (sessions, report)
+}

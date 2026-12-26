@@ -19,6 +19,11 @@ thiserror.workspace = true
 tracing.workspace = true
 crossbeam-channel.workspace = true
 symphonia.workspace = true
+# FFT for the spectral-flux onset envelope and band energies (Mix Coach). Pure Rust.
+rustfft.workspace = true
 # cpal: thin, low-latency callback API on CoreAudio/WASAPI/ALSA. We do our own mixing, so
 # rodio's higher-level source/queue model would only add latency and indirection.
 cpal = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

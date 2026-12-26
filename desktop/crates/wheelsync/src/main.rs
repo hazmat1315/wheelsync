@@ -5,6 +5,8 @@
 //! wheelsync --headless      # audio + Link server only (no window), Ctrl-C to quit
 //! wheelsync --headless --no-audio --no-mdns --port 0   # CI / test box
 //! wheelsync --headless --autodj   # headless with Auto-DJ on (or WHEELSYNC_AUTODJ=1)
+//! wheelsync --headless --record-practice   # record a practice mix until Ctrl-C, then
+//!                                          # score it (Mix Coach) and write report.md
 //! wheelsync doctor          # print version, OS and where yt-dlp/ffmpeg were found
 //! ```
 
@@ -78,6 +80,10 @@ struct Args {
     /// sets). Same as WHEELSYNC_AUTODJ=1.
     #[arg(long)]
     autodj: bool,
+    /// With --headless: record a Mix Coach practice session until Ctrl-C (or the length
+    /// limit in Settings), then analyse it and write `report.md` into the session folder.
+    #[arg(long, requires = "headless")]
+    record_practice: bool,
     /// Fixed pairing PIN (testing only — do not use on shared networks).
     #[arg(long, hide = true)]
     pin: Option<String>,
@@ -303,6 +309,33 @@ fn init_logging(has_terminal: bool, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Mix Coach practice sessions, in the data directory (the Coach tab uses the same).
+const SESSIONS_DIR: &str = "sessions";
+
+/// Stop a headless practice recording, store it and write its report.
+fn finish_practice(
+    p: wheelsync_coach::practice::Practice,
+    library: &Mutex<Library>,
+    settings: &wheelsync_library::settings::CoachSettings,
+) -> Result<()> {
+    use wheelsync_coach::practice::{self, Finished};
+    let (id, dir) = (p.id, p.recorder.dir().to_path_buf());
+    let finished = practice::finish(p, library, settings).context("practice session")?;
+    tracing::info!("{}", finished.message());
+    println!("WHEELSYNC_COACH {}", finished.message());
+    if let Finished::Analysed { report, .. } = &finished {
+        let started_at = library
+            .lock()
+            .unwrap()
+            .get_session(id)?
+            .map_or(0, |r| r.started_at);
+        let path = practice::export_markdown(&dir, started_at, report)
+            .with_context(|| format!("write the report into {}", dir.display()))?;
+        println!("WHEELSYNC_COACH_REPORT {}", path.display());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let has_terminal = console::attach();
     let result = run(has_terminal);
@@ -331,6 +364,11 @@ fn run(has_terminal: bool) -> Result<()> {
 
     let library = Library::open(&data_dir.join("library.sqlite")).context("open library")?;
     import_files(&library, &args.import);
+    match library.fail_interrupted_sessions() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("{n} interrupted practice recording(s) marked failed"),
+        Err(e) => tracing::warn!("could not check practice sessions: {e}"),
+    }
     let library = Arc::new(Mutex::new(library));
     let resolutions = tools::resolve_all(&Tool::ALL, &args.search_env(&data_dir));
     tools::log_resolutions(&resolutions);
@@ -387,7 +425,8 @@ fn run(has_terminal: bool) -> Result<()> {
         println!("WHEELSYNC_LINK ws://{}", l.local_addr());
     }
 
-    let run_headless = |reason: Option<String>| -> Result<()> {
+    // `stop_early`: also stop (without Ctrl-C) once this says so.
+    let run_headless = |reason: Option<String>, stop_early: &dyn Fn() -> bool| -> Result<()> {
         if let Some(r) = reason {
             tracing::warn!("{r}; continuing headless");
         }
@@ -403,6 +442,9 @@ fn run(has_terminal: bool) -> Result<()> {
                 tokio::select! {
                     _ = &mut ctrl_c => break,
                     _ = tick.tick() => {
+                        if stop_early() {
+                            break;
+                        }
                         if let Some(st) = &status {
                             let pin = st.status().pin_to_display;
                             if pin != last_pin {
@@ -451,7 +493,33 @@ fn run(has_terminal: bool) -> Result<()> {
             tracing::info!("Auto-DJ on (--autodj)");
             start_autodj()
         });
-        run_headless(None)?;
+        let practice = if args.record_practice {
+            let p = wheelsync_coach::practice::start(
+                engine.clone(),
+                &library,
+                &data_dir.join(SESSIONS_DIR),
+                &settings.coach,
+            )
+            .context("start practice recording")?;
+            tracing::info!(
+                "recording a practice mix into {} (Ctrl-C to stop, {} min limit)",
+                p.recorder.dir().display(),
+                settings.coach.sanitized().max_minutes
+            );
+            println!("WHEELSYNC_COACH_RECORDING {}", p.recorder.dir().display());
+            Some(p)
+        } else {
+            None
+        };
+        let limit_reached = || {
+            practice
+                .as_ref()
+                .is_some_and(|p| p.recorder.finished_by_itself())
+        };
+        run_headless(None, &limit_reached)?;
+        if let Some(p) = practice {
+            finish_practice(p, &library, &settings.coach)?;
+        }
     } else {
         let autodj = start_autodj();
         // If there is no display after all, a `--autodj` set carries on headless.
@@ -471,7 +539,7 @@ fn run(has_terminal: bool) -> Result<()> {
         };
         if let Err(e) = wheelsync_ui::run(deps) {
             match e {
-                wheelsync_ui::UiError::NoDisplay => run_headless(Some(e.to_string()))?,
+                wheelsync_ui::UiError::NoDisplay => run_headless(Some(e.to_string()), &|| false)?,
                 other => return Err(other.into()),
             }
         }
@@ -503,6 +571,10 @@ mod tests {
         let a = Args::try_parse_from(["wheelsync", "--headless"]).unwrap();
         assert!(a.autodj_at_start(Some("1")) && a.autodj_at_start(Some(" TRUE ")));
         assert!(!a.autodj_at_start(Some("0")) && !a.autodj_at_start(Some("")));
+        let a = Args::try_parse_from(["wheelsync", "--headless", "--record-practice"]).unwrap();
+        assert!(a.record_practice);
+        // Recording needs the headless loop (the window has its own Coach tab).
+        assert!(Args::try_parse_from(["wheelsync", "--record-practice"]).is_err());
         let a = Args::try_parse_from(["wheelsync", "--ffmpeg", "/x/ffmpeg", "doctor"]).unwrap();
         assert!(matches!(a.command, Some(Cmd::Doctor)));
         assert_eq!(a.ffmpeg, Some(PathBuf::from("/x/ffmpeg")));

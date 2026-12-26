@@ -7,6 +7,7 @@ members = [
     "crates/wheelsync-link",
     "crates/wheelsync-ui",
     "crates/wheelsync-autodj",
+    "crates/wheelsync-coach",
     "crates/wheelsync",
 ]
 
@@ -24,6 +25,7 @@ wheelsync-library = { path = "crates/wheelsync-library" }
 wheelsync-link = { path = "crates/wheelsync-link" }
 wheelsync-ui = { path = "crates/wheelsync-ui" }
 wheelsync-autodj = { path = "crates/wheelsync-autodj" }
+wheelsync-coach = { path = "crates/wheelsync-coach" }
 
 thiserror = "2"
 anyhow = "1"
@@ -36,6 +38,10 @@ tempfile = "3"
 # Decoding: symphonia is pure Rust (no ffmpeg/C linkage at runtime).
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "isomp4", "aac", "mp3", "flac", "ogg", "vorbis"] }
 cpal = "0.18"
+# Mix Coach: ITU-R BS.1770-4 loudness (Apache-2.0) and FFT for spectral flux / band
+# energies (MIT/Apache-2.0). Both pure Rust.
+bs1770 = "1"
+rustfft = "6"
 # Opus encoder for the headphone cue stream: safe bindings over the reference libopus, which
 # opusic-sys bundles and links statically (needs cmake and a C compiler at build time).
 opus = "0.4"

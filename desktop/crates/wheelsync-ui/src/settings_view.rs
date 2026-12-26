@@ -121,6 +121,11 @@ impl SettingsView {
         (s.deck_a_color, s.deck_b_color)
     }
 
+    /// Mix Coach settings as saved.
+    pub fn coach(&self) -> &wheelsync_library::settings::CoachSettings {
+        &self.saved.coach
+    }
+
     pub fn restart_pending(&self) -> bool {
         self.restart_pending
     }
@@ -236,6 +241,56 @@ impl SettingsView {
         );
         ui.add_space(space::M);
 
+        // Scrolls when the window is too short for every section.
+        let max_h = (ui.ctx().content_rect().height() - 260.0).max(200.0);
+        egui::ScrollArea::vertical()
+            .id_salt("settings-sections")
+            .max_height(max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.sections(ui, theme, tools, audio, lister));
+        if let Some((ok, msg)) = &self.message {
+            ui.colored_label(if *ok { p.success } else { p.danger }, msg);
+        }
+        ui.add_space(space::L);
+        let note = needs_restart(&self.saved, &self.draft_with_fields());
+        let mut save = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            if note {
+                ui.label(
+                    RichText::new(
+                        "Program and audio changes apply the next time Wheelsync starts.",
+                    )
+                    .small()
+                    .color(p.warning),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                save = ui
+                    .add(
+                        Pad::new(theme, "Save")
+                            .size(88.0, 32.0)
+                            .accent(p.text)
+                            .on(true)
+                            .solid(true),
+                    )
+                    .clicked();
+                cancel = ui.add(Pad::new(theme, "Cancel").size(88.0, 32.0)).clicked();
+            });
+        });
+        (save, cancel)
+    }
+
+    fn sections(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        tools: &[Resolution],
+        audio: &crate::AudioInfo,
+        lister: &DeviceLister,
+    ) {
+        let p = theme.p;
+        ui.spacing_mut().item_spacing.y = space::S;
         // ---- programs
         caption(ui, theme, "YOUTUBE DOWNLOADS");
         for f in &mut self.fields {
@@ -375,37 +430,61 @@ impl SettingsView {
                 }
             });
         }
-        if let Some((ok, msg)) = &self.message {
-            ui.colored_label(if *ok { p.success } else { p.danger }, msg);
-        }
-        ui.add_space(space::L);
-        let note = needs_restart(&self.saved, &self.draft_with_fields());
-        let mut save = false;
-        let mut cancel = false;
+        ui.add_space(space::M);
+
+        // ---- coach
+        caption(ui, theme, "MIX COACH");
+        self.coach_settings(ui, theme, audio);
+    }
+
+    fn coach_settings(&mut self, ui: &mut Ui, theme: &Theme, audio: &crate::AudioInfo) {
+        use wheelsync_library::settings::{COACH_MAX_MINUTES_LIMIT, COACH_MIN_MINUTES};
+        let p = theme.p;
+        let c = &mut self.draft.coach;
         ui.horizontal(|ui| {
-            if note {
-                ui.label(
-                    RichText::new(
-                        "Program and audio changes apply the next time Wheelsync starts.",
-                    )
+            ui.add_sized(vec2(64.0, 24.0), egui::Label::new("Format"));
+            crate::widgets::segmented(
+                ui,
+                theme,
+                &mut c.bit_depth,
+                &[(16, "16-bit"), (24, "24-bit")],
+                64.0,
+            );
+            ui.label(
+                RichText::new(format!("WAV at the output rate ({} Hz)", audio.sample_rate))
                     .small()
-                    .color(p.warning),
-                );
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                save = ui
-                    .add(
-                        Pad::new(theme, "Save")
-                            .size(88.0, 32.0)
-                            .accent(p.text)
-                            .on(true)
-                            .solid(true),
-                    )
-                    .clicked();
-                cancel = ui.add(Pad::new(theme, "Cancel").size(88.0, 32.0)).clicked();
-            });
+                    .color(p.text_faint),
+            );
         });
-        (save, cancel)
+        ui.horizontal(|ui| {
+            ui.add_sized(vec2(64.0, 24.0), egui::Label::new("Limit"));
+            ui.add(
+                egui::Slider::new(
+                    &mut c.max_minutes,
+                    COACH_MIN_MINUTES..=COACH_MAX_MINUTES_LIMIT,
+                )
+                .suffix(" min"),
+            );
+            ui.checkbox(&mut c.auto_analyse, "Analyse when recording stops");
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(vec2(64.0, 24.0), egui::Label::new("Weights"));
+            for (w, axis) in c.weights.iter_mut().zip(wheelsync_coach::Axis::ALL) {
+                ui.add(egui::DragValue::new(w).range(0..=10))
+                    .on_hover_text(format!(
+                        "{}: weight in a transition's overall score (0 leaves it out)",
+                        axis.label()
+                    ));
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Weights, in order: dead air, gain match, clipping, beat drift, phrase alignment. \
+                 They change overall scores the next time a session is analysed.",
+            )
+            .small()
+            .color(p.text_faint),
+        );
     }
 
     fn draft_with_fields(&self) -> Settings {

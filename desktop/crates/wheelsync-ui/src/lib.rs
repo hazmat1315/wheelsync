@@ -12,6 +12,7 @@
 
 mod app;
 mod autodj_view;
+mod coach_view;
 #[cfg(any(test, feature = "demo"))]
 #[doc(hidden)]
 pub mod demo;
@@ -128,11 +129,15 @@ mod headless_tests {
             for [w, h] in [crate::MIN_WINDOW, crate::DEFAULT_WINDOW] {
                 let mut off = Offscreen::new(w, h, 1.0);
                 let mut app = demo::app(&d, &off.ctx);
-                for step in 0..6 {
+                for step in 0..7 {
                     match step {
                         3 => app.preview_settings(),
                         4 => app.preview_youtube("x", demo::youtube_results("x")),
                         5 => app.preview_autodj(demo::autodj_status()),
+                        6 => {
+                            let (rows, report) = demo::coach_sessions();
+                            app.preview_coach(rows, report);
+                        }
                         _ => {}
                     }
                     off.frame(vec![], |ui| app.show(ui));
@@ -174,6 +179,31 @@ mod headless_tests {
                     status.queue.clear();
                 }
                 app.preview_autodj(status);
+                for _ in 0..4 {
+                    off.frame(vec![], |ui| app.show(ui));
+                }
+                let out = off.frame(vec![], |ui| app.show(ui));
+                let img = off.rasterize(out, Palette::DARK.bg);
+                assert_eq!((img.width, img.height), (w as usize, h as usize));
+            }
+        }
+    }
+
+    /// The Coach tab (session list + report card with score bars, tips, a key warning
+    /// and playback buttons) lays out at both window sizes, and with no sessions.
+    #[test]
+    fn renders_the_coach_panel_offscreen() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = demo::build(Scene::Performing, dir.path().join("tools.conf"));
+        for [w, h] in [crate::MIN_WINDOW, crate::DEFAULT_WINDOW] {
+            for empty in [false, true] {
+                let mut off = Offscreen::new(w, h, 1.0);
+                let mut app = demo::app(&d, &off.ctx);
+                let (mut rows, report) = demo::coach_sessions();
+                if empty {
+                    rows.clear();
+                }
+                app.preview_coach(rows, report);
                 for _ in 0..4 {
                     off.frame(vec![], |ui| app.show(ui));
                 }

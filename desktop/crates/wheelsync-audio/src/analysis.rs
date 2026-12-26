@@ -1,5 +1,12 @@
 //! Offline track analysis: tempo + beat phase, and waveform summaries.
 //! Key detection lives in [`crate::key`].
+//!
+//! Analysis windows: a whole-track tempo estimate looks at the first
+//! [`MAX_ANALYSIS_SECONDS`] (a constant grid is assumed, so more audio costs time without
+//! changing the answer). Anything longer — an hour-long practice recording — is analysed
+//! **per region** ([`estimate_beats_in`], [`estimate_beats_chunked`], [`spectral_flux`],
+//! [`band_energy_db`]): each call only touches the frames of its region, so the cap
+//! bounds the cost of one window, never where in the buffer it may be.
 
 use crate::decode::AudioBuffer;
 use wheelsync_core::WaveBin;
@@ -15,16 +22,25 @@ pub struct BeatInfo {
 const HOP: usize = 256;
 const MIN_BPM: f64 = 60.0;
 const MAX_BPM: f64 = 200.0;
-const MAX_ANALYSIS_SECONDS: f64 = 240.0;
+/// Longest window one tempo estimate looks at, seconds.
+pub const MAX_ANALYSIS_SECONDS: f64 = 240.0;
 
-/// Onset-strength envelope: half-wave-rectified difference of log energy per hop.
-fn onset_envelope(buf: &AudioBuffer) -> Vec<f32> {
-    let max_frames = (MAX_ANALYSIS_SECONDS * buf.sample_rate as f64) as usize;
-    let frames = buf.frames().min(max_frames);
-    let hops = frames / HOP;
+/// Frames `[start, end)` of `buf` for a region in seconds (clamped to the buffer).
+fn frame_range(buf: &AudioBuffer, start_s: f64, end_s: f64) -> (usize, usize) {
+    let sr = buf.sample_rate as f64;
+    let clamp = |t: f64| ((t.max(0.0) * sr) as usize).min(buf.frames());
+    let (a, b) = (clamp(start_s), clamp(end_s));
+    (a, b.max(a))
+}
+
+/// Onset-strength envelope of frames `[start, end)`: half-wave-rectified difference of
+/// log energy per hop. Hop `i` starts at frame `start + i·HOP`.
+fn onset_envelope(buf: &AudioBuffer, start: usize, end: usize) -> Vec<f32> {
+    let hops = end.saturating_sub(start) / HOP;
     let mut energy = Vec::with_capacity(hops);
     for h in 0..hops {
-        let s = &buf.samples[h * HOP * 2..(h + 1) * HOP * 2];
+        let at = (start + h * HOP) * 2;
+        let s = &buf.samples[at..at + HOP * 2];
         let e: f32 = s
             .as_chunks::<2>()
             .0
@@ -84,8 +100,53 @@ fn comb_score(o: &[f32], period: f64) -> (f32, f64) {
 /// log-normal tempo prior centred on 125 BPM (reduces half/double-time errors), then
 /// refined to ±0.02 BPM with a long comb filter which also yields the beat phase.
 pub fn estimate_beats(buf: &AudioBuffer) -> Option<BeatInfo> {
-    let mut o = onset_envelope(buf);
-    let hop_s = HOP as f64 / buf.sample_rate as f64;
+    estimate_beats_in(buf, 0.0, MAX_ANALYSIS_SECONDS)
+}
+
+/// [`estimate_beats`] over the region `[start_s, end_s)` of `buf` (at most
+/// [`MAX_ANALYSIS_SECONDS`] of it, from `start_s`), anywhere in a buffer of any length.
+/// `beat_offset_s` is in buffer time (a grid line at or after `start_s`).
+pub fn estimate_beats_in(buf: &AudioBuffer, start_s: f64, end_s: f64) -> Option<BeatInfo> {
+    let end_s = end_s.min(start_s + MAX_ANALYSIS_SECONDS);
+    let (start, end) = frame_range(buf, start_s, end_s);
+    let b = estimate_from_envelope(onset_envelope(buf, start, end), buf.sample_rate)?;
+    Some(BeatInfo {
+        beat_offset_s: b.beat_offset_s + start as f64 / buf.sample_rate as f64,
+        ..b
+    })
+}
+
+/// Per-region beat grids over a long stretch: `[start_s, end_s)` cut into windows of
+/// `chunk_s` (≤ [`MAX_ANALYSIS_SECONDS`]; a short remainder joins the last window), each
+/// estimated on its own. Returns
+/// `(window start s, grid)` for the windows that have a tempo. This is how tempo is
+/// followed through a recording far longer than one analysis window.
+pub fn estimate_beats_chunked(
+    buf: &AudioBuffer,
+    start_s: f64,
+    end_s: f64,
+    chunk_s: f64,
+) -> Vec<(f64, BeatInfo)> {
+    let chunk = chunk_s.clamp(5.0, MAX_ANALYSIS_SECONDS);
+    let end_s = end_s.min(buf.duration_s());
+    let mut out = Vec::new();
+    let mut t = start_s.max(0.0);
+    while t + 2.0 < end_s {
+        let to = if end_s - t < 1.5 * chunk {
+            end_s
+        } else {
+            t + chunk
+        };
+        if let Some(b) = estimate_beats_in(buf, t, to) {
+            out.push((t, b));
+        }
+        t = to;
+    }
+    out
+}
+
+fn estimate_from_envelope(mut o: Vec<f32>, sample_rate: u32) -> Option<BeatInfo> {
+    let hop_s = HOP as f64 / sample_rate as f64;
     let min_lag = (60.0 / (MAX_BPM * hop_s)).floor() as usize;
     let max_lag = (60.0 / (MIN_BPM * hop_s)).ceil() as usize;
     if o.len() < max_lag * 4 {
@@ -143,6 +204,146 @@ pub fn estimate_beats(buf: &AudioBuffer) -> Option<BeatInfo> {
         bpm: (bpm * 100.0).round() as f32 / 100.0,
         beat_offset_s: phase_hops * hop_s,
     })
+}
+
+/// FFT size of [`spectral_flux`] and [`band_energy_db`] (≈ 21 ms at 48 kHz).
+pub const FLUX_FFT: usize = 1024;
+/// Hop of [`spectral_flux`], frames.
+pub const FLUX_HOP: usize = 256;
+/// Log compression of magnitudes before differencing (`ln(1 + γ|X|)`).
+const FLUX_GAMMA: f32 = 100.0;
+
+/// An onset-strength envelope over a region of a buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnsetEnvelope {
+    /// Buffer time of value 0, seconds (the centre of its analysis window).
+    pub start_s: f64,
+    pub hop_s: f64,
+    pub values: Vec<f32>,
+}
+
+impl OnsetEnvelope {
+    /// Envelope value at buffer time `t_s` (linear interpolation; 0 outside).
+    pub fn at(&self, t_s: f64) -> f32 {
+        let pos = (t_s - self.start_s) / self.hop_s;
+        if pos < 0.0 {
+            return 0.0;
+        }
+        sample_at(&self.values, pos)
+    }
+
+    /// Largest value within ±`radius_s` of `t_s`.
+    pub fn max_near(&self, t_s: f64, radius_s: f64) -> f32 {
+        let a = ((t_s - radius_s - self.start_s) / self.hop_s)
+            .floor()
+            .max(0.0) as usize;
+        let b = ((t_s + radius_s - self.start_s) / self.hop_s)
+            .ceil()
+            .max(0.0) as usize;
+        self.values
+            .get(a..=b.min(self.values.len().saturating_sub(1)))
+            .map_or(0.0, |s| s.iter().copied().fold(0.0, f32::max))
+    }
+
+    pub fn mean(&self) -> f32 {
+        self.values.iter().sum::<f32>() / self.values.len().max(1) as f32
+    }
+}
+
+fn hann(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos())
+        .collect()
+}
+
+/// Magnitude spectra of mono frames of a region, one per hop, each handed to `f` with
+/// the buffer time of the frame centre. Only the region's frames are read.
+fn spectra(
+    buf: &AudioBuffer,
+    start_s: f64,
+    end_s: f64,
+    hop: usize,
+    mut f: impl FnMut(f64, &[f32]),
+) {
+    use rustfft::{FftPlanner, num_complex::Complex};
+    let (start, end) = frame_range(buf, start_s, end_s);
+    if end < start + FLUX_FFT {
+        return;
+    }
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(FLUX_FFT);
+    let window = hann(FLUX_FFT);
+    let mut x = vec![Complex::new(0.0f32, 0.0); FLUX_FFT];
+    let mut scratch = vec![Complex::new(0.0f32, 0.0); fft.get_inplace_scratch_len()];
+    let mut mag = vec![0.0f32; FLUX_FFT / 2 + 1];
+    let sr = buf.sample_rate as f64;
+    let mut at = start;
+    while at + FLUX_FFT <= end {
+        for (i, c) in x.iter_mut().enumerate() {
+            let fr = (at + i) * 2;
+            *c = Complex::new(
+                0.5 * (buf.samples[fr] + buf.samples[fr + 1]) * window[i],
+                0.0,
+            );
+        }
+        fft.process_with_scratch(&mut x, &mut scratch);
+        for (m, c) in mag.iter_mut().zip(&x) {
+            *m = c.norm();
+        }
+        f((at + FLUX_FFT / 2) as f64 / sr, &mag);
+        at += hop;
+    }
+}
+
+/// Spectral-flux onset envelope of a region (the onset-strength feature of Ellis 2007 /
+/// librosa `onset_strength`): per hop, the mean over frequency bins of the half-wave
+/// rectified increase of log-compressed magnitude since the previous hop. Peaks sit on
+/// note and drum onsets; unlike the energy envelope used for the track tempo it also sees
+/// onsets that don't raise the overall level (a hi-hat over a held bass). Works on any
+/// region of any buffer; cost is linear in the region length.
+pub fn spectral_flux(buf: &AudioBuffer, start_s: f64, end_s: f64) -> OnsetEnvelope {
+    let mut values = Vec::new();
+    let mut first = None;
+    let mut prev: Vec<f32> = Vec::new();
+    spectra(buf, start_s, end_s, FLUX_HOP, |t, mag| {
+        let logm: Vec<f32> = mag.iter().map(|m| (1.0 + FLUX_GAMMA * m).ln()).collect();
+        if prev.is_empty() {
+            first = Some(t);
+            values.push(0.0);
+        } else {
+            let rise: f32 = logm.iter().zip(&prev).map(|(a, b)| (a - b).max(0.0)).sum();
+            values.push(rise / logm.len() as f32);
+        }
+        prev = logm;
+    });
+    OnsetEnvelope {
+        start_s: first.unwrap_or(start_s),
+        hop_s: FLUX_HOP as f64 / buf.sample_rate.max(1) as f64,
+        values,
+    }
+}
+
+/// Mean power between `lo_hz` and `hi_hz` over a region, in dB relative to a full-scale
+/// sine's total power (so a 0 dBFS sine inside the band reads ≈ 0 dB). `-120` for silence
+/// or a region shorter than one FFT. Used for band-level checks such as two bass lines
+/// playing at once ("sub-bass collision"), not for fine EQ advice.
+pub fn band_energy_db(buf: &AudioBuffer, start_s: f64, end_s: f64, lo_hz: f64, hi_hz: f64) -> f32 {
+    let bin_hz = buf.sample_rate as f64 / FLUX_FFT as f64;
+    let lo = (lo_hz / bin_hz).ceil().max(1.0) as usize;
+    let hi = ((hi_hz / bin_hz).floor() as usize).min(FLUX_FFT / 2);
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    spectra(buf, start_s, end_s, FLUX_FFT / 2, |_, mag| {
+        sum += mag[lo..=hi.max(lo)]
+            .iter()
+            .map(|m| (*m as f64).powi(2))
+            .sum::<f64>();
+        n += 1;
+    });
+    if n == 0 || sum <= 0.0 {
+        return -120.0;
+    }
+    // A full-scale sine with a Hann window: peak bin |X| ≈ N/4, ~1.5 bins of energy.
+    let reference = (FLUX_FFT as f64 / 4.0).powi(2) * 1.5;
+    (10.0 * (sum / n as f64 / reference).log10()).max(-120.0) as f32
 }
 
 /// RMS window of the onset scan behind [`start_position`], seconds.
@@ -357,6 +558,67 @@ pub(crate) mod tests {
                 b.bpm
             );
         }
+    }
+
+    #[test]
+    fn regions_past_the_old_240_s_cap_are_analysed() {
+        // 250 s at 120 BPM, then 30 s at 128 BPM: the second tempo lives entirely past
+        // MAX_ANALYSIS_SECONDS from the start of the buffer.
+        let sr = 16_000;
+        let mut buf = click_track(120.0, 0.1, 250.0, sr);
+        let tail = click_track(128.0, 0.2, 30.0, sr);
+        buf.samples.extend_from_slice(&tail.samples);
+        let whole = estimate_beats(&buf).unwrap();
+        assert!((whole.bpm - 120.0).abs() < 0.15, "{}", whole.bpm);
+        let late = estimate_beats_in(&buf, 250.0, 280.0).unwrap();
+        assert!((late.bpm - 128.0).abs() < 0.15, "{}", late.bpm);
+        // Offset is in buffer time: a grid line on the late kicks (250.2 + k·60/128).
+        assert!(late.beat_offset_s >= 250.0);
+        // 16 kHz → 16 ms hops: phase is resolved to about a hop and a half.
+        assert!(
+            phase_error(late.beat_offset_s, 250.2, 128.0) < 0.025,
+            "{}",
+            late.beat_offset_s
+        );
+        let chunks = estimate_beats_chunked(&buf, 200.0, 280.0, 25.0);
+        let bpms: Vec<f32> = chunks.iter().map(|(_, b)| b.bpm).collect();
+        // 200–225, 225–250, then 250–280 (the 5 s remainder joins the last window).
+        assert_eq!(chunks.len(), 3, "{bpms:?}");
+        assert_eq!(chunks[2].0, 250.0);
+        assert!(
+            (bpms[0] - 120.0).abs() < 0.2 && (bpms[2] - 128.0).abs() < 0.2,
+            "{bpms:?}"
+        );
+    }
+
+    #[test]
+    fn spectral_flux_peaks_on_onsets_and_band_energy_finds_bass() {
+        let sr = 44_100;
+        let buf = click_track(120.0, 0.5, 10.0, sr);
+        let env = spectral_flux(&buf, 2.0, 8.0);
+        assert!((env.hop_s - 256.0 / 44_100.0).abs() < 1e-12);
+        // On-beat (every 0.5 s from 0.5) vs half a beat later.
+        let on: f32 = (5..15).map(|k| env.max_near(0.5 * k as f64, 0.02)).sum();
+        let off: f32 = (5..15)
+            .map(|k| env.max_near(0.5 * k as f64 + 0.25, 0.02))
+            .sum();
+        assert!(on > 10.0 * off.max(1e-6), "on {on} off {off}");
+        assert!(env.start_s >= 2.0 && env.start_s < 2.02);
+        // A 60 Hz tone is in the sub band, not above 1 kHz.
+        let tone = AudioBuffer {
+            sample_rate: sr,
+            samples: (0..sr * 2)
+                .flat_map(|i| {
+                    let v = 0.5 * (2.0 * std::f32::consts::PI * 60.0 * i as f32 / sr as f32).sin();
+                    [v, v]
+                })
+                .collect(),
+        };
+        let sub = band_energy_db(&tone, 0.0, 2.0, 20.0, 120.0);
+        let high = band_energy_db(&tone, 0.0, 2.0, 1000.0, 8000.0);
+        assert!((sub - (-6.0)).abs() < 1.5, "sub {sub}");
+        assert!(high < sub - 50.0, "high {high}");
+        assert_eq!(band_energy_db(&tone, 0.0, 0.001, 20.0, 120.0), -120.0);
     }
 
     #[test]

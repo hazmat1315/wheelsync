@@ -13,6 +13,7 @@ wheelsync-audio.workspace = true
 wheelsync-library.workspace = true
 wheelsync-link.workspace = true
 wheelsync-autodj.workspace = true
+wheelsync-coach.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 # eframe/egui: immediate-mode, cross-platform (macOS/Windows/Linux) with a small
