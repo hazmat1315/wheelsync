@@ -1,0 +1,110 @@
+# Tips for the beat_drift axis. Schema: see ../README.md.
+# Template vars available for this axis:
+#   {at}        transition-relative timestamp where drift peaked, mm:ss
+#   {drift_ms}  peak accumulated grid deviation in ms, whole number
+#   {deck}      the deck that drifted, as display text ("incoming track" or
+#               "outgoing track"); attribution comes from engine deck state
+
+schema_version = 1
+axis = "beat_drift"
+
+[[tip]]
+id = "beat_drift.none.locked"
+severity = "none"
+context = "general"
+title = "Beats locked together the whole way"
+what_happened = "Both tracks' kicks stayed within a few milliseconds of each other for the entire blend. To a listener that sounds like one steady beat."
+fix = "Nothing to fix. Your tempo match was close enough that neither track wandered."
+
+[[tip]]
+id = "beat_drift.none.small_correction"
+severity = "none"
+context = "corrected"
+title = "Small slip, caught and corrected"
+what_happened = "The beats drifted slightly partway through, then came back into line. You heard it and fixed it before it became audible to anyone else."
+fix = "That is exactly the skill. Next time, try a small pitch fader adjustment after the nudge so the drift does not come back."
+
+[[tip]]
+id = "beat_drift.mild.at_start"
+severity = "mild"
+context = "start"
+title = "Slightly off when the track dropped in"
+what_happened = "The {deck} was about {drift_ms} ms out right at the start of the blend, then settled. The kicks would have flammed for the first few bars."
+fix = "Start the incoming track exactly on a beat, then check it in your headphones for a bar or two before you bring its fader up. Nudge it into place while it is still only in your cue."
+drill = "Practise starting the incoming track on the beat with the play button alone, ten times in a row, listening in your headphones for whether the kicks land together."
+vars = ["deck", "drift_ms"]
+
+[[tip]]
+id = "beat_drift.mild.at_end"
+severity = "mild"
+context = "end"
+title = "Beats started slipping near the end"
+what_happened = "The blend started tight, but by {at} the {deck} had drifted about {drift_ms} ms. That gradual slide usually means the tempos were very close but not identical."
+fix = "When you hear the kicks start to separate, nudge the jog to bring them back, then move the pitch fader a tiny amount in the same direction so the drift does not return."
+vars = ["at", "deck", "drift_ms"]
+
+[[tip]]
+id = "beat_drift.mild.gradual"
+severity = "mild"
+context = "steady_growth"
+title = "A slow, steady drift apart"
+what_happened = "The gap between the two kicks grew steadily through the blend and reached about {drift_ms} ms. Steady growth means the tempos did not quite match, rather than one bad nudge."
+fix = "Nudging fixes phase, the pitch fader fixes tempo. If you keep having to nudge the same way, the {deck} needs a small pitch adjustment in that direction."
+drill = "Tempo matching drill: turn sync off, cover the BPM display, and match the incoming track by ear using only the pitch fader. Check how long it stays locked without touching the jog."
+vars = ["drift_ms", "deck"]
+
+[[tip]]
+id = "beat_drift.mild.over_correcting"
+severity = "mild"
+context = "oscillating"
+title = "Nudging back and forth too much"
+what_happened = "The beats swung ahead and then behind several times during the blend, peaking around {drift_ms} ms. Each correction overshot a little."
+fix = "Use smaller, shorter nudges and wait a bar to hear the result before nudging again. If you need to keep nudging, the tempo is not matched yet, so adjust the pitch fader instead."
+vars = ["drift_ms"]
+
+[[tip]]
+id = "beat_drift.bad.train_wreck"
+severity = "bad"
+context = "general"
+title = "Kicks clearly galloping during the blend"
+what_happened = "Around {at} the {deck} was about {drift_ms} ms out. At that distance the two kicks sound like a gallop, and anyone on the floor will hear it."
+fix = "Do not leave a blend running when it gallops. Either pull the incoming fader back down while you fix it in your headphones, or finish the transition quickly so only one track is playing."
+drill = "Beatmatching by ear: with sync off, match one track to another using only the pitch fader and jog, listening in your headphones with one ear on the room. Hold the match for 32 bars without the coach flagging drift."
+vars = ["at", "deck", "drift_ms"]
+
+[[tip]]
+id = "beat_drift.bad.wrong_tempo"
+severity = "bad"
+context = "steady_growth"
+title = "The two tempos were not matched"
+what_happened = "The drift grew steadily to about {drift_ms} ms by the end of the blend. That pattern means the {deck} was playing at a noticeably different tempo, not just out of phase."
+fix = "Match tempo first with the pitch fader, then line up the beats with the jog. In your headphones, if the incoming kicks keep running ahead, slow that deck down. If they keep falling behind, speed it up."
+drill = "Tempo ladder: pick two tracks a few BPM apart and match them by ear. Each time it holds for 16 bars, move to a pair with a slightly bigger gap."
+vars = ["drift_ms", "deck"]
+
+[[tip]]
+id = "beat_drift.bad.started_out"
+severity = "bad"
+context = "start"
+title = "The new track came in off beat"
+what_happened = "The {deck} entered about {drift_ms} ms away from the beat and never fully lined up. The blend started with the kicks clashing."
+fix = "Before you bring the fader up, check the incoming track in your headphones against the playing one. Only open the fader once the kicks sound like a single kick."
+vars = ["deck", "drift_ms"]
+
+[[tip]]
+id = "beat_drift.bad.fell_apart_late"
+severity = "bad"
+context = "end"
+title = "The blend fell apart near the end"
+what_happened = "The beats were together early on, but by {at} the {deck} had slipped about {drift_ms} ms. Long blends punish a small tempo mismatch."
+fix = "Keep one ear on the blend the whole way through, not just at the start. If you hear the kicks separate, correct it straight away, or shorten the blend so it finishes before drift builds up."
+vars = ["at", "deck", "drift_ms"]
+
+[[tip]]
+id = "beat_drift.mild.uncertain_material"
+severity = "mild"
+context = "low_confidence"
+title = "Possible drift on a tricky track"
+what_happened = "The coach measured about {drift_ms} ms of drift, but one of these tracks has a wandering tempo or live drums, so the measurement is less certain than usual."
+fix = "Listen back to the blend and trust your ears. If the kicks sounded together to you, this flag is probably the track, not your mixing."
+vars = ["drift_ms"]

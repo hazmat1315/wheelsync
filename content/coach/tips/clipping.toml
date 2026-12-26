@@ -1,0 +1,100 @@
+# Tips for the clipping axis. Schema: see ../README.md.
+# Template vars available for this axis:
+#   {at}          transition-relative timestamp of the worst clipping, mm:ss
+#   {limiter_s}   seconds the master limiter was engaged in this transition
+#   {peak_dbtp}   highest true peak in dBTP, one decimal
+
+schema_version = 1
+axis = "clipping"
+
+[[tip]]
+id = "clipping.none.clean"
+severity = "none"
+context = "general"
+title = "Clean signal with headroom to spare"
+what_happened = "Nothing hit full scale and the master limiter never had to step in. Your mix kept its headroom through the whole transition."
+fix = "Keep your trims where they are. Clean headroom is what lets a club system sound loud without sounding harsh."
+
+[[tip]]
+id = "clipping.none.close_call"
+severity = "none"
+context = "near_limit"
+title = "Clean, but close to the ceiling"
+what_happened = "Nothing clipped, but the true peak reached {peak_dbtp} dBTP. You are close to the point where the limiter would start working."
+fix = "No action needed. If you plan to boost EQ or add effects later in the set, give yourself a little more room by easing the trims down slightly."
+vars = ["peak_dbtp"]
+
+[[tip]]
+id = "clipping.mild.limiter_brief"
+severity = "mild"
+context = "limiter"
+title = "The safety limiter stepped in briefly"
+what_happened = "The master limiter was active for about {limiter_s} seconds. It stopped the signal from clipping, but it was doing gain staging that your trims should be doing."
+fix = "Bring the channel trims down until the channel meters stay out of the red. The limiter is a safety net, not a volume control."
+vars = ["limiter_s"]
+
+[[tip]]
+id = "clipping.mild.blend_peak"
+severity = "mild"
+context = "during_blend"
+title = "Peaks pushed up during the blend"
+what_happened = "The signal got close to clipping only while both tracks were playing. Two tracks at full level add together, so the middle of a blend is where headroom runs out first."
+fix = "Lower one fader slightly during the overlap, or cut the low EQ on the incoming track until the bass swap. Bass carries most of the energy, so it is usually what tips you over."
+vars = []
+
+[[tip]]
+id = "clipping.mild.eq_boost"
+severity = "mild"
+context = "eq_boost"
+title = "EQ boost pushed the level up"
+what_happened = "The peak rose after an EQ knob was turned up past its centre position. Boosting a band adds level, and it can push a track that was fine into the limiter."
+fix = "Cut the bands you do not want instead of boosting the ones you do. If a boost sounds right, lower the trim a little to make room for it."
+drill = "Mix three transitions using EQ cuts only. Leave every knob at centre or below and listen for whether you actually miss the boosts."
+vars = []
+
+[[tip]]
+id = "clipping.mild.hot_track"
+severity = "mild"
+context = "single_track"
+title = "One track is running hot"
+what_happened = "This track pushed the master close to clipping on its own, even before the blend. It is probably mastered louder than the others in your set."
+fix = "Set this track's trim lower than the others. Match it by its meter, not by where the trim knob sits."
+vars = []
+
+[[tip]]
+id = "clipping.bad.sustained_limiter"
+severity = "bad"
+context = "limiter"
+title = "The limiter worked hard all transition"
+what_happened = "The master limiter was squashing the signal for about {limiter_s} seconds. That flattens your kicks and makes the mix sound crushed, even though it does not crackle."
+fix = "Turn all channel trims down together until the limiter stays idle, then rematch levels between tracks. Your recording will sound punchier, not quieter, once the limiter stops working."
+drill = "Before your next session, play your loudest track alone and set its trim so its meter stays out of the red. Use that as the reference for every other track."
+vars = ["limiter_s"]
+
+[[tip]]
+id = "clipping.bad.hard_clip"
+severity = "bad"
+context = "full_scale"
+title = "Audible clipping in the mix"
+what_happened = "Around {at} the signal hit full scale for several samples in a row. That produces the harsh crackle of digital clipping, and on a club rig it can damage speakers."
+fix = "Bring the channel trims down until no meter touches the red, and keep EQ boosts small. Fix it at the channel, not by turning the master down."
+vars = ["at"]
+
+[[tip]]
+id = "clipping.bad.blend_overload"
+severity = "bad"
+context = "during_blend"
+title = "Both tracks overloaded the master together"
+what_happened = "Each track was fine alone, but when both played at full level the master clipped. Stacking two full basslines is the most common cause."
+fix = "Use a bass swap: keep the incoming track's low EQ cut during the blend, then swap the bass over in one move on a phrase line. Pull one fader down slightly while both tracks are full."
+drill = "Bass swap drill: practise the same transition five times, swapping the low EQ on the first beat of a new phrase each time."
+vars = []
+
+[[tip]]
+id = "clipping.bad.peaks_over"
+severity = "bad"
+context = "true_peak"
+title = "True peaks went over the ceiling"
+what_happened = "The true peak reached {peak_dbtp} dBTP, above the point where digital audio can represent the signal cleanly. Many playback systems will distort on peaks like this."
+fix = "Lower your channel trims until the peaks stay below about -1 dBTP, and keep the master below the red."
+vars = ["peak_dbtp"]

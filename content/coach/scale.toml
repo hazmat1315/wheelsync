@@ -1,0 +1,128 @@
+# Mix Coach score scales.
+#
+# Two scales live here:
+#   1. [[severity]]  per-axis severity bands. An axis score (0 to 100) maps to
+#      exactly one band, and the band picks which tips are eligible.
+#   2. [[set_band]]  copy for the overall 0 to 100 set score shown at the top
+#      of a session report.
+#
+# Score ranges are inclusive on both ends and must tile 0..=100 with no gaps.
+# See README.md for the full schema.
+
+schema_version = 1
+scoring_version = 1   # mirrors SCORING_VERSION in wheelsync-coach
+
+# ---------------------------------------------------------------------------
+# Per-axis severity bands (shared by all five scored axes)
+# ---------------------------------------------------------------------------
+
+[[severity]]
+id = "none"
+label = "Clean"
+min_score = 85
+max_score = 100
+summary = "Nothing here worth fixing. Keep doing what you did."
+
+[[severity]]
+id = "mild"
+label = "Worth a look"
+min_score = 60
+max_score = 84
+summary = "Most listeners would not notice, but you will once you hear it. A small habit change fixes it."
+
+[[severity]]
+id = "bad"
+label = "Fix this first"
+min_score = 0
+max_score = 59
+summary = "This is audible on the dance floor. It is the most useful thing to practise next."
+
+# ---------------------------------------------------------------------------
+# Suggested metric hints per axis.
+#
+# These are starting calibration points for the scoring code so the copy and
+# the numbers agree. The engineer owns final calibration; the score bands above
+# are the contract the tip library is written against. If calibration moves,
+# keep the wording in tips/*.toml honest (for example, gain_match "bad" tips
+# say the step was obvious; do not map a 1 LU step to "bad").
+# ---------------------------------------------------------------------------
+
+[metric_hints.dead_air]
+unit = "seconds below local loudness baseline"
+none = "no dropout longer than about 1 s"
+mild = "one dropout of roughly 1 to 2 s"
+bad = "a dropout over about 2 s, or several dropouts in one transition"
+
+[metric_hints.gain_match]
+unit = "LU step across the crossover (gated BS.1770 loudness per section)"
+none = "step under about 1.5 LU, and set loudness inside the practice target"
+mild = "step of about 1.5 to 3 LU, or set loudness a little outside the target"
+bad = "step over about 3 LU (the spec's fault threshold)"
+practice_target_lufs = [-14.0, -10.0]
+
+[metric_hints.clipping]
+unit = "clipped sample runs, true-peak overshoot, master limiter engagement time"
+none = "no full-scale runs, true peak at or below about -1 dBTP, limiter idle"
+mild = "limiter engaged briefly or a small true-peak overshoot, no sustained full-scale runs"
+bad = "consecutive full-scale samples, or the limiter working for more than a few seconds"
+
+[metric_hints.beat_drift]
+unit = "accumulated grid deviation in ms over the overlap, attributed per deck"
+none = "under about 10 ms, kicks sound like one kick"
+mild = "about 10 to 30 ms, a soft flam on the kicks"
+bad = "over about 30 ms, an audible gallop or train-wreck"
+
+[metric_hints.phrase_alignment]
+unit = "bar-grid offsets (beats) and overlap length (bars)"
+none = "incoming starts on a phrase line, overlap is a multiple of 8 bars, outgoing ends on a phrase line"
+mild = "on the bar grid but off the phrase grid, or an overlap that ends mid-phrase by a few bars"
+bad = "incoming not on the bar grid (lands on beat 2, 3 or 4), or the outgoing cut mid-phrase"
+
+# key_clash is a passive pre-transition warning, not a scored axis.
+# Severity comes from Camelot distance between the two loaded tracks.
+[metric_hints.key_clash]
+unit = "Camelot wheel distance between the outgoing and incoming keys"
+none = "same key, one step either way on the wheel, or same number with the other letter (relative major/minor)"
+mild = "two steps on the wheel (often workable with a short or percussive blend)"
+bad = "three or more steps apart"
+not_scored = true
+
+# ---------------------------------------------------------------------------
+# Overall set score bands (0 to 100), shown at the top of a session report.
+# `headline` is the short label, `body` is the one-paragraph explanation.
+# ---------------------------------------------------------------------------
+
+[[set_band]]
+id = "rough"
+min_score = 0
+max_score = 39
+headline = "Rough. Pick one thing to work on."
+body = "Several transitions had problems a crowd would hear, and that is completely normal for early practice mixes. Trying to fix everything at once usually fixes nothing, so look at the axis with the lowest score below and make it your only goal for the next session. Shorter practice mixes of three or four transitions are fine while you build the habit."
+
+[[set_band]]
+id = "developing"
+min_score = 40
+max_score = 59
+headline = "Developing. The basics are forming."
+body = "Some of your transitions worked and some fell apart, which tells you the skill is there but not yet reliable. Look for the pattern: if the same axis keeps dropping, that is your practice target. Record another mix focused on that one thing and compare the two reports side by side."
+
+[[set_band]]
+id = "solid"
+min_score = 60
+max_score = 74
+headline = "Solid. Most blends held together."
+body = "Most of your transitions were clean enough that a dance floor would keep moving. The remaining faults are probably habits that show up under pressure, like nudging late or bringing the incoming track in a bar early. Pick the weakest transition in this set, replay it, and practise that exact pair of tracks until it scores clean."
+
+[[set_band]]
+id = "strong"
+min_score = 75
+max_score = 89
+headline = "Strong. Clean, controlled mixing."
+body = "Your transitions were consistently tidy across the axes the coach can measure. From here the gains come from consistency over longer sets and from harder material, such as tracks with live drums, bigger tempo gaps or less forgiving keys. Try a longer recording or a tempo ladder drill to see whether the score holds."
+
+[[set_band]]
+id = "polished"
+min_score = 90
+max_score = 100
+headline = "Polished. Technically very clean."
+body = "Nothing in this set tripped the coach's checks for gaps, levels, clipping, beat drift or phrasing. The coach measures mechanics, not taste, so the next questions are yours to answer: track choice, energy and storytelling. Keep recording now and then to make sure the fundamentals stay this clean as you take more creative risks."

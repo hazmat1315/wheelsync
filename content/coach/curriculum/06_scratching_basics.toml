@@ -1,0 +1,59 @@
+# Curriculum pack. Schema: see ../README.md.
+schema_version = 1
+
+[pack]
+id = "scratching_basics"
+order = 6
+name = "Scratching Basics"
+blurb = "Scratching is rhythm played with your hands: one hand moves the record, the other opens and closes the crossfader. This pack covers the foundation scratches every turntablist learns first, played in time with a beat. Set the crossfader curve to sharp before you start."
+skills = ["record_hand", "fader_hand", "scratch_timing"]
+scored_by = []
+planned_axes = ["xfader_timing"]
+
+[[lesson]]
+id = "scratching_basics.setup"
+title = "Setting up to scratch"
+objective = "Set a sharp crossfader curve, pick a short sound, and place a cue on its start."
+skill = "fader_hand"
+intro = "Good scratching starts with the right setup. A sharp crossfader curve lets you cut sound in and out instantly, and a short, punchy sample makes every movement clear. You will set both up and mark your starting point."
+body = "TODO"
+
+[[lesson]]
+id = "scratching_basics.baby_scratch"
+title = "The baby scratch"
+objective = "Play a steady baby scratch, moving the jog forward and back in time with the beat with the fader open."
+skill = "record_hand"
+intro = "The baby scratch uses only the record hand: forward and back, with the fader open the whole time. It is the base of every other scratch. You will play it on the beat at a slow tempo and build up speed."
+body = "TODO"
+
+[[lesson]]
+id = "scratching_basics.forward_scratch"
+title = "The forward scratch"
+objective = "Play only the forward stroke of a sound, closing the fader on each return stroke."
+skill = "fader_hand"
+intro = "This is where your two hands start working together. You push the sound forward with the fader open, then close the fader as you pull it back, so only the forward stroke is heard."
+body = "TODO"
+
+[[lesson]]
+id = "scratching_basics.chirp"
+title = "The chirp"
+objective = "Close the fader as the sound moves forward and open it as it comes back, producing a short chirp."
+skill = "fader_hand"
+intro = "The chirp cuts the end off each stroke with the fader, which gives it a quick, bird-like sound. It takes coordination, so you will start very slowly and only speed up once each chirp sounds clean."
+body = "TODO"
+
+[[lesson]]
+id = "scratching_basics.transform"
+title = "The transform"
+objective = "Tap the fader open in even rhythmic bursts while moving the sound slowly."
+skill = "fader_hand"
+intro = "In a transform the record hand moves slowly while the fader hand taps the sound in and out in a steady rhythm. You will lock the taps to the beat, starting with two taps per stroke."
+body = "TODO"
+
+[[lesson]]
+id = "scratching_basics.in_time"
+title = "Scratching in time"
+objective = "Play a four bar pattern of mixed scratches that stays locked to the backing beat."
+skill = "scratch_timing"
+intro = "A scratch only sounds good when it sits in the groove. You will combine the scratches from this pack into a short four bar pattern over a beat and practise until it stays in time from start to finish."
+body = "TODO"

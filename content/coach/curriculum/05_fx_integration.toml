@@ -1,0 +1,63 @@
+# Curriculum pack. Schema: see ../README.md.
+schema_version = 1
+
+[pack]
+id = "fx_integration"
+order = 5
+name = "FX Integration"
+blurb = "Effects can turn an ordinary transition into a memorable one, or bury a good mix in noise. This pack covers the effects DJs use most, like filters and echo, and when to reach for them. The coach checks the timing of your effect moves against the bar grid."
+skills = ["filter_sweeps", "echo_out", "fx_timing"]
+scored_by = ["phrase_alignment", "dead_air", "clipping"]
+planned_axes = ["fx_timing"]
+
+[[lesson]]
+id = "fx_integration.filter_basics"
+title = "Filter basics"
+objective = "Use the high-pass and low-pass filter to thin out or darken a track smoothly."
+skill = "filter_sweeps"
+intro = "The filter is the most useful effect on a DJ mixer. Turning one way removes the low end, the other way removes the highs. You will sweep a filter slowly over 8 bars and hear how it changes the energy."
+body = "TODO"
+
+[[lesson]]
+id = "fx_integration.filter_transition"
+title = "Filtering a track out"
+objective = "Remove the outgoing track with a high-pass filter sweep that ends on a phrase line."
+skill = "filter_sweeps"
+intro = "A filter sweep can carry a track out without a hard fader move. You will start the sweep at the start of a phrase and finish it exactly as the next phrase begins, so the incoming track takes over cleanly."
+body = "TODO"
+scored_by = ["phrase_alignment", "dead_air"]
+
+[[lesson]]
+id = "fx_integration.echo_out"
+title = "The echo out"
+objective = "End a track with a beat-synced echo, cutting the dry signal on the last beat of a phrase."
+skill = "echo_out"
+intro = "The echo out is a classic way to leave a track when the next one does not blend well, for example because of a key clash or tempo gap. You will set a beat-synced echo, cut the track on the right beat, and bring the next one in as the echoes fade."
+body = "TODO"
+scored_by = ["phrase_alignment", "dead_air"]
+
+[[lesson]]
+id = "fx_integration.timing_on_the_grid"
+title = "Timing effects to the bar"
+objective = "Engage and release an effect exactly on bar lines rather than at random points."
+skill = "fx_timing"
+intro = "Effects sound intentional when they start and stop with the music. You will practise switching an effect on at the start of a bar and off at the start of a later one, and the coach will measure how close you were."
+body = "TODO"
+scored_by = ["phrase_alignment"]
+
+[[lesson]]
+id = "fx_integration.less_is_more"
+title = "Less is more"
+objective = "Complete a full transition using exactly one effect, applied for a single phrase."
+skill = "fx_timing"
+intro = "It is tempting to layer effects on every transition. This lesson asks you to pick one effect, use it for one phrase, and then take it off, so it lands with impact instead of becoming background noise."
+body = "TODO"
+
+[[lesson]]
+id = "fx_integration.watch_the_level"
+title = "Effects and headroom"
+objective = "Use reverb and echo without pushing the master into the limiter."
+skill = "fx_timing"
+intro = "Echo and reverb add sound on top of the track, which adds level. You will learn to keep an eye on the meters while effects are running and to pull the trim or wet level back before the limiter steps in."
+body = "TODO"
+scored_by = ["clipping"]

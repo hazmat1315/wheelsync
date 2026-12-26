@@ -1,0 +1,73 @@
+# Curriculum pack. Schema: see ../README.md.
+# Note: EQ feedback is band-level only (for example "sub-bass collision").
+# Never promise specific dB or frequency advice in lesson copy.
+schema_version = 1
+
+[pack]
+id = "eq_mixing"
+order = 3
+name = "EQ Mixing and Frequency Separation"
+blurb = "Two full tracks playing at once can sound muddy and loud, because their lows, mids and highs pile on top of each other. This pack teaches you to use the three-band EQ to give each track its own space during a blend. The coach flags broad, band-level problems like two basslines fighting, rather than exact EQ settings."
+skills = ["gain_staging", "bass_swap", "eq_cuts"]
+scored_by = ["gain_match", "clipping"]
+planned_axes = ["spectral_overlap"]
+
+[[lesson]]
+id = "eq_mixing.gain_staging"
+title = "Gain staging before you mix"
+objective = "Set every track's trim so channel meters peak at the same level before any EQ is touched."
+skill = "gain_staging"
+intro = "EQ only works well on top of matched levels. You will learn to use the trim knob and channel meters to bring every track to the same starting loudness, which is the first step of every good blend."
+body = "TODO"
+scored_by = ["gain_match", "clipping"]
+
+[[lesson]]
+id = "eq_mixing.what_each_band_does"
+title = "What the three bands do"
+objective = "Describe and hear what the low, mid and high EQ bands each control in a dance track."
+skill = "eq_cuts"
+intro = "The low band holds the kick and bassline, the mid band holds vocals, chords and leads, and the high band holds hats and cymbals. You will sweep each band on its own and listen to what disappears."
+body = "TODO"
+
+[[lesson]]
+id = "eq_mixing.cut_dont_boost"
+title = "Cut, don't boost"
+objective = "Shape a blend using EQ cuts only, keeping every knob at centre or below."
+skill = "eq_cuts"
+intro = "Boosting adds level and eats your headroom. Cutting gives the other track room without making anything louder. In this lesson you will mix using cuts only and hear how clean it can sound."
+body = "TODO"
+scored_by = ["clipping"]
+
+[[lesson]]
+id = "eq_mixing.bass_swap"
+title = "The bass swap"
+objective = "Swap the low end from the outgoing to the incoming track in one move on a phrase line."
+skill = "bass_swap"
+intro = "Two basslines at once is the most common cause of a muddy, overloaded blend. The bass swap fixes it: you bring the incoming track in with its low band cut, then trade the bass over in a single move at the start of a phrase."
+body = "TODO"
+scored_by = ["clipping", "gain_match"]
+
+[[lesson]]
+id = "eq_mixing.highs_first"
+title = "Bringing in the highs first"
+objective = "Introduce the incoming track's hats and percussion before its mids and lows."
+skill = "eq_cuts"
+intro = "A common way to build a blend is to let the new track's high end in first, so the room hears new energy without any clash. You will open the bands one at a time across a 16 bar blend."
+body = "TODO"
+
+[[lesson]]
+id = "eq_mixing.mid_clash"
+title = "Avoiding clashing mids"
+objective = "Cut the mids on one track while both tracks have vocals or melodies playing."
+skill = "eq_cuts"
+intro = "When both tracks have vocals or chords at once, the blend can sound cluttered or out of key. You will practise keeping only one track's mids up at any moment during a blend."
+body = "TODO"
+
+[[lesson]]
+id = "eq_mixing.full_eq_blend"
+title = "A full three-band blend"
+objective = "Complete a 32 bar blend that moves highs, mids and lows over in planned steps."
+skill = "bass_swap"
+intro = "This lesson puts it all together. You will plan which band moves on which phrase, then perform the whole blend with matched levels and no overload. The coach checks levels and headroom throughout."
+body = "TODO"
+scored_by = ["gain_match", "clipping", "phrase_alignment"]

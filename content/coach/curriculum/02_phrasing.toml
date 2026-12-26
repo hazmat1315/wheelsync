@@ -1,0 +1,78 @@
+# Curriculum pack. Schema: see ../README.md.
+schema_version = 1
+
+[pack]
+id = "phrasing"
+order = 2
+name = "Phrasing and Bar Structure"
+blurb = "Dance music is built in blocks of 4, 8, 16 and 32 bars, and mixes feel natural when those blocks line up. This pack teaches you to count bars and phrases by ear and to time your transitions to them. The coach checks your timing against both tracks' bar grids."
+skills = ["bar_counting", "phrase_counting", "transition_timing"]
+scored_by = ["phrase_alignment"]
+
+[[lesson]]
+id = "phrasing.count_the_bar"
+title = "Counting beats and bars"
+objective = "Count four beats to a bar and identify the first beat of each bar by ear."
+skill = "bar_counting"
+intro = "Everything in this pack rests on one habit: knowing where the 1 is. You will count along with a track, out loud if it helps, and tap on the first beat of every bar until it feels automatic."
+body = "TODO"
+
+[[lesson]]
+id = "phrasing.hear_the_phrase"
+title = "Hearing the phrase change"
+objective = "Identify where each 8 bar phrase starts in a track by listening for changes."
+skill = "phrase_counting"
+intro = "Producers usually add or remove something at the start of a new phrase, like a hi-hat, a vocal or a bassline. You will count in eights and listen for those changes so you can find phrase lines without looking."
+body = "TODO"
+
+[[lesson]]
+id = "phrasing.cue_on_the_one"
+title = "Setting cues on the one"
+objective = "Place a cue point exactly on the first beat of a track's first phrase."
+skill = "bar_counting"
+intro = "A good cue point is the foundation of a phrase-aligned mix. You will set cues on the first downbeat of several tracks and check them against the beat grid."
+body = "TODO"
+
+[[lesson]]
+id = "phrasing.start_on_the_phrase"
+title = "Starting on the phrase line"
+objective = "Start the incoming track on bar 1 of a new phrase in the playing track."
+skill = "transition_timing"
+intro = "Now you put counting and cueing together. While one track plays, you count its phrases and start the next track exactly as a new phrase begins. The coach tells you how many beats or bars off you were."
+body = "TODO"
+scored_by = ["phrase_alignment"]
+
+[[lesson]]
+id = "phrasing.blend_length"
+title = "Planning a 16 bar blend"
+objective = "Complete a transition that lasts exactly 16 bars from first fader move to last."
+skill = "transition_timing"
+intro = "A blend has a start and an end, and both should land on phrase lines. You will plan a 16 bar transition, count it through, and finish your last move as the next phrase begins."
+body = "TODO"
+scored_by = ["phrase_alignment"]
+
+[[lesson]]
+id = "phrasing.clean_exit"
+title = "Leaving on the phrase"
+objective = "Remove the outgoing track on the first beat of a phrase, never in the middle of one."
+skill = "transition_timing"
+intro = "Pulling a track out mid-phrase sounds like an interruption. This lesson is about the end of the transition: counting the outgoing track's phrase and making the final move on a phrase line."
+body = "TODO"
+scored_by = ["phrase_alignment"]
+
+[[lesson]]
+id = "phrasing.long_blend"
+title = "The 32 bar blend"
+objective = "Run a 32 bar blend that starts and ends on phrase lines of both tracks."
+skill = "phrase_counting"
+intro = "Long blends are common in house and techno, and they need both tracks' phrases to stay lined up for a long time. You will plan the blend in four blocks of eight and keep count throughout."
+body = "TODO"
+scored_by = ["phrase_alignment", "beat_drift"]
+
+[[lesson]]
+id = "phrasing.fix_the_grid"
+title = "Checking and fixing a beat grid"
+objective = "Spot a beat grid with a misplaced downbeat and move it to the correct bar line."
+skill = "bar_counting"
+intro = "Analysis is not always right, especially on tracks with long ambient intros. When a grid's downbeat is in the wrong place, every phrase count is off. You will learn to spot this and correct it."
+body = "TODO"
