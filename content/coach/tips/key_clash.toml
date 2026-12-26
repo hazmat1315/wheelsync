@@ -1,0 +1,101 @@
+# Tips for the key_clash passive warning. Schema: see ../README.md.
+# key_clash is NOT a scored axis. Severity comes from Camelot distance between
+# the two loaded tracks (see scale.toml [metric_hints.key_clash]), and it can
+# be shown before the transition happens. Wording rule: always "likely clash",
+# never a flat "clash", because key detection is an estimate.
+# Template vars available for this warning:
+#   {key_out}  Camelot code of the outgoing track, e.g. 8A
+#   {key_in}   Camelot code of the incoming track, e.g. 10B
+
+schema_version = 1
+axis = "key_clash"
+
+[[tip]]
+id = "key_clash.none.same_key"
+severity = "none"
+context = "same_key"
+title = "Same key, these will blend easily"
+what_happened = "Both tracks were detected in {key_out}. Their basslines and melodies should sit together comfortably during a long blend."
+fix = "Nothing to watch for here. This is a good pair for a long, layered transition."
+vars = ["key_out"]
+
+[[tip]]
+id = "key_clash.none.neighbour"
+severity = "none"
+context = "adjacent"
+title = "Neighbouring keys on the Camelot wheel"
+what_happened = "The tracks were detected in {key_out} and {key_in}, one step apart on the Camelot wheel. Keys next to each other share most of their notes."
+fix = "Blend as long as you like. Moving one step around the wheel is the classic way to keep a set harmonically smooth."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.none.relative"
+severity = "none"
+context = "relative"
+title = "Relative major and minor, a good match"
+what_happened = "The tracks were detected in {key_out} and {key_in}, the same number with a different letter. That means a relative major and minor pair, which share the same notes."
+fix = "This pairing works well and can shift the mood between brighter and darker without any clash."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.mild.two_steps"
+severity = "mild"
+context = "two_steps"
+title = "Two steps apart, keep an ear out"
+what_happened = "The tracks were detected in {key_out} and {key_in}, two steps apart on the Camelot wheel. Some notes will not agree, so a long melodic overlap might sound slightly off."
+fix = "Listen in your headphones before you commit to a long blend. If it sounds sour, keep the overlap short, or blend while one of the tracks is mostly drums."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.mild.mids_overlap"
+severity = "mild"
+context = "two_steps"
+title = "Watch the melodies during this blend"
+what_happened = "These keys, {key_out} and {key_in}, are close but not neighbours. A clash, if there is one, will show most where both tracks have chords or melodies playing."
+fix = "Turn down the mid EQ on one track while both are playing, so only one set of chords or melodies is heard at a time."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.bad.distant"
+severity = "bad"
+context = "distant"
+title = "Likely key clash between these tracks"
+what_happened = "The tracks were detected in {key_out} and {key_in}, far apart on the Camelot wheel. If both play melodic parts at the same time, the result will likely sound out of tune."
+fix = "Use a short transition, ideally while one track is only drums. Mixing out of a beat-only intro or outro hides key differences well."
+drill = "Harmonic mixing drill: build a ten track run where each track is the same key, one step around the wheel, or its relative major or minor. Mix it through and listen to how the long blends feel."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.bad.bass_tones"
+severity = "bad"
+context = "distant"
+title = "Likely clash in the basslines"
+what_happened = "These tracks, {key_out} and {key_in}, are far apart in key. If both have melodic basslines, running them together will likely sound muddy and wrong, even on small speakers."
+fix = "Never run both basslines together on this pair. Cut the low EQ on the incoming track and swap the bass in one move on a phrase line."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.bad.use_an_exit"
+severity = "bad"
+context = "distant"
+title = "Distant keys, plan a clean exit"
+what_happened = "The tracks were detected in {key_out} and {key_in}. A long layered blend between keys this far apart is likely to sound off."
+fix = "Choose a transition that avoids overlap: an echo out on the last phrase of the outgoing track, a filter sweep, or a quick cut on the first beat of a phrase."
+vars = ["key_out", "key_in"]
+
+[[tip]]
+id = "key_clash.mild.key_uncertain"
+severity = "mild"
+context = "low_confidence"
+title = "Key reading uncertain for this pair"
+what_happened = "The coach is less confident about one of these key readings. Key detection sometimes mixes up a key with its relative major or minor."
+fix = "Trust your ears. Play both tracks in your headphones together before the blend and listen for anything that sounds sour."
+
+[[tip]]
+id = "key_clash.mild.drum_section"
+severity = "mild"
+context = "two_steps"
+title = "Mix on the drums to hide it"
+what_happened = "The keys {key_out} and {key_in} are not a natural match, but a difference in key is only heard when both tracks play notes. Over drums alone, it is much harder to hear."
+fix = "Start the incoming track on a drum-only intro and finish the blend before its melodic parts arrive, or blend during a section of the outgoing track that is mostly drums."
+vars = ["key_out", "key_in"]

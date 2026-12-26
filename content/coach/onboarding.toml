@@ -1,0 +1,29 @@
+# First-run copy shown by the coach. Schema: see ../README.md.
+
+schema_version = 1
+
+[first_mix]
+# Shown when the learner opens the report for their first recorded mix.
+# `lines` render in order as one short coach message.
+lines = [
+  "Nice work, you just recorded your first practice mix.",
+  "I've listened to every transition and checked five things I can actually measure: gaps, levels, clipping, beat drift and phrasing.",
+  "Your scores are a starting point, not a grade, so don't worry if some are low.",
+  "Pick the one tip that feels most useful, practise just that, and record again so we can compare.",
+  "I can't judge your taste or track choice, only the mechanics, so that part is all yours.",
+]
+
+[first_mix_short]
+# Shown when the first recording had fewer than two detected transitions.
+lines = [
+  "Thanks for recording, that's the first step.",
+  "I didn't find enough transitions to score yet, because I need at least one moment where two tracks play together.",
+  "Try a recording with three or four tracks mixed one after another, and I'll break down each handover for you.",
+]
+
+[record_prompt]
+# Shown on the Coach tab before anything has been recorded.
+lines = [
+  "Press record, mix a few tracks the way you normally would, then stop.",
+  "I'll score each transition and give you one specific thing to try next.",
+]

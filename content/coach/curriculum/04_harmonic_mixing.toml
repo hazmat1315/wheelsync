@@ -1,0 +1,63 @@
+# Curriculum pack. Schema: see ../README.md.
+# Note: key detection is an estimate. Lesson copy must say "likely clash" and
+# encourage checking by ear.
+schema_version = 1
+
+[pack]
+id = "harmonic_mixing"
+order = 4
+name = "Harmonic Mixing"
+blurb = "Some tracks sound great together and others sound sour, and a lot of that comes down to musical key. This pack teaches the Camelot wheel, a simple way to find tracks in compatible keys, and how to mix between keys that do not match. You will build runs from your own library and check them by ear."
+skills = ["camelot_wheel", "key_compatible_selection", "clash_management"]
+scored_by = ["key_clash"]
+
+[[lesson]]
+id = "harmonic_mixing.why_key_matters"
+title = "Why key matters"
+objective = "Hear the difference between a blend in compatible keys and one in clashing keys."
+skill = "camelot_wheel"
+intro = "You do not need music theory to hear a key clash. You will listen to the same blend done twice, once between compatible tracks and once between clashing ones, and learn what sour sounds like."
+body = "TODO"
+
+[[lesson]]
+id = "harmonic_mixing.reading_camelot"
+title = "Reading the Camelot wheel"
+objective = "Name the compatible keys for any Camelot code: same code, one step either way, and the relative major or minor."
+skill = "camelot_wheel"
+intro = "The Camelot wheel turns key into a clock face of numbers and letters. Moving one step around the clock or switching between A and B at the same number keeps you in compatible keys. This lesson makes that second nature."
+body = "TODO"
+
+[[lesson]]
+id = "harmonic_mixing.build_a_run"
+title = "Building a harmonic run"
+objective = "Pick five tracks from your library that each sit in a compatible key with the one before."
+skill = "key_compatible_selection"
+intro = "Now you apply the wheel to your own music. Using the key column in your library, you will build a short run where every step is a compatible move, then mix it through."
+body = "TODO"
+scored_by = ["key_clash"]
+
+[[lesson]]
+id = "harmonic_mixing.ears_over_labels"
+title = "Trusting your ears over the label"
+objective = "Check a suggested key match in your headphones and decide whether it actually works."
+skill = "key_compatible_selection"
+intro = "Key detection is an estimate, and it sometimes confuses a key with its relative major or minor. You will audition pairs the coach marks as compatible or likely clashing and make the final call yourself."
+body = "TODO"
+
+[[lesson]]
+id = "harmonic_mixing.mixing_across_keys"
+title = "Mixing across distant keys"
+objective = "Transition between two tracks in distant keys without an audible clash."
+skill = "clash_management"
+intro = "Sometimes the right next track is in the wrong key. You will learn the safe options: mix on drum-only sections, keep the overlap short, cut the mids on one track, or use an echo out."
+body = "TODO"
+scored_by = ["key_clash", "phrase_alignment"]
+
+[[lesson]]
+id = "harmonic_mixing.mood_shift"
+title = "Shifting mood with major and minor"
+objective = "Use a relative major or minor move to brighten or darken the feel of your set."
+skill = "camelot_wheel"
+intro = "Switching letter at the same Camelot number keeps the notes compatible but changes the mood. You will try this move in both directions and listen to how it changes the feel of a transition."
+body = "TODO"
+scored_by = ["key_clash"]

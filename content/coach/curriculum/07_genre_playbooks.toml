@@ -1,0 +1,66 @@
+# Curriculum pack. Schema: see ../README.md.
+# Tempo ranges in this pack are deliberately broad. Genres vary a lot, so
+# copy says "usually" or "typically" rather than giving hard rules.
+schema_version = 1
+
+[pack]
+id = "genre_playbooks"
+order = 7
+name = "Genre Playbooks"
+blurb = "Different styles of music have different mixing habits, from the long layered blends of house and techno to the fast cuts of hip-hop. This pack walks through the conventions of several genres so you can mix each one the way its audience expects. Each lesson uses the same coach checks, tuned to that style."
+skills = ["genre_conventions", "blend_length", "transition_choice"]
+scored_by = ["beat_drift", "phrase_alignment", "gain_match"]
+
+[[lesson]]
+id = "genre_playbooks.house"
+title = "House: long, smooth blends"
+objective = "Mix two house tracks with a 32 bar blend and a bass swap on a phrase line."
+skill = "blend_length"
+intro = "House usually runs at around 120 to 128 BPM and is built in clear 8, 16 and 32 bar phrases. The classic approach is a long, smooth blend where the listener barely notices the handover. You will practise exactly that."
+body = "TODO"
+scored_by = ["beat_drift", "phrase_alignment"]
+
+[[lesson]]
+id = "genre_playbooks.techno"
+title = "Techno: layering and tension"
+objective = "Hold two techno tracks layered together for a full phrase, using EQ to keep the blend clean."
+skill = "blend_length"
+intro = "Techno is typically faster than house and leans on long, hypnotic layers. Blends often last several phrases, with two tracks running together as one. You will build a long layered blend and keep it tight from start to finish."
+body = "TODO"
+scored_by = ["beat_drift", "gain_match"]
+
+[[lesson]]
+id = "genre_playbooks.drum_and_bass"
+title = "Drum and bass: fast and precise"
+objective = "Beatmatch and blend two drum and bass tracks at around 170 to 175 BPM on a phrase line."
+skill = "transition_choice"
+intro = "Drum and bass is fast, usually around 170 to 175 BPM, and its busy breakbeats make drift easy to hear. Phrasing matters a lot, because tracks are built around big moments that land on phrase lines. You will practise tight beatmatching at speed."
+body = "TODO"
+scored_by = ["beat_drift", "phrase_alignment"]
+
+[[lesson]]
+id = "genre_playbooks.hip_hop"
+title = "Hip-hop: quick cuts"
+objective = "Transition between two hip-hop tracks with a clean cut on the first beat of a bar."
+skill = "transition_choice"
+intro = "Hip-hop is often slower, usually somewhere around 85 to 100 BPM, and vocals carry most tracks. Long blends can make two sets of vocals clash, so quick cuts and short blends are common. You will practise cutting cleanly on the beat."
+body = "TODO"
+scored_by = ["phrase_alignment", "dead_air"]
+
+[[lesson]]
+id = "genre_playbooks.open_format"
+title = "Open format: changing tempo"
+objective = "Move between two tracks with a large tempo gap using an echo out or a cut rather than a blend."
+skill = "transition_choice"
+intro = "Open format sets move between genres and tempos. When the gap is too big to blend, a clean echo out or a cut on a phrase line gets you there without a train wreck. You will practise choosing the right exit for the gap."
+body = "TODO"
+scored_by = ["dead_air", "phrase_alignment"]
+
+[[lesson]]
+id = "genre_playbooks.vocals_and_blends"
+title = "Mixing vocal tracks"
+objective = "Blend two vocal tracks without both vocals playing at the same time."
+skill = "genre_conventions"
+intro = "Across every genre, two vocals at once usually sounds messy. You will learn to time your blend so the incoming vocal starts after the outgoing one has finished, using phrase counting and the mid EQ."
+body = "TODO"
+scored_by = ["phrase_alignment"]

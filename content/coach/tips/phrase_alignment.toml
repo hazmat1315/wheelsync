@@ -1,0 +1,112 @@
+# Tips for the phrase_alignment axis. Schema: see ../README.md.
+# This axis is bar counting only. Tips must never name a section ("drop",
+# "breakdown", "chorus"): the coach does not know which phrase is which.
+# Template vars available for this axis:
+#   {at}            transition-relative timestamp, mm:ss
+#   {offset_beats}  how many beats the incoming start was off the nearest bar line
+#   {overlap_bars}  length of the overlap in bars
+#   {cut_bar}       bar number within the outgoing phrase where it was cut (1-based)
+
+schema_version = 1
+axis = "phrase_alignment"
+
+[[tip]]
+id = "phrase_alignment.none.clean"
+severity = "none"
+context = "general"
+title = "Phrases lined up on both tracks"
+what_happened = "The incoming track started on a phrase line and the outgoing track left on one. The structure of both tracks moved together."
+fix = "Nothing to fix. You counted the bars right, and the transition will feel natural to the room."
+
+[[tip]]
+id = "phrase_alignment.none.full_phrase_blend"
+severity = "none"
+context = "overlap_length"
+title = "A blend that fits the phrase"
+what_happened = "The overlap ran {overlap_bars} bars, a clean multiple of the 8 bar blocks most dance tracks are built from."
+fix = "Keep planning blends in whole phrases. 16 and 32 bar blends are the standard lengths for a reason."
+vars = ["overlap_bars"]
+
+[[tip]]
+id = "phrase_alignment.mild.off_phrase"
+severity = "mild"
+context = "incoming_start"
+title = "On the bar, but mid-phrase"
+what_happened = "The incoming track started on a bar line, so the beats lined up, but it came in partway through the outgoing track's phrase. The changes in each track now happen at different times."
+fix = "Count bars on the playing track in groups of eight. Start the incoming track on bar 1 of a new phrase, which is usually where you hear a new sound come in or an existing one stop."
+drill = "Phrase counting drill: play a track and count '1, 2, 3, 4' for each beat and tap the bar number on the 1. Mark every eighth bar and check whether something changes there."
+vars = []
+
+[[tip]]
+id = "phrase_alignment.mild.overlap_odd_length"
+severity = "mild"
+context = "overlap_length"
+title = "Blend length did not fit the phrase"
+what_happened = "The overlap ran {overlap_bars} bars, which does not divide into 8 bar blocks. The transition ended partway through a phrase, so the handover felt slightly early or late."
+fix = "Decide the length of the blend before you start it, usually 16 or 32 bars, and finish the outgoing fader move on the last bar of that block."
+vars = ["overlap_bars"]
+
+[[tip]]
+id = "phrase_alignment.mild.half_phrase"
+severity = "mild"
+context = "incoming_start"
+title = "Four bars off the phrase line"
+what_happened = "The incoming track came in on a bar line but half a phrase off, four bars away from where the next phrase started. It can work, but the tracks will change at different moments."
+fix = "Wait four more bars before starting the incoming track, or start it four bars earlier. Counting out loud helps until it becomes automatic."
+vars = []
+
+[[tip]]
+id = "phrase_alignment.mild.outgoing_early_exit"
+severity = "mild"
+context = "outgoing_cut"
+title = "Outgoing track left a little early"
+what_happened = "The outgoing track was pulled out on bar {cut_bar} of its phrase instead of at the end. The phrase it was building never finished."
+fix = "Let the outgoing track finish its phrase. If you are in a hurry, pull it out on the last bar of the current phrase rather than in the middle."
+vars = ["cut_bar"]
+
+[[tip]]
+id = "phrase_alignment.bad.off_bar"
+severity = "bad"
+context = "incoming_start"
+title = "New track started off the bar"
+what_happened = "The incoming track started {offset_beats} beat(s) off the bar line. Even if the kicks line up, the bar structure is shifted, so every change in the new track lands in the wrong place."
+fix = "Cue the incoming track on the first beat of a bar, usually the first strong kick after a section starts, and press play on the first beat of a bar in the playing track."
+drill = "Cue point drill: set a cue on the first beat of the first phrase of ten tracks. Then start each one against a playing track on the '1' of a bar, and check with the coach."
+vars = ["offset_beats"]
+
+[[tip]]
+id = "phrase_alignment.bad.cut_mid_phrase"
+severity = "bad"
+context = "outgoing_cut"
+title = "Outgoing track cut mid-phrase"
+what_happened = "Around {at} the outgoing track was pulled out on bar {cut_bar} of its phrase. A cut in the middle of a phrase sounds like the track was interrupted."
+fix = "Plan your exit before you start the blend. Count the phrase and make the final fader or EQ move on the first beat of the next phrase."
+vars = ["at", "cut_bar"]
+
+[[tip]]
+id = "phrase_alignment.bad.short_overlap_off_grid"
+severity = "bad"
+context = "overlap_length"
+title = "Very short blend that missed the phrase"
+what_happened = "The two tracks only overlapped for {overlap_bars} bar(s), and the switch did not land on a phrase line. It came across as a sudden jump rather than a mix."
+fix = "If you want a quick cut, make it on the first beat of a new phrase. If you want a blend, give it at least 8 bars so the room can hear the tracks working together."
+vars = ["overlap_bars"]
+
+[[tip]]
+id = "phrase_alignment.bad.both_misaligned"
+severity = "bad"
+context = "general"
+title = "Both entry and exit missed the phrase"
+what_happened = "The incoming track started off the phrase line and the outgoing track left mid-phrase. Neither track's structure lined up with the other."
+fix = "Slow the transition down and count it out: find bar 1 of a phrase on the playing track, start the new track there, and plan to finish exactly 16 or 32 bars later."
+drill = "Loop drill: set an 8 bar loop at the start of a phrase on the playing track, then practise starting the incoming track on the loop's first beat until you hit it every time."
+vars = []
+
+[[tip]]
+id = "phrase_alignment.mild.grid_uncertain"
+severity = "mild"
+context = "low_confidence"
+title = "Bar grid may be off on this track"
+what_happened = "One of these tracks has a beat grid the coach is less sure of, so the phrase count may be off by a bar or more."
+fix = "Check where the first downbeat is marked on that track's waveform. If the grid is wrong, fix it there and the phrase check will be accurate next time."
+vars = []

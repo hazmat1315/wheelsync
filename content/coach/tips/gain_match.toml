@@ -1,0 +1,109 @@
+# Tips for the gain_match axis. Schema: see ../README.md.
+# Template vars available for this axis:
+#   {at}        transition-relative timestamp, formatted mm:ss
+#   {lu_step}   absolute loudness step across the crossover in LU, one decimal
+#   {mix_lufs}  integrated loudness of the whole recording in LUFS, one decimal
+
+schema_version = 1
+axis = "gain_match"
+
+[[tip]]
+id = "gain_match.none.clean"
+severity = "none"
+context = "general"
+title = "Levels matched across the transition"
+what_happened = "The incoming track arrived at almost exactly the same loudness as the outgoing one. The room would feel a smooth handover with no jump."
+fix = "Nothing to change. Whatever you did with the trim before bringing the fader up is working."
+
+[[tip]]
+id = "gain_match.none.on_target"
+severity = "none"
+context = "set_level"
+title = "Healthy overall loudness for practice"
+what_happened = "Your whole recording sat at {mix_lufs} LUFS, inside the practice range of about -14 to -10 LUFS. That leaves headroom and still sounds full."
+fix = "Keep your master where it is and do your level matching with the channel trims."
+vars = ["mix_lufs"]
+
+[[tip]]
+id = "gain_match.mild.incoming_louder"
+severity = "mild"
+context = "incoming_louder"
+title = "Incoming track came in a little hot"
+what_happened = "The incoming track was about {lu_step} LU louder than the outgoing one. It is a small step, but it can make the new track feel pushy rather than smooth."
+fix = "Before you start the blend, play the incoming track in your headphones and compare its channel meter with the playing track. Turn its trim down until the meters peak in the same place."
+drill = "For five transitions in a row, set the trim on every new track before touching its fader. Check the coach's gain score after each one."
+vars = ["lu_step"]
+
+[[tip]]
+id = "gain_match.mild.incoming_quieter"
+severity = "mild"
+context = "incoming_quieter"
+title = "Incoming track arrived a little quiet"
+what_happened = "The incoming track was about {lu_step} LU quieter than the outgoing one. The energy drops slightly as the new track takes over."
+fix = "Raise the incoming channel's trim while it plays in your headphones until its meter matches the playing track, then do the blend with both faders at the same position."
+vars = ["lu_step"]
+
+[[tip]]
+id = "gain_match.mild.fader_not_full"
+severity = "mild"
+context = "fader_position"
+title = "Fader parked short of full"
+what_happened = "The new track ended up about {lu_step} LU quieter, and the control log shows its channel fader never reached the same position as the previous track's."
+fix = "Use the trim to match levels, and the channel fader for moves during the blend. Finish each blend with the new track's fader in the same place the old one was."
+vars = ["lu_step"]
+
+[[tip]]
+id = "gain_match.mild.set_too_hot"
+severity = "mild"
+context = "set_level"
+title = "Overall mix is running loud"
+what_happened = "Your recording measured {mix_lufs} LUFS, louder than the practice range of about -14 to -10 LUFS. Louder is not better here, it just leaves less room before the limiter steps in."
+fix = "Turn every channel trim down a little so the channel meters peak below the red, and leave the master alone."
+vars = ["mix_lufs"]
+
+[[tip]]
+id = "gain_match.mild.set_too_quiet"
+severity = "mild"
+context = "set_level"
+title = "Overall mix is running quiet"
+what_happened = "Your recording measured {mix_lufs} LUFS, quieter than the practice range of about -14 to -10 LUFS. It will sound thin next to other mixes."
+fix = "Bring the channel trims up together until the meters peak in the healthy part of the scale, below the red. Keep all channels matched to each other as you do it."
+vars = ["mix_lufs"]
+
+[[tip]]
+id = "gain_match.bad.big_jump_up"
+severity = "bad"
+context = "incoming_louder"
+title = "Obvious volume jump on the new track"
+what_happened = "At {at} the mix got about {lu_step} LU louder as the new track took over. A step that size is clearly audible, and people on the floor feel it as a jolt."
+fix = "Set the incoming track's trim in your headphones before the blend, matching its meter to the playing track. Use your eyes on the meters and your ears in the cue to confirm."
+drill = "Gain staging drill: load ten tracks one after another on the same deck and set each trim so the meter peaks at the same mark. Then mix through them and check the coach's gain score."
+vars = ["at", "lu_step"]
+
+[[tip]]
+id = "gain_match.bad.big_drop"
+severity = "bad"
+context = "incoming_quieter"
+title = "The mix lost volume at the handover"
+what_happened = "When the new track took over, the level dropped by about {lu_step} LU. The room hears that as the energy suddenly falling away."
+fix = "Raise the new track's trim before the blend so its meter matches the playing track. Older or quieter masters often need noticeably more trim than modern ones."
+vars = ["lu_step"]
+
+[[tip]]
+id = "gain_match.bad.blend_sum"
+severity = "bad"
+context = "blend_bump"
+title = "The blend was much louder than either track"
+what_happened = "In the middle of the transition, with both tracks at full, the combined level rose by about {lu_step} LU over either track on its own. Two full tracks stacked together add up."
+fix = "During a long blend, keep one track's fader a little lower, or take the bass out of one track with the low EQ so the two do not stack. Bring it back as the other track leaves."
+drill = "Practise a bass swap: blend with the incoming low EQ fully cut, then on a phrase line swap the bass over in one move so only one bassline plays at a time."
+vars = ["lu_step"]
+
+[[tip]]
+id = "gain_match.bad.mastered_differently"
+severity = "bad"
+context = "loudness_mismatch_tracks"
+title = "These two tracks are mastered very differently"
+what_happened = "The tracks themselves sit about {lu_step} LU apart, and the trim was not adjusted to close the gap. Tracks from different eras or labels often differ by this much."
+fix = "Expect to move the trim on almost every new track. Set it in your headphones before the blend, not after the room has already heard the jump."
+vars = ["lu_step"]

@@ -1,0 +1,111 @@
+# Tips for the dead_air axis. Schema: see ../README.md.
+# Template vars available for this axis:
+#   {at}     transition-relative timestamp of the gap, formatted mm:ss
+#   {gap_s}  length of the longest gap in seconds, one decimal place
+#   {count}  number of separate gaps in this transition
+
+schema_version = 1
+axis = "dead_air"
+
+[[tip]]
+id = "dead_air.none.clean"
+severity = "none"
+context = "general"
+title = "No gaps, the floor never went quiet"
+what_happened = "The mix stayed at a steady level the whole way through this transition. There was no moment where the sound dropped out."
+fix = "Nothing to fix here. Keep cueing the next track early, because that is what gives you this result."
+
+[[tip]]
+id = "dead_air.none.tight_handover"
+severity = "none"
+context = "short_overlap"
+title = "Quick handover, still no dead air"
+what_happened = "This was a short transition, but the incoming track was already playing before the outgoing one stopped. The level never dipped."
+fix = "Quick cuts like this are a good tool. Keep the habit of starting the new track a beat or two before you pull the old one."
+
+[[tip]]
+id = "dead_air.mild.brief_dip"
+severity = "mild"
+context = "general"
+title = "A short dip in the mix"
+what_happened = "Around {at} the mix dropped well below its normal level for about {gap_s} seconds. It is brief, but on a big system the room notices."
+fix = "Bring the incoming fader up before you pull the outgoing one down, so there is always at least one track at full level."
+drill = "Practise ten fader-only handovers: incoming fader up to full, then outgoing down, never both moving down at once."
+vars = ["at", "gap_s"]
+
+[[tip]]
+id = "dead_air.mild.fader_valley"
+severity = "mild"
+context = "during_blend"
+title = "Both faders dipped at the same time"
+what_happened = "In the middle of the blend, both tracks were low at once for about {gap_s} seconds. That leaves a hole where neither track carries the mix."
+fix = "Overlap your fader moves. A simple rule while learning: the incoming fader reaches full before the outgoing fader starts to fall."
+drill = "Set the crossfader to the middle and mix with channel faders only. Say out loud 'in up, then out down' for each blend until it is automatic."
+vars = ["gap_s"]
+
+[[tip]]
+id = "dead_air.mild.late_start"
+severity = "mild"
+context = "incoming_late"
+title = "The next track started slightly late"
+what_happened = "The outgoing track finished and there was about {gap_s} seconds of near-silence before the next one came in."
+fix = "Start the incoming track while the outgoing one still has its last phrase to play. Watch the remaining-time display and have the next track cued on its first beat well before that point."
+drill = "For your next practice mix, load and cue every next track before the current one passes its halfway mark."
+vars = ["gap_s"]
+
+[[tip]]
+id = "dead_air.mild.outro_fade"
+severity = "mild"
+context = "outgoing_tail"
+title = "The outgoing track faded out too early"
+what_happened = "The outgoing track's level fell away before the incoming track had built up, leaving a quiet patch of about {gap_s} seconds."
+fix = "Leave the outgoing track at full level until the incoming track is fully up. Fades sound smoother when they happen on top of a track that is already carrying the room."
+vars = ["gap_s"]
+
+[[tip]]
+id = "dead_air.bad.track_ran_out"
+severity = "bad"
+context = "incoming_late"
+title = "The track ran out before the mix"
+what_happened = "The outgoing track ended and the mix went quiet for about {gap_s} seconds before the next track started. On a dance floor this is the moment people walk off."
+fix = "Decide on your next track and have it cued before the current one is two thirds through. If you are about to run out, start the next track early on a bar line rather than waiting."
+drill = "Record a mix where the only goal is zero gaps. Use short, simple blends and start each new track with at least 32 bars of the old track left."
+vars = ["gap_s"]
+
+[[tip]]
+id = "dead_air.bad.long_gap"
+severity = "bad"
+context = "general"
+title = "A long silence in the mix"
+what_happened = "The mix dropped out for about {gap_s} seconds at {at}. That is long enough for anyone listening to wonder whether something broke."
+fix = "If something went wrong, recover by starting any cued track on the beat rather than waiting for the perfect one. Then work on cueing earlier so you are never caught without a next track ready."
+drill = "Practise an emergency restart: with one track playing, stop it, then get the other deck playing on its first beat as fast as you can. Aim for under one second."
+vars = ["at", "gap_s"]
+
+[[tip]]
+id = "dead_air.bad.multiple_gaps"
+severity = "bad"
+context = "multiple"
+title = "Several dropouts in one transition"
+what_happened = "This transition had {count} separate moments where the mix went quiet. Repeated dips break the flow even when each one is short."
+fix = "Slow your hands down. Make each fader move one at a time, and finish the incoming move before you start the outgoing one."
+drill = "Take the same two tracks and do the transition five times in a row, listening only for level. Do not worry about anything else until all five are gap free."
+vars = ["count"]
+
+[[tip]]
+id = "dead_air.bad.both_faders_down"
+severity = "bad"
+context = "during_blend"
+title = "Both tracks pulled down together"
+what_happened = "During the blend both channel levels came down at the same time, and the mix fell into silence for about {gap_s} seconds."
+fix = "Treat the incoming fader as the first move and the outgoing fader as the last. Never let both channels sit low at the same moment unless you are making a deliberate pause."
+vars = ["gap_s"]
+
+[[tip]]
+id = "dead_air.mild.intentional_check"
+severity = "mild"
+context = "deliberate_pause"
+title = "Was that pause on purpose?"
+what_happened = "The mix dropped out for about {gap_s} seconds right on a bar line, which can be a deliberate effect. The coach cannot tell a planned pause from a slip."
+fix = "If you meant it, ignore this flag. If you did not, use the same timing on purpose next time: cut on the last beat of a phrase and bring the next track in on the first beat of the next one."
+vars = ["gap_s"]

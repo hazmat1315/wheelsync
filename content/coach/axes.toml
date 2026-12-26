@@ -1,0 +1,53 @@
+# Axis metadata for report cards: display names, what is measured, and the
+# honest limits of each check. UI copy for the axis header and its info popover.
+# See README.md for the schema.
+
+schema_version = 1
+
+[[axis]]
+id = "dead_air"
+name = "Dead air"
+scored = true
+measures = "Moments where the mix drops far below the loudness around it for about a second or more."
+explainer = "Silence or a sudden near-silence between tracks is the fastest way to lose a dance floor. The coach listens for any stretch where the master output falls well below the level around it."
+limits = "The coach cannot tell a deliberate dramatic pause from a mistake. If you meant it, ignore the flag."
+
+[[axis]]
+id = "gain_match"
+name = "Gain match"
+scored = true
+measures = "The loudness step between the outgoing and incoming tracks, in LU, and the overall loudness of your mix in LUFS."
+explainer = "When the incoming track is noticeably louder or quieter than the one before it, the room feels a jolt. The coach measures loudness the way broadcast meters do (ITU-R BS.1770) on each side of the transition."
+limits = "Loudness is measured, not judged. A deliberate level lift into a big moment will still show up as a step."
+
+[[axis]]
+id = "clipping"
+name = "Clipping"
+scored = true
+measures = "Samples hitting full scale, true-peak overshoot, and how long the master limiter had to work."
+explainer = "Clipping is what happens when the signal runs out of headroom. It sounds harsh and crunchy, and on a club system it can damage speakers. Wheelsync has a safety limiter on the master, so the coach also reports when that limiter is doing your gain staging for you."
+limits = "Some tracks are mastered very loud and clip on their own. The coach reports what reached the master output."
+
+[[axis]]
+id = "beat_drift"
+name = "Beat drift"
+scored = true
+measures = "How far each deck's beats wandered from its beat grid during the blend, in milliseconds."
+explainer = "When two tracks play together, their kicks need to land at the same moment. The coach compares the beats it hears against each deck's beat grid and tells you which deck drifted and when."
+limits = "Tracks with live drums or a wandering tempo are harder to measure, so drift scores on those tracks are less certain."
+
+[[axis]]
+id = "phrase_alignment"
+name = "Phrase alignment"
+scored = true
+measures = "Whether the incoming track started on a bar and phrase line, and whether the blend length fits the phrase structure."
+explainer = "Most dance music is built in blocks of 8, 16 and 32 bars. Transitions feel natural when a new track enters at the start of a block and the old one leaves at the end of one. The coach counts bars on both tracks' grids to check this."
+limits = "The coach counts bars. It does not know which section of a track is the breakdown or the drop, so it cannot tell you which phrase you should have used."
+
+[[axis]]
+id = "key_clash"
+name = "Key compatibility"
+scored = false
+measures = "The Camelot wheel distance between the keys detected for the two tracks."
+explainer = "Two tracks in clashing keys can sound sour when their melodies or basslines overlap. Before a transition, the coach compares the detected keys and warns you if a clash is likely."
+limits = "Key detection is an estimate. It sometimes confuses a key with its relative major or minor, so the coach always says likely clash, never clash. Trust your ears over the label."

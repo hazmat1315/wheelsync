@@ -1,0 +1,73 @@
+# Curriculum pack. Schema: see ../README.md.
+# The coach measures mechanics, not taste. Lessons on track choice and reading
+# a room are guidance only and must not claim the coach scores them.
+schema_version = 1
+
+[pack]
+id = "first_gig_prep"
+order = 8
+name = "First Gig Prep"
+blurb = "Playing for people is different from practising alone. This pack helps you plan a set, rehearse it under realistic conditions, and get a set-level report before the real thing. The coach checks your mechanics across a full set, while choosing the music stays your call."
+skills = ["set_planning", "set_rehearsal", "gig_readiness"]
+scored_by = ["dead_air", "gain_match", "clipping", "beat_drift", "phrase_alignment"]
+
+[[lesson]]
+id = "first_gig_prep.plan_a_set"
+title = "Planning a 30 minute set"
+objective = "Choose and order enough tracks for a 30 minute set, with a few spares."
+skill = "set_planning"
+intro = "A plan gives you something to fall back on when nerves kick in. You will pick an opening track, a rough shape for the set and a handful of backup tracks. The coach does not judge your choices, it only helps you rehearse them."
+body = "TODO"
+
+[[lesson]]
+id = "first_gig_prep.prep_the_tracks"
+title = "Preparing every track"
+objective = "Check the beat grid, set a cue on the first downbeat and set the trim for every track in the set."
+skill = "set_planning"
+intro = "Most gig mistakes start before the gig. You will go through every track in your set, fix any wrong grids, place cue points and set a starting trim level, so nothing surprises you on the night."
+body = "TODO"
+scored_by = ["phrase_alignment", "gain_match"]
+
+[[lesson]]
+id = "first_gig_prep.full_run"
+title = "A full recorded run-through"
+objective = "Record your whole planned set without stopping and review the set-level report."
+skill = "set_rehearsal"
+intro = "Rehearse the way you will perform: start to finish, no restarts. When you are done, the coach gives you a report across every transition so you can see where the set is shaky."
+body = "TODO"
+scored_by = ["dead_air", "gain_match", "clipping", "beat_drift", "phrase_alignment"]
+
+[[lesson]]
+id = "first_gig_prep.fix_the_weak_spots"
+title = "Fixing the weakest transitions"
+objective = "Practise the three lowest-scoring transitions from your run-through until each scores clean."
+skill = "set_rehearsal"
+intro = "Your run-through report shows exactly which handovers need work. You will isolate those pairs and practise them on their own, then slot them back into the set."
+body = "TODO"
+scored_by = ["beat_drift", "phrase_alignment", "gain_match"]
+
+[[lesson]]
+id = "first_gig_prep.recover_from_mistakes"
+title = "Recovering from mistakes"
+objective = "Recover from a train wreck or an empty deck within two bars without stopping the music."
+skill = "gig_readiness"
+intro = "Every DJ makes mistakes live. What the crowd remembers is whether the music kept going. You will practise quick recoveries: pulling a drifting track out, cutting to a cued track, and using an echo to cover a slip."
+body = "TODO"
+scored_by = ["dead_air"]
+
+[[lesson]]
+id = "first_gig_prep.levels_for_a_venue"
+title = "Levels on an unfamiliar system"
+objective = "Keep channel meters and the master out of the red throughout a full set."
+skill = "gig_readiness"
+intro = "Venue mixers and speakers vary, but clean gain staging works everywhere. You will practise keeping your channels out of the red and leaving the master headroom, so the sound engineer never has to come and turn you down."
+body = "TODO"
+scored_by = ["gain_match", "clipping"]
+
+[[lesson]]
+id = "first_gig_prep.gig_checklist"
+title = "The night-before checklist"
+objective = "Prepare your music, backups and gear the night before so setup takes under ten minutes."
+skill = "gig_readiness"
+intro = "A calm setup leads to a calm first mix. You will put together a checklist covering your music on a backup drive, headphones, cables and anything else you need to start playing quickly."
+body = "TODO"

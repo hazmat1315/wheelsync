@@ -1,0 +1,80 @@
+# Curriculum pack. Schema: see ../README.md.
+schema_version = 1
+
+[pack]
+id = "beatmatching"
+order = 1
+name = "Beatmatching by Ear"
+blurb = "Learn to lock two tracks together using only your ears, the pitch fader and the jog wheel. Sync is a great tool, but knowing how to match by ear means you can fix any blend when something drifts. This pack takes you from hearing a flam to holding a 32 bar blend with no help."
+skills = ["tempo_matching", "phase_alignment", "headphone_cueing"]
+scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.hear_the_flam"
+title = "Hearing when beats are out"
+objective = "Tell by ear whether two kicks are together, slightly apart, or galloping."
+skill = "phase_alignment"
+intro = "Before you can fix drift, you need to hear it. In this lesson you will listen to the same two tracks played together, in time and out of time, until the difference is obvious. No mixing yet, just listening."
+body = "TODO"
+
+[[lesson]]
+id = "beatmatching.headphone_cueing"
+title = "Cueing in your headphones"
+objective = "Monitor the incoming track in headphones while the playing track runs through the speakers."
+skill = "headphone_cueing"
+intro = "Every beatmatch happens in your headphones first. You will set up your cue so you can hear the incoming track in one ear and the room in the other, then switch your attention between them."
+body = "TODO"
+
+[[lesson]]
+id = "beatmatching.start_on_the_beat"
+title = "Starting a track on the beat"
+objective = "Press play on the incoming track exactly on a beat of the playing track."
+skill = "phase_alignment"
+intro = "A clean start makes the rest of the beatmatch easier. You will cue a track on its first kick and practise releasing it in time with the playing track, over and over, until the start lands every time."
+body = "TODO"
+scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.which_is_faster"
+title = "Which track is faster?"
+objective = "Hear whether the incoming track is running ahead or falling behind, and move the pitch fader the right way."
+skill = "tempo_matching"
+intro = "This is the core skill of beatmatching. You will listen to two tracks at slightly different tempos and decide which one is faster, then correct it with the pitch fader. The coach will tell you whether you moved it the right way."
+body = "TODO"
+scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.nudge_vs_pitch"
+title = "Nudging versus pitch"
+objective = "Use the jog for phase corrections and the pitch fader for tempo corrections, without mixing them up."
+skill = "tempo_matching"
+intro = "The jog wheel moves the beat, the pitch fader changes the speed. If you keep nudging the same way, the tempo is wrong. This lesson trains you to read that signal and reach for the right control."
+body = "TODO"
+scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.blind_match"
+title = "Blind beatmatch"
+objective = "Match two tracks with the BPM display and waveforms hidden and hold them for 16 bars."
+skill = "tempo_matching"
+intro = "Now the training wheels come off. The display is hidden and you have only your ears. The coach measures how long the beats stay together once you let go of the controls."
+body = "TODO"
+scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.tempo_ladder"
+title = "Tempo ladder"
+objective = "Match pairs of tracks with steadily bigger tempo gaps, holding each match for 16 bars."
+skill = "tempo_matching"
+intro = "Matching tracks a fraction of a BPM apart is a different feel from matching tracks several BPM apart. This drill steps the gap up one rung at a time, so your hands learn how far to move the pitch fader."
+body = "TODO"
+scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.long_hold"
+title = "Holding a 32 bar blend"
+objective = "Keep two tracks locked through a full 32 bar blend with drift under the clean threshold."
+skill = "phase_alignment"
+intro = "Short blends hide small tempo errors, long ones expose them. In this lesson you will hold a full 32 bar blend and keep an ear on it the whole way, correcting early before anyone else could hear it."
+body = "TODO"
+scored_by = ["beat_drift"]
