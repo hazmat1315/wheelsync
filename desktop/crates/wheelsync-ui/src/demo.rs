@@ -603,6 +603,7 @@ pub fn coach_sessions() -> (
         summary_json: None,
         kind: wheelsync_library::KIND_FREE.into(),
         drill_json: None,
+        lesson_id: None,
     };
     let axis = |axis, score: f32, headline: &str, tip: Option<&str>| AxisReport {
         axis,
@@ -808,5 +809,26 @@ pub fn seed_coach_history(lib: &Library, now: i64) {
             "{}",
             &trans,
         );
+        // Each session practised a course lesson: grade it like the app does.
+        let lesson = match kind {
+            "guided" => "beatmatching.first_mix",
+            "loop" => "beatmatching.start_on_the_beat",
+            "tempo_ladder" => "beatmatching.tempo_ladder",
+            "blind" => "beatmatching.blind_match",
+            _ => "eq_mixing.gain_staging",
+        };
+        let _ = lib.set_session_lesson(id, Some(lesson));
+        if let Ok(Some(row)) = lib.get_session(id)
+            && let Ok(report) = wheelsync_coach::load_report(lib, &row)
+        {
+            let _ = wheelsync_coach::curriculum::record(lib, &row, &report);
+        }
+    }
+    for read in [
+        "beatmatching.hear_the_flam",
+        "beatmatching.headphone_cueing",
+        "phrasing.count_the_bar",
+    ] {
+        let _ = lib.mark_lesson_done(read);
     }
 }

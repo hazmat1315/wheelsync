@@ -9,6 +9,7 @@ order = 3
 name = "EQ Mixing and Frequency Separation"
 blurb = "Two full tracks playing at once can sound muddy and loud, because their lows, mids and highs pile on top of each other. This pack teaches you to use the three-band EQ to give each track its own space during a blend. The coach flags broad, band-level problems like two basslines fighting, rather than exact EQ settings."
 skills = ["gain_staging", "bass_swap", "eq_cuts"]
+skill_names = ["Gain staging", "Bass swap", "EQ cuts"]
 scored_by = ["gain_match", "clipping"]
 planned_axes = ["spectral_overlap"]
 
@@ -20,6 +21,11 @@ skill = "gain_staging"
 intro = "EQ only works well on top of matched levels. You will learn to use the trim knob and channel meters to bring every track to the same starting loudness, which is the first step of every good blend."
 body = "TODO"
 scored_by = ["gain_match", "clipping"]
+
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 3
 
 [[lesson]]
 id = "eq_mixing.what_each_band_does"
@@ -38,6 +44,13 @@ intro = "Boosting adds level and eats your headroom. Cutting gives the other tra
 body = "TODO"
 scored_by = ["clipping"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "eq_mixing.bass_swap"
 title = "The bass swap"
@@ -46,6 +59,13 @@ skill = "bass_swap"
 intro = "Two basslines at once is the most common cause of a muddy, overloaded blend. The bass swap fixes it: you bring the incoming track in with its low band cut, then trade the bass over in a single move at the start of a phrase."
 body = "TODO"
 scored_by = ["clipping", "gain_match"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
 
 [[lesson]]
 id = "eq_mixing.highs_first"
@@ -71,3 +91,10 @@ skill = "bass_swap"
 intro = "This lesson puts it all together. You will plan which band moves on which phrase, then perform the whole blend with matched levels and no overload. The coach checks levels and headroom throughout."
 body = "TODO"
 scored_by = ["gain_match", "clipping", "phrase_alignment"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2

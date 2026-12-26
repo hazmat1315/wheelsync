@@ -119,6 +119,28 @@ fn main() {
         &shoot(&mut app, &mut off, 6),
     );
 
+    // 10–12. Mix Coach Phase 2: course, lesson report card, share card.
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = demo::app(&d, &off.ctx);
+    app.preview_coach_mode("course");
+    write_png(
+        &out_dir.join("10-coach-course.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+    let (mut rows, report) = demo::coach_sessions();
+    rows[0].lesson_id = Some("phrasing.clean_exit".into());
+    let card = wheelsync_coach::share::share_card(&rows[0], &report);
+    app.preview_coach_mode("sessions");
+    app.preview_coach(rows, report);
+    write_png(
+        &out_dir.join("11-coach-lesson-report.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+    write_png(
+        &out_dir.join("12-share-card.png"),
+        &wheelsync_ui::share_card::render(&card, &wheelsync_ui::theme::Theme::default()),
+    );
+
     // 4. First run: empty library, nothing connected.
     let first = demo::build(Scene::FirstRun, conf);
     let mut off = Offscreen::new(w, h, 1.0);

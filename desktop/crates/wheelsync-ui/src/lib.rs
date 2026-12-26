@@ -21,6 +21,7 @@ mod library;
 #[doc(hidden)]
 pub mod offscreen;
 mod settings_view;
+pub mod share_card;
 pub mod theme;
 pub mod waveform;
 mod widgets;
@@ -210,6 +211,34 @@ mod headless_tests {
                 let out = off.frame(vec![], |ui| app.show(ui));
                 let img = off.rasterize(out, Palette::DARK.bg);
                 assert_eq!((img.width, img.height), (w as usize, h as usize));
+            }
+        }
+    }
+
+    /// Phase 2 screens lay out headless at both window sizes: the course, the progress
+    /// view with the mastery radar, the drill picker, and a lesson session's report card
+    /// (lesson banner, targeted axes, share button).
+    #[test]
+    fn renders_the_course_and_lesson_report_offscreen() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = demo::build(Scene::Performing, dir.path().join("tools.conf"));
+        for [w, h] in [crate::MIN_WINDOW, crate::DEFAULT_WINDOW] {
+            for mode in ["course", "progress", "drills", "lesson-report"] {
+                let mut off = Offscreen::new(w, h, 1.0);
+                let mut app = demo::app(&d, &off.ctx);
+                if mode == "lesson-report" {
+                    let (mut rows, report) = demo::coach_sessions();
+                    rows[0].lesson_id = Some("phrasing.clean_exit".into());
+                    app.preview_coach(rows, report);
+                } else {
+                    app.preview_coach_mode(mode);
+                }
+                for _ in 0..4 {
+                    off.frame(vec![], |ui| app.show(ui));
+                }
+                let out = off.frame(vec![], |ui| app.show(ui));
+                let img = off.rasterize(out, Palette::DARK.bg);
+                assert_eq!((img.width, img.height), (w as usize, h as usize), "{mode}");
             }
         }
     }

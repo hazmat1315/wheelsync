@@ -34,6 +34,8 @@ pub struct Practice {
     pub kind: String,
     /// The drill being run (rep marks are added as it goes).
     pub drill: Option<DrillPlan>,
+    /// The curriculum lesson this session practises.
+    pub lesson: Option<String>,
 }
 
 impl Practice {
@@ -121,6 +123,20 @@ pub fn start_kind(
     kind: &str,
     drill: Option<DrillPlan>,
 ) -> Result<Practice, PracticeError> {
+    start_lesson(engine, library, root, settings, kind, drill, None)
+}
+
+/// Start recording a session of `kind` as practice for curriculum lesson `lesson`
+/// (graded against the lesson when it is analysed, see [`crate::curriculum::record`]).
+pub fn start_lesson(
+    engine: EngineHandle,
+    library: &Arc<Mutex<Library>>,
+    root: &Path,
+    settings: &CoachSettings,
+    kind: &str,
+    drill: Option<DrillPlan>,
+    lesson: Option<&str>,
+) -> Result<Practice, PracticeError> {
     let s = settings.sanitized();
     let opts = RecorderOptions {
         bits: BitDepth::from_bits(s.bit_depth as u32).unwrap_or(BitDepth::Pcm16),
@@ -134,6 +150,12 @@ pub fn start_kind(
         kind,
         drill.as_ref().map(DrillPlan::to_json).as_deref(),
     )?;
+    if let Some(l) = lesson
+        && let Err(e) = library.lock().unwrap().set_session_lesson(id, Some(l))
+    {
+        let _ = library.lock().unwrap().delete_session(id);
+        return Err(e.into());
+    }
     let lib = library.clone();
     let features: FeatureLookup = Box::new(move |track| {
         lib.lock()
@@ -148,6 +170,7 @@ pub fn start_kind(
             id,
             kind: kind.to_owned(),
             drill,
+            lesson: lesson.map(str::to_owned),
         }),
         Err(e) => {
             let _ = library.lock().unwrap().delete_session(id);
@@ -221,7 +244,15 @@ pub fn analyse_and_store(
 ) -> Result<SessionReport, PracticeError> {
     match analyse(session, weights) {
         Ok(report) => {
-            store_report(&library.lock().unwrap(), id, &report)?;
+            let lib = library.lock().unwrap();
+            store_report(&lib, id, &report)?;
+            // A lesson session is graded against its lesson (a failure here keeps the
+            // report: the attempt is re-graded on the next analysis).
+            if let Some(row) = lib.get_session(id)?
+                && let Err(e) = crate::curriculum::record(&lib, &row, &report)
+            {
+                tracing::warn!("could not record the lesson attempt of session {id}: {e}");
+            }
             Ok(report)
         }
         Err(e) => {
@@ -262,12 +293,24 @@ pub fn report_title(row: &SessionRow) -> String {
         KIND_GUIDED => "Guided first mix",
         k => DrillKind::from_key(k).map_or("Practice mix", DrillKind::label),
     };
-    format!("{what} — {}", date(row.started_at))
+    match row
+        .lesson_id
+        .as_deref()
+        .and_then(|l| crate::content::content().lesson(l))
+    {
+        Some(l) if row.kind != KIND_GUIDED => {
+            format!("{what} · {} — {}", l.title, date(row.started_at))
+        }
+        _ => format!("{what} — {}", date(row.started_at)),
+    }
 }
 
 /// The full Markdown report of a session: the report card plus its drill results.
 pub fn session_markdown(row: &SessionRow, report: &SessionReport) -> String {
     let mut md = report.to_markdown(&report_title(row));
+    if let Some(f) = crate::curriculum::focus(row, report) {
+        md.push_str(&f.to_markdown());
+    }
     if let Some(plan) = drill_of(row) {
         let res = DrillResult::score(&plan, report);
         md.push_str(&res.to_markdown(&plan, report));
@@ -326,7 +369,7 @@ pub fn failure_reason(summary_json: Option<&str>) -> Option<String> {
 }
 
 /// `YYYY-MM-DD HH:MM` (UTC) of unix seconds.
-fn date(unix_s: i64) -> String {
+pub(crate) fn date(unix_s: i64) -> String {
     let days = unix_s.div_euclid(86_400);
     let secs = unix_s.rem_euclid(86_400);
     // Howard Hinnant's civil_from_days.

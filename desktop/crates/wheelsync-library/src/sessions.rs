@@ -62,6 +62,8 @@ pub struct SessionRow {
     pub kind: String,
     /// A drill's plan and rep marks (JSON owned by `wheelsync-coach`).
     pub drill_json: Option<String>,
+    /// The curriculum lesson this session was practice for (content id `<pack>.<slug>`).
+    pub lesson_id: Option<String>,
 }
 
 /// A free practice recording.
@@ -136,7 +138,7 @@ pub struct TransitionRow {
     pub scores: Vec<AxisScoreRow>,
 }
 
-const SESSION_COLS: &str = "id, started_at, dir, duration_s, sample_rate, bit_depth, status, scoring_version, overall_score, transition_count, analysed_at, summary_json, kind, drill_json";
+const SESSION_COLS: &str = "id, started_at, dir, duration_s, sample_rate, bit_depth, status, scoring_version, overall_score, transition_count, analysed_at, summary_json, kind, drill_json, lesson_id";
 
 fn row_to_session(r: &Row) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -154,6 +156,7 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionRow> {
         summary_json: r.get(11)?,
         kind: r.get(12)?,
         drill_json: r.get(13)?,
+        lesson_id: r.get(14)?,
     })
 }
 
@@ -832,7 +835,8 @@ mod tests {
             // Wind it back to exactly what v6 had.
             lib.conn
                 .execute_batch(
-                    "DROP TABLE session_events; DROP TABLE transition_scores;
+                    "DROP TABLE lesson_results;
+                     DROP TABLE session_events; DROP TABLE transition_scores;
                      DROP TABLE session_transitions; DROP TABLE sessions;
                      PRAGMA user_version = 6;",
                 )

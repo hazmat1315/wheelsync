@@ -243,10 +243,13 @@ pub fn copy(step: Step, transitions_found: usize) -> StepCopy {
     let c = content();
     match step {
         Step::Pick => {
-            let p = &c.pack("beatmatching").expect("beatmatching pack").pack;
+            // The walkthrough is lesson 1 of the course: its title and intro lead.
+            let l = crate::curriculum::guided_lesson();
+            let mut body = vec![l.intro.clone()];
+            body.extend(c.onboarding.record_prompt.lines.iter().cloned());
             StepCopy {
-                title: format!("Guided first mix · {}", p.name),
-                body: c.onboarding.record_prompt.lines.clone(),
+                title: l.title.clone(),
+                body,
             }
         }
         Step::Report => StepCopy {
@@ -526,5 +529,11 @@ mod tests {
             copy(Step::Report, 0).body,
             content().onboarding.first_mix_short.lines
         );
+        // The walkthrough opens as lesson 1 of the beatmatching pack.
+        let pick = copy(Step::Pick, 0);
+        let lesson = &content().pack("beatmatching").unwrap().lesson[0];
+        assert_eq!(pick.title, lesson.title);
+        assert_eq!(pick.body[0], lesson.intro);
+        assert_eq!(&pick.body[1..], content().onboarding.record_prompt.lines);
     }
 }

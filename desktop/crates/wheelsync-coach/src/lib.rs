@@ -22,6 +22,7 @@
 
 pub mod analyse;
 pub mod content;
+pub mod curriculum;
 pub mod drill;
 pub mod guided;
 pub mod measure;
@@ -33,6 +34,7 @@ pub mod report;
 pub mod score;
 pub mod segment;
 pub mod session;
+pub mod share;
 pub mod wav;
 
 #[doc(hidden)]

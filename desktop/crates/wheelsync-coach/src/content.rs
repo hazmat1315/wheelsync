@@ -159,6 +159,9 @@ pub struct Pack {
     pub name: String,
     pub blurb: String,
     pub skills: Vec<String>,
+    /// Display names, one per `skills` entry (optional; ids are humanised without).
+    #[serde(default)]
+    pub skill_names: Vec<String>,
     pub scored_by: Vec<String>,
 }
 
@@ -172,6 +175,31 @@ pub struct Lesson {
     pub body: String,
     #[serde(default)]
     pub scored_by: Vec<String>,
+    /// How the lesson is practised and passed (`[lesson.practice]`); None = a reading
+    /// lesson the learner marks done. Interpreted by [`crate::curriculum`].
+    #[serde(default)]
+    pub practice: Option<PracticeSpec>,
+}
+
+/// `[lesson.practice]` as written in the pack (see `content/coach/README.md`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PracticeSpec {
+    /// `drill`, `free` or `guided`.
+    pub mode: String,
+    /// Drill mode: `loop`, `tempo_ladder` or `blind`.
+    #[serde(default)]
+    pub drill: Option<String>,
+    /// Drill mode: reps per attempt.
+    #[serde(default)]
+    pub reps: Option<u32>,
+    /// `none` (every gated axis in its clean band), `mild` (none in `bad`) or `any`.
+    pub pass_band: String,
+    /// Reps (drill) or transitions (free/guided) that must pass.
+    pub pass_count: u32,
+    /// Subset of `scored_by` that gates passing (default: all of `scored_by`).
+    #[serde(default)]
+    pub axes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -268,6 +296,9 @@ impl Content {
         for src in CURRICULUM {
             let f: CurriculumFile = toml::from_str(src)?;
             check_schema(f.schema_version, &f.pack.id)?;
+            for l in &f.lesson {
+                crate::curriculum::validate(&f.pack, l).map_err(ContentError::Invalid)?;
+            }
             packs.push(Curriculum {
                 pack: f.pack,
                 lesson: f.lesson,
