@@ -150,7 +150,9 @@ pub fn estimated_beat_drift(c: &Ctx) -> AxisReport {
         axis: Axis::BeatDrift,
         score: None,
         fault: false,
-        headline: format!("Estimated, not scored: {words}; which track drifted can't be told from the mix"),
+        headline: format!(
+            "Estimated, not scored: {words}; which track drifted can't be told from the mix"
+        ),
         findings,
         tips: vec![],
         metrics: json!({
@@ -177,7 +179,10 @@ pub fn audio_phrase(c: &Ctx) -> AxisReport {
                 Some(n) => format!(
                     "Estimated, not scored: a blend of about {n:.0} bars; where each track's bar 1 fell needs the source tracks"
                 ),
-                None => "Estimated, not scored: where each track's bar 1 fell needs the source tracks".into(),
+                None => {
+                    "Estimated, not scored: where each track's bar 1 fell needs the source tracks"
+                        .into()
+                }
             },
             findings: vec![],
             tips: vec![],

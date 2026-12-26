@@ -295,7 +295,11 @@ impl ImportInfo {
                                 path: PathBuf::from(s.get("path")?.as_str()?),
                                 library_id: s.get("library_id").and_then(Value::as_u64),
                                 title: s.get("title")?.as_str()?.to_owned(),
-                                artist: s.get("artist").and_then(Value::as_str).unwrap_or("").to_owned(),
+                                artist: s
+                                    .get("artist")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
                             })
                         })
                         .collect()

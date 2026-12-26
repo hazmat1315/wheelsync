@@ -256,6 +256,15 @@ impl ImportSummary {
     }
 
     /// One line for the report header.
+    /// What this import's scores can and can't claim.
+    pub fn hedge(&self) -> &'static str {
+        if self.tier >= 2 {
+            IMPORT_HEDGE_ALIGNED
+        } else {
+            IMPORT_HEDGE
+        }
+    }
+
     pub fn tier_label(&self) -> String {
         match self.tier {
             2 => {
@@ -335,6 +344,12 @@ pub const IMPORT_HEDGE: &str = "Scored from the mixed audio: transitions, gaps, 
     clipping and bar structure are measured; beat drift and which track did what are \
     estimates unless the source tracks were aligned to the recording.";
 
+/// The hedge on a Tier 2 import (at least two source tracks aligned).
+pub const IMPORT_HEDGE_ALIGNED: &str = "Scored from the mixed audio with the source tracks \
+    aligned to it: transitions between aligned tracks are attributed and scored like a \
+    Wheelsync recording, except that trims, faders and EQ are unknown. Anything outside \
+    the aligned spans is scored from the audio alone.";
+
 impl SourceAlignment {
     /// "found 1:02–6:40 at +1.6%, 82% confidence" / why it wasn't used.
     pub fn describe(&self) -> String {
@@ -344,12 +359,16 @@ impl SourceAlignment {
                 "found {}–{}{}, {conf}",
                 clock(a),
                 clock(b),
-                self.tempo_ratio
-                    .map_or(String::new(), |r| format!(" at {:+.1}% speed", 100.0 * (r - 1.0)))
+                self.tempo_ratio.map_or(String::new(), |r| format!(
+                    " at {:+.1}% speed",
+                    100.0 * (r - 1.0)
+                ))
             ),
             _ => format!(
                 "not attributed ({}{conf})",
-                self.reason.as_deref().map_or(String::new(), |r| format!("{r}, "))
+                self.reason
+                    .as_deref()
+                    .map_or(String::new(), |r| format!("{r}, "))
             ),
         }
     }
@@ -614,7 +633,7 @@ impl SessionReport {
                 "Imported recording `{}` · {}. {}\n\n",
                 imp.file_name.replace('`', "'"),
                 imp.tier_label(),
-                IMPORT_HEDGE
+                imp.hedge()
             ));
             for s in &imp.sources {
                 md.push_str(&format!("- Source **{}**: {}\n", s.label, s.describe()));

@@ -4,14 +4,20 @@
 //! read back, exported as Markdown and turned into a share card.
 
 use std::sync::Mutex;
+use wheelsync_audio::AudioBuffer;
 use wheelsync_audio::decode::write_wav_pcm16;
 use wheelsync_coach::testkit::*;
 use wheelsync_coach::*;
-use wheelsync_audio::AudioBuffer;
 use wheelsync_core::TrackSource;
 use wheelsync_library::{KIND_IMPORTED, Library, NewTrack, SessionFilter, SessionStatus};
 
-fn track(bpm: f64, seed: u32, bass_hz: Option<f32>, bright: bool, level: Option<f32>) -> AudioBuffer {
+fn track(
+    bpm: f64,
+    seed: u32,
+    bass_hz: Option<f32>,
+    bright: bool,
+    level: Option<f32>,
+) -> AudioBuffer {
     let mut s = Synth::new(bpm, 170.0).patterned(seed);
     if let Some(b) = bass_hz {
         s.bass_hz = b;
@@ -100,7 +106,11 @@ fn an_outside_recording_imports_scores_stores_and_shares() {
         &progress,
     )
     .unwrap();
-    assert!(steps.lock().unwrap().len() >= 3, "{:?}", steps.lock().unwrap());
+    assert!(
+        steps.lock().unwrap().len() >= 3,
+        "{:?}",
+        steps.lock().unwrap()
+    );
 
     // Tier 2: both sources aligned, one attributed blend A → B.
     let imp = report.import.as_ref().unwrap();
@@ -192,7 +202,11 @@ fn a_recording_without_sources_is_scored_audio_only() {
     let drift = t.axis(Axis::BeatDrift).unwrap();
     assert_eq!(drift.score, None);
     assert!(drift.metrics.get("p90_ms").is_none_or(|v| v.is_null()));
-    assert!(report.to_markdown("Imported mix").contains("Tier 1: audio only"));
+    assert!(
+        report
+            .to_markdown("Imported mix")
+            .contains("Tier 1: audio only")
+    );
 }
 
 #[test]

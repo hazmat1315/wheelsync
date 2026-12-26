@@ -130,11 +130,23 @@ fn tier1_finds_the_blend_and_hedges_what_it_cannot_attribute() {
     assert_eq!(r.transitions.len(), 1, "{:#?}", r.transitions);
     let t = &r.transitions[0];
     assert!(t.blend, "{t:#?}");
-    assert!((t.crossover_s - 98.0).abs() < 8.0, "crossover {}", t.crossover_s);
-    assert!(t.start_s > 80.0 && t.end_s < 116.0, "{} – {}", t.start_s, t.end_s);
+    assert!(
+        (t.crossover_s - 98.0).abs() < 8.0,
+        "crossover {}",
+        t.crossover_s
+    );
+    assert!(
+        t.start_s > 80.0 && t.end_s < 116.0,
+        "{} – {}",
+        t.start_s,
+        t.end_s
+    );
     assert_eq!(t.attribution, Attribution::AudioOnly);
     assert_eq!(t.mixed_by, MixedBy::Imported);
-    assert_eq!((t.from_track.label.as_str(), t.to_track.label.as_str()), ("Track 1", "Track 2"));
+    assert_eq!(
+        (t.from_track.label.as_str(), t.to_track.label.as_str()),
+        ("Track 1", "Track 2")
+    );
     assert_eq!((t.from_track.id, t.to_track.id), (None, None));
     // Measured from the audio: no gap, levels compared, clipping checked.
     let dead = axis(t, Axis::DeadAir);
@@ -144,7 +156,11 @@ fn tier1_finds_the_blend_and_hedges_what_it_cannot_attribute() {
     // Hedged: beat drift is an estimate, never scored, and says it can't attribute.
     let drift = axis(t, Axis::BeatDrift);
     assert_eq!(drift.score, None);
-    assert!(drift.headline.starts_with("Estimated"), "{}", drift.headline);
+    assert!(
+        drift.headline.starts_with("Estimated"),
+        "{}",
+        drift.headline
+    );
     assert!(drift.headline.contains("can't be told"));
     assert_eq!(drift.metrics["estimate"], "steady", "{:#?}", drift.metrics);
     assert!(drift.metrics.get("max_ms").is_none() && drift.metrics.get("p90_ms").is_none());
@@ -155,13 +171,19 @@ fn tier1_finds_the_blend_and_hedges_what_it_cannot_attribute() {
     // No deck names, trims or limiter claims anywhere in the card.
     for a in &t.axes {
         let text = format!("{} {:?} {:?}", a.headline, a.findings, a.tips);
-        for banned in ["deck A", "deck B", "Deck A", "Deck B", "trim was", "limiter"] {
+        for banned in [
+            "deck A", "deck B", "Deck A", "Deck B", "trim was", "limiter",
+        ] {
             assert!(!text.contains(banned), "{banned:?} in {text}");
         }
     }
     let imp = r.import.as_ref().unwrap();
     assert_eq!((imp.tier, imp.file_name.as_str()), (1, "set.wav"));
-    assert!(r.notes.iter().any(|n| n.contains("breakdown")), "{:?}", r.notes);
+    assert!(
+        r.notes.iter().any(|n| n.contains("breakdown")),
+        "{:?}",
+        r.notes
+    );
 }
 
 #[test]
@@ -170,13 +192,18 @@ fn tier1_scores_a_gap_as_a_cut_with_dead_air() {
     assert_eq!(r.transitions.len(), 1, "{:#?}", r.transitions);
     let t = &r.transitions[0];
     assert!(!t.blend);
-    assert!((t.start_s - 100.0).abs() < 0.6 && (t.end_s - 103.0).abs() < 0.6, "{t:#?}");
+    assert!(
+        (t.start_s - 100.0).abs() < 0.6 && (t.end_s - 103.0).abs() < 0.6,
+        "{t:#?}"
+    );
     let dead = axis(t, Axis::DeadAir);
     assert!(dead.fault, "{dead:#?}");
     let gap = dead.metrics["total_s"].as_f64().unwrap();
     assert!((gap - 3.0).abs() < 0.6, "{gap}");
     assert!(
-        dead.tips[0].to_lowercase().contains("the outgoing track went quiet"),
+        dead.tips[0]
+            .to_lowercase()
+            .contains("the outgoing track went quiet"),
         "{:?}",
         dead.tips
     );
@@ -185,7 +212,11 @@ fn tier1_scores_a_gap_as_a_cut_with_dead_air() {
 
 #[test]
 fn tier2_aligns_the_sources_and_scores_per_track() {
-    let r = import(&blend_mix(1.0), &[("Alpha", track_a()), ("Bravo", track_b())]).report;
+    let r = import(
+        &blend_mix(1.0),
+        &[("Alpha", track_a()), ("Bravo", track_b())],
+    )
+    .report;
     let imp = r.import.as_ref().unwrap();
     assert_eq!(imp.tier, 2, "{imp:#?}");
     for s in &imp.sources {
@@ -201,14 +232,25 @@ fn tier2_aligns_the_sources_and_scores_per_track() {
     assert!((s0 - 92.0).abs() < 8.0, "B heard from {s0}");
     assert_eq!(r.transitions.len(), 1, "{:#?}", r.transitions);
     let t = &r.transitions[0];
-    assert!(matches!(t.attribution, Attribution::Aligned { confidence } if confidence >= align::USE_CONFIDENCE));
-    assert_eq!((t.from_track.label.as_str(), t.to_track.label.as_str()), ("Alpha", "Bravo"));
-    assert_eq!(t.to_track.id, None, "files outside the library get no track id");
+    assert!(
+        matches!(t.attribution, Attribution::Aligned { confidence } if confidence >= align::USE_CONFIDENCE)
+    );
+    assert_eq!(
+        (t.from_track.label.as_str(), t.to_track.label.as_str()),
+        ("Alpha", "Bravo")
+    );
+    assert_eq!(
+        t.to_track.id, None,
+        "files outside the library get no track id"
+    );
     assert!(t.blend);
     // Beat drift is measured per track now: matched tempos, B on A's bar line.
     let drift = axis(t, Axis::BeatDrift);
     let p90 = drift.metrics["p90_ms"].as_f64().unwrap();
-    assert!(drift.score.is_some() && p90 < 20.0 && !drift.fault, "{drift:#?}");
+    assert!(
+        drift.score.is_some() && p90 < 20.0 && !drift.fault,
+        "{drift:#?}"
+    );
     let phrase = axis(t, Axis::PhraseAlignment);
     assert!(phrase.score.is_some(), "{phrase:#?}");
     let off = phrase.metrics["bar_offset_beats"].as_f64().unwrap();
@@ -225,7 +267,11 @@ fn tier2_aligns_the_sources_and_scores_per_track() {
 #[test]
 fn tier2_attributes_drift_to_the_incoming_track() {
     // B runs 0.8 % fast against A: ≈ 120 ms of slip over the 16 s blend.
-    let r = import(&blend_mix(1.008), &[("Alpha", track_a()), ("Bravo", track_b())]).report;
+    let r = import(
+        &blend_mix(1.008),
+        &[("Alpha", track_a()), ("Bravo", track_b())],
+    )
+    .report;
     assert_eq!(r.import.as_ref().unwrap().tier, 2, "{:#?}", r.import);
     let t = &r.transitions[0];
     let drift = axis(t, Axis::BeatDrift);
@@ -245,10 +291,21 @@ fn an_unmatched_source_is_not_used_and_the_report_degrades_to_tier1() {
     let imp = r.import.as_ref().unwrap();
     assert_eq!(imp.tier, 1, "{imp:#?}");
     let charlie = &imp.sources[1];
-    assert!(!charlie.used && charlie.confidence < align::USE_CONFIDENCE, "{charlie:#?}");
+    assert!(
+        !charlie.used && charlie.confidence < align::USE_CONFIDENCE,
+        "{charlie:#?}"
+    );
     assert!(charlie.reason.is_some());
-    assert!(imp.sources[0].used, "Alpha is in the mix: {:#?}", imp.sources[0]);
-    assert!(r.notes.iter().any(|n| n.contains("Only one source track")), "{:?}", r.notes);
+    assert!(
+        imp.sources[0].used,
+        "Alpha is in the mix: {:#?}",
+        imp.sources[0]
+    );
+    assert!(
+        r.notes.iter().any(|n| n.contains("Only one source track")),
+        "{:?}",
+        r.notes
+    );
     assert_eq!(r.transitions.len(), 1);
     let t = &r.transitions[0];
     assert_eq!(t.attribution, Attribution::AudioOnly);
@@ -270,12 +327,19 @@ fn hedged_axes_render_only_hedged_tips() {
     ] {
         drift.metrics["estimate"] = est.into();
         let tip = card_tip(&drift, t, 3).unwrap();
-        assert_eq!((tip.context.as_str(), tip.severity), ("audio_only", sev), "{tip:#?}");
+        assert_eq!(
+            (tip.context.as_str(), tip.severity),
+            ("audio_only", sev),
+            "{tip:#?}"
+        );
         assert!(!tip.what_happened.contains('{') && !tip.fix.contains('{'));
         assert!(!tip.what_happened.contains("incoming track"), "{tip:#?}");
     }
     drift.metrics["estimate"] = "unclear".into();
-    assert!(card_tip(&drift, t, 0).is_none(), "nothing to say about an unclear estimate");
+    assert!(
+        card_tip(&drift, t, 0).is_none(),
+        "nothing to say about an unclear estimate"
+    );
     // The blend's unattributed phrase estimate carries no tip either.
     assert!(card_tip(axis(t, Axis::PhraseAlignment), t, 0).is_none());
     // A Tier 1 card never gets a control-log context for a measured axis.
@@ -294,7 +358,10 @@ fn convert_rejects_short_and_unreadable_files() {
     let short = dir.path().join("short.wav");
     write_wav_pcm16(&short, &synth_audio(&Synth::new(128.0, 20.0))).unwrap();
     let out = dir.path().join("s1");
-    assert!(matches!(convert(&short, &out, &|_| {}), Err(ImportError::TooShort(_))));
+    assert!(matches!(
+        convert(&short, &out, &|_| {}),
+        Err(ImportError::TooShort(_))
+    ));
     assert!(!out.join(WAV_FILE).exists(), "nothing left behind");
     let junk = dir.path().join("junk.mp3");
     std::fs::write(&junk, b"not audio at all").unwrap();
@@ -309,9 +376,11 @@ fn level_fit_recovers_the_mixture() {
     let b = [0.1f32, 0.2, 0.4, 0.3, 0.2, 0.1];
     let mix: [f32; NB] = std::array::from_fn(|i| 0.25 * a[i] + 0.81 * b[i]);
     let w = fit_levels(&mix, &[a, b]);
-    assert!((w[0] - 0.25).abs() < 1e-3 && (w[1] - 0.81).abs() < 1e-3, "{w:?}");
+    assert!(
+        (w[0] - 0.25).abs() < 1e-3 && (w[1] - 0.81).abs() < 1e-3,
+        "{w:?}"
+    );
     // A source that isn't there gets zero weight, never negative.
     let w = fit_levels(&a, &[a, b]);
     assert!((w[0] - 1.0).abs() < 1e-3 && w[1].abs() < 1e-3, "{w:?}");
 }
-

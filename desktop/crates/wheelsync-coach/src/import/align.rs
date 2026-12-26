@@ -154,7 +154,11 @@ impl Alignment {
         if a.len() >= 2 && t >= a[0].0 && t <= a[a.len() - 1].0 {
             let i = a.partition_point(|p| p.0 <= t).clamp(1, a.len() - 1);
             let (p, q) = (a[i - 1], a[i]);
-            let f = if q.0 > p.0 { (t - p.0) / (q.0 - p.0) } else { 0.0 };
+            let f = if q.0 > p.0 {
+                (t - p.0) / (q.0 - p.0)
+            } else {
+                0.0
+            };
             return p.1 + f * (q.1 - p.1);
         }
         self.line.0 + self.line.1 * t
@@ -206,7 +210,13 @@ impl Alignment {
 }
 
 /// The confidence formula (module docs), exposed for tests of the policy.
-pub fn confidence(peak_z: f32, span_s: f64, match_median: f32, fine_share: f32, uniqueness: f32) -> f32 {
+pub fn confidence(
+    peak_z: f32,
+    span_s: f64,
+    match_median: f32,
+    fine_share: f32,
+    uniqueness: f32,
+) -> f32 {
     let c = |x: f32| x.clamp(0.0, 1.0);
     let base = 0.35 * c((peak_z - 5.0) / 10.0)
         + 0.25 * c((span_s / 90.0) as f32)
@@ -257,7 +267,9 @@ fn lerp_frames(z: &[[f32; DIM]], pos: f64) -> [f32; DIM] {
 fn stretched(src_z: &[[f32; DIM]], r: f64, src_hop: f64, mix_hop: f64) -> Vec<[f32; DIM]> {
     let step = r * mix_hop / src_hop;
     let n = ((src_z.len() as f64 - 1.0) / step).floor().max(0.0) as usize;
-    (0..n).map(|k| lerp_frames(src_z, k as f64 * step)).collect()
+    (0..n)
+        .map(|k| lerp_frames(src_z, k as f64 * step))
+        .collect()
 }
 
 /// Cross-correlation of the mix with a stretched source, every lag: entry `τ mod l` is
@@ -327,18 +339,26 @@ fn peak_of(c: &[f32], n_mix: usize, m: usize, hop_s: f64) -> Option<Peak> {
     Some(Peak {
         lag: best,
         z: top / mad,
-        uniqueness: if second > med { top / (second - med) } else { 99.0 },
+        uniqueness: if second > med {
+            top / (second - med)
+        } else {
+            99.0
+        },
     })
 }
 
 /// Local match per mix frame over the aligned stretch.
+#[allow(clippy::needless_range_loop)] // `t` and `j` index two arrays at an offset.
 fn presence(mix_z: &[[f32; DIM]], src: &[[f32; DIM]], lag: i64) -> Vec<f32> {
     let n = mix_z.len();
     let mut out = vec![0.0f32; n];
     let lo = lag.max(0) as usize;
     let hi = ((lag + src.len() as i64).max(0) as usize).min(n);
     for t in lo..hi {
-        let (a, b) = (t.saturating_sub(LOCAL_HALF).max(lo), (t + LOCAL_HALF + 1).min(hi));
+        let (a, b) = (
+            t.saturating_sub(LOCAL_HALF).max(lo),
+            (t + LOCAL_HALF + 1).min(hi),
+        );
         if b - a < LOCAL_HALF {
             continue;
         }
@@ -454,8 +474,11 @@ fn fine_anchor(
     Ok((z >= 3.0 && !edge).then_some((pos + best_d, z)))
 }
 
+/// A fitted line (slope, intercept) and the points it kept.
+type LineFit = ((f64, f64), Vec<(f64, f64)>);
+
 /// Least-squares line through points, with one round of outlier rejection.
-fn robust_line(pts: &[(f64, f64)]) -> Option<((f64, f64), Vec<(f64, f64)>)> {
+fn robust_line(pts: &[(f64, f64)]) -> Option<LineFit> {
     let fit = |p: &[(f64, f64)]| -> Option<(f64, f64)> {
         if p.len() < 2 {
             return None;
@@ -521,13 +544,11 @@ pub fn align(
         try_ratio(r, &mut best);
     }
     // Without a tempo, refine the 1 % grid's winner in 0.1 % steps.
-    if !tempo_known {
-        if let Some(r0) = best.as_ref().map(|b| b.0) {
-            for k in -6..=6 {
-                let r = r0 * (1.0 + k as f64 * 0.001);
-                if k != 0 && (r - 1.0).abs() <= MAX_PITCH {
-                    try_ratio(r, &mut best);
-                }
+    if !tempo_known && let Some(r0) = best.as_ref().map(|b| b.0) {
+        for k in -6..=6 {
+            let r = r0 * (1.0 + k as f64 * 0.001);
+            if k != 0 && (r - 1.0).abs() <= MAX_PITCH {
+                try_ratio(r, &mut best);
             }
         }
     }
@@ -557,28 +578,29 @@ pub fn align(
         out.reason = Some("not heard anywhere in the recording".into());
         return Ok(out);
     };
-    let mut inside: Vec<f32> = out.presence[(s0 / hop) as usize..=((s1 / hop) as usize).min(n - 1)]
-        .to_vec();
+    let mut inside: Vec<f32> =
+        out.presence[(s0 / hop) as usize..=((s1 / hop) as usize).min(n - 1)].to_vec();
     out.match_median = median(&mut inside);
     // Fine anchors: a first pass from the coarse map, a second from its fitted line (a
     // coarse speed error grows along the span and would push late anchors a beat off).
-    let mut fine = |predict: &dyn Fn(f64) -> f64, speed: f64| -> Result<(usize, Vec<(f64, f64)>), WavError> {
-        let mut tried = 0usize;
-        let mut pts: Vec<(f64, f64)> = Vec::new();
-        let mut t = s0;
-        while t + ANCHOR_WINDOW_S <= s1 + 1e-9 {
-            tried += 1;
-            let p = predict(t);
-            if p >= 0.0
-                && p + ANCHOR_WINDOW_S * speed <= src.audio.duration_s()
-                && let Some((pos, _z)) = fine_anchor(mix_wav, &src.audio, t, p, speed)?
-            {
-                pts.push((t, pos));
+    let mut fine =
+        |predict: &dyn Fn(f64) -> f64, speed: f64| -> Result<(usize, Vec<(f64, f64)>), WavError> {
+            let mut tried = 0usize;
+            let mut pts: Vec<(f64, f64)> = Vec::new();
+            let mut t = s0;
+            while t + ANCHOR_WINDOW_S <= s1 + 1e-9 {
+                tried += 1;
+                let p = predict(t);
+                if p >= 0.0
+                    && p + ANCHOR_WINDOW_S * speed <= src.audio.duration_s()
+                    && let Some((pos, _z)) = fine_anchor(mix_wav, &src.audio, t, p, speed)?
+                {
+                    pts.push((t, pos));
+                }
+                t += ANCHOR_STEP_S;
             }
-            t += ANCHOR_STEP_S;
-        }
-        Ok((tried, pts))
-    };
+            Ok((tried, pts))
+        };
     let (mut tried, mut pts) = fine(&coarse_pos, ratio)?;
     if let Some((line, kept)) = robust_line(&pts)
         && kept.len() >= 3
@@ -678,7 +700,10 @@ mod tests {
         assert!((a.position(11.0) - 21.02).abs() < 1e-9);
         assert!((a.speed(11.0) - 1.02).abs() < 1e-9);
         assert!((a.speed(13.0) - 1.0).abs() < 1e-9);
-        assert!((a.position(30.0) - 40.0).abs() < 1e-9, "line outside the anchors");
+        assert!(
+            (a.position(30.0) - 40.0).abs() < 1e-9,
+            "line outside the anchors"
+        );
     }
 
     #[test]
@@ -687,7 +712,10 @@ mod tests {
         assert!(r.iter().any(|x| (x - 128.0 / 126.0).abs() < 1e-3), "{r:?}");
         assert!(r.iter().all(|x| (x - 1.0).abs() <= MAX_PITCH + 1e-9));
         // Deduplicated: 128 and 128.02 (and 64 × 2) collapse together, ±0.1 % around.
-        let near = r.iter().filter(|x| (*x - 128.0 / 126.0).abs() < 0.002).count();
+        let near = r
+            .iter()
+            .filter(|x| (*x - 128.0 / 126.0).abs() < 0.002)
+            .count();
         assert_eq!(near, 3, "{r:?}");
         // No tempo to go on: a 1 % grid over the pitch range.
         assert_eq!(candidate_ratios(&[], Some(126.0)).len(), 21);

@@ -141,6 +141,33 @@ fn main() {
         &wheelsync_ui::share_card::render(&card, &wheelsync_ui::theme::Theme::default()),
     );
 
+    // Phase 3: an imported mix, scored from the audio alone (Tier 1) and with its
+    // source tracks aligned (Tier 2), and the import dialog.
+    let tmp = std::env::temp_dir().join("wheelsync-demo-import");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut files = None;
+    for (aligned, name) in [
+        (false, "13-coach-imported-tier1.png"),
+        (true, "14-coach-imported-tier2.png"),
+    ] {
+        let (rows, report, set, sources) = demo::imported_session(&tmp, aligned);
+        app.preview_coach(rows, report);
+        write_png(&out_dir.join(name), &shoot(&mut app, &mut off, 6));
+        // Scrolled down to the transition card.
+        app.preview_coach_scroll(240.0);
+        let scrolled = name.replace(".png", "-card.png");
+        write_png(&out_dir.join(scrolled), &shoot(&mut app, &mut off, 6));
+        app.preview_coach_scroll(0.0);
+        files = Some((set, sources));
+    }
+    let (set, sources) = files.unwrap();
+    app.preview_import(tmp.clone(), set, sources);
+    write_png(
+        &out_dir.join("15-coach-import-dialog.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
     // 4. First run: empty library, nothing connected.
     let first = demo::build(Scene::FirstRun, conf);
     let mut off = Offscreen::new(w, h, 1.0);

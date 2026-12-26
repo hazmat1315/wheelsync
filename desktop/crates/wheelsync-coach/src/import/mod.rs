@@ -369,7 +369,10 @@ fn timeline(mix: &Frames, used: &[&Found], duration_s: f64) -> Vec<TimelineFrame
             });
             TimelineFrame {
                 t_s: t,
-                master_peak: mix.power.get(mi).map_or(0.0, |p| p.iter().sum::<f32>().sqrt()),
+                master_peak: mix
+                    .power
+                    .get(mi)
+                    .map_or(0.0, |p| p.iter().sum::<f32>().sqrt()),
                 decks,
             }
         })
@@ -377,7 +380,9 @@ fn timeline(mix: &Frames, used: &[&Found], duration_s: f64) -> Vec<TimelineFrame
 }
 
 /// Stream the recording once: loudness, frame features, tempo per region.
-fn listen(wav: &mut WavReader) -> Result<(crate::measure::LoudnessMap, Frames, Vec<f64>), AnalyseError> {
+fn listen(
+    wav: &mut WavReader,
+) -> Result<(crate::measure::LoudnessMap, Frames, Vec<f64>), AnalyseError> {
     let sr = wav.sample_rate;
     let mut meter = LoudnessMeter::new(sr);
     let mut ext = FrameExtractor::new(sr);
@@ -463,7 +468,10 @@ pub fn analyse_imported(
     let mut wav = WavReader::open(&session.wav_path())?;
     progress("Listening to the mix…");
     let (loudness, mix_frames, region_bpms) = listen(&mut wav)?;
-    let duration = session.duration_s.min(wav.duration_s()).max(mix_frames.duration_s());
+    let duration = session
+        .duration_s
+        .min(wav.duration_s())
+        .max(mix_frames.duration_s());
     progress("Finding transitions…");
     let changes = novelty::detect(&mix_frames, &loudness);
     let t1 = novelty::segments(&changes, duration);
@@ -526,7 +534,10 @@ pub fn analyse_imported(
             // Both tracks must still match where they are said to play.
             let mean_presence = |f: &Found, a: f64, b: f64| {
                 let n = ((b - a) / 0.5).max(1.0) as usize;
-                (0..n).map(|k| f.alignment.presence_at(a + k as f64 * 0.5)).sum::<f32>() / n as f32
+                (0..n)
+                    .map(|k| f.alignment.presence_at(a + k as f64 * 0.5))
+                    .sum::<f32>()
+                    / n as f32
             };
             let ok_out = mean_presence(fo, seg.pre.0, seg.crossover_s) >= 0.8 * align::PRESENT;
             let ok_in = mean_presence(fi, seg.crossover_s, seg.post.1) >= 0.8 * align::PRESENT;
@@ -658,7 +669,10 @@ pub fn analyse_imported(
         (!v.is_empty()).then(|| (v.iter().sum::<f32>() / v.len() as f32 * 10.0).round() / 10.0)
     };
     let (energy, energy_notes) = energy(&loudness);
-    let tier = if cards.iter().any(|c| matches!(c.attribution, Attribution::Aligned { .. })) {
+    let tier = if cards
+        .iter()
+        .any(|c| matches!(c.attribution, Attribution::Aligned { .. }))
+    {
         2
     } else {
         1

@@ -221,10 +221,6 @@ fn mean_vec(z: &[[f32; DIM]]) -> Option<[f32; DIM]> {
     Some(m)
 }
 
-fn dist(a: &[f32; DIM], b: &[f32; DIM]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>().sqrt()
-}
-
 /// A gap of near-silence (≥ 1 s) within `[t0, t1]`: (start, end) of the longest.
 fn silent_gap(loud: &LoudnessMap, t0: f64, t1: f64) -> Option<(f64, f64)> {
     let w = crate::measure::WINDOW_S;
@@ -309,7 +305,12 @@ fn place(x: &[[f32; DIM]], loud: &LoudnessMap, p: usize, lo: f64, hi: f64) -> Ch
         // Projection of each second onto the before → after axis: 0 = before, 1 = after.
         let raw: Vec<f64> = (i0..i1)
             .map(|i| {
-                let p: f32 = x[i].iter().zip(&mb).zip(&axis).map(|((v, b), d)| (v - b) * d).sum();
+                let p: f32 = x[i]
+                    .iter()
+                    .zip(&mb)
+                    .zip(&axis)
+                    .map(|((v, b), d)| (v - b) * d)
+                    .sum();
                 (p / len2).clamp(-0.5, 1.5) as f64
             })
             .collect();
@@ -431,7 +432,9 @@ mod tests {
 
     #[test]
     fn novelty_peaks_at_the_change_between_two_steady_sounds() {
-        let x: Vec<[f32; DIM]> = (0..200).map(|i| unit(if i < 120 { 0 } else { 5 })).collect();
+        let x: Vec<[f32; DIM]> = (0..200)
+            .map(|i| unit(if i < 120 { 0 } else { 5 }))
+            .collect();
         let n = novelty(&x);
         let ps = peaks(&n, &x);
         assert_eq!(ps, vec![120], "{:?}", &n[110..130]);

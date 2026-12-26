@@ -216,7 +216,9 @@ impl FrameExtractor {
             self.frame(start - self.base);
             self.next += 1;
         }
-        let keep_from = (self.next * self.hop).saturating_sub(self.base).min(self.buf.len());
+        let keep_from = (self.next * self.hop)
+            .saturating_sub(self.base)
+            .min(self.buf.len());
         self.buf.drain(..keep_from);
         self.base += keep_from;
     }
@@ -226,7 +228,8 @@ impl FrameExtractor {
             let v = self.buf.get(at + i).copied().unwrap_or(0.0);
             *c = Complex::new(v * self.window[i], 0.0);
         }
-        self.fft.process_with_scratch(&mut self.x, &mut self.scratch);
+        self.fft
+            .process_with_scratch(&mut self.x, &mut self.scratch);
         let n = FFT / 2 + 1;
         let mut chroma = [0.0f32; 12];
         let mut power = [0.0f32; NB];

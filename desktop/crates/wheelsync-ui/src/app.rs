@@ -326,6 +326,19 @@ impl WheelsyncApp {
         self.coach.preview_mode(mode);
     }
 
+    /// Scroll the Coach report card to `y` points.
+    #[doc(hidden)]
+    pub fn preview_coach_scroll(&mut self, y: f32) {
+        self.coach.preview_scroll = Some(y);
+    }
+
+    /// Open the Coach's "Import a mix" dialog on `dir` with a selection.
+    #[doc(hidden)]
+    pub fn preview_import(&mut self, dir: PathBuf, mix: PathBuf, sources: Vec<PathBuf>) {
+        self.tab = Tab::Coach;
+        self.coach.preview_import(dir, mix, sources);
+    }
+
     /// Open the guided first mix walkthrough (its first step).
     #[doc(hidden)]
     pub fn preview_guided(&mut self) {

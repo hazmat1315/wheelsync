@@ -552,7 +552,10 @@ pub fn clipping(c: &Ctx) -> AxisReport {
                 s.true_peak_dbtp
             )
         } else if !known {
-            format!("Clean: peak {:.1} dBTP, never above −1 dBFS", s.true_peak_dbtp)
+            format!(
+                "Clean: peak {:.1} dBTP, never above −1 dBFS",
+                s.true_peak_dbtp
+            )
         } else if s.limiter_fraction > 0.0 || s.hard_clips > 0 {
             format!(
                 "Limiter on {:.0}% of it, {} hard clips, peak {:.1} dBTP",

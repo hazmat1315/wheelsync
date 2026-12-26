@@ -734,6 +734,94 @@ pub fn coach_sessions() -> (
     (sessions, report)
 }
 
+/// A real imported session for the Phase 3 previews: a two-track synthetic mix (128 BPM
+/// into a 124 BPM record pitched up, a 16 s blend) written to `dir` as if exported from
+/// another DJ app, then imported and analysed — with both source tracks when `aligned`
+/// (Tier 2), from the audio alone otherwise (Tier 1). Returns the session list (one row)
+/// and its report, plus the mix and source file paths.
+pub fn imported_session(
+    dir: &Path,
+    aligned: bool,
+) -> (
+    Vec<wheelsync_library::SessionRow>,
+    wheelsync_coach::SessionReport,
+    PathBuf,
+    Vec<PathBuf>,
+) {
+    use wheelsync_audio::decode::write_wav_pcm16;
+    use wheelsync_coach::testkit::{MixPart, Synth, fade, render_mix, synth_audio};
+    std::fs::create_dir_all(dir).unwrap();
+    let a = synth_audio(&Synth::new(128.0, 170.0).patterned(11));
+    let b = {
+        let mut s = Synth::new(124.0, 170.0).patterned(29);
+        s.bass_hz = 73.42;
+        s.level = 0.42;
+        s.bright = true;
+        synth_audio(&s)
+    };
+    let mix = render_mix(
+        &[
+            MixPart {
+                audio: &a,
+                at_s: 0.0,
+                src_start_s: 0.0,
+                speed: 1.0,
+                gain: Box::new(fade(90.0, 106.0, false)),
+            },
+            MixPart {
+                audio: &b,
+                at_s: 45.0 * 4.0 * 60.0 / 128.0,
+                src_start_s: 0.0,
+                speed: 128.0 / 124.0,
+                gain: Box::new(fade(90.0, 106.0, true)),
+            },
+        ],
+        200.0,
+    );
+    let set = dir.join("Saturday warm-up (rekordbox export).wav");
+    let (pa, pb) = (
+        dir.join("Night Drive - Kiko.wav"),
+        dir.join("Glasshouse - Mera.wav"),
+    );
+    write_wav_pcm16(&set, &mix).unwrap();
+    write_wav_pcm16(&pa, &a).unwrap();
+    write_wav_pcm16(&pb, &b).unwrap();
+    let sources = vec![pa, pb];
+    let library = Mutex::new(Library::open_in_memory().unwrap());
+    let srcs = if aligned {
+        sources
+            .iter()
+            .map(|p| wheelsync_coach::SourceTrack {
+                path: p.clone(),
+                library_id: None,
+                title: p
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(" - ", " – "),
+                artist: String::new(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (_, report) = wheelsync_coach::practice::import_mix(
+        &library,
+        &dir.join(if aligned {
+            "sessions-t2"
+        } else {
+            "sessions-t1"
+        }),
+        &set,
+        srcs,
+        &wheelsync_coach::DEFAULT_WEIGHTS,
+        &|_| {},
+    )
+    .expect("import the demo mix");
+    let rows = library.lock().unwrap().list_sessions().unwrap();
+    (rows, report, set, sources)
+}
+
 /// A few weeks of analysed practice (free mixes and drills over three track pairs) in
 /// `lib`, ending at `now`, for the Coach progress dashboard and library filters.
 pub fn seed_coach_history(lib: &Library, now: i64) {
