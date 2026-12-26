@@ -9,6 +9,7 @@ order = 4
 name = "Harmonic Mixing"
 blurb = "Some tracks sound great together and others sound sour, and a lot of that comes down to musical key. This pack teaches the Camelot wheel, a simple way to find tracks in compatible keys, and how to mix between keys that do not match. You will build runs from your own library and check them by ear."
 skills = ["camelot_wheel", "key_compatible_selection", "clash_management"]
+skill_names = ["Camelot wheel", "Key-compatible selection", "Clash management"]
 scored_by = ["key_clash"]
 
 [[lesson]]
@@ -36,6 +37,11 @@ intro = "Now you apply the wheel to your own music. Using the key column in your
 body = "TODO"
 scored_by = ["key_clash"]
 
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 4
+
 [[lesson]]
 id = "harmonic_mixing.ears_over_labels"
 title = "Trusting your ears over the label"
@@ -53,6 +59,12 @@ intro = "Sometimes the right next track is in the wrong key. You will learn the 
 body = "TODO"
 scored_by = ["key_clash", "phrase_alignment"]
 
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 2
+axes = ["phrase_alignment"]
+
 [[lesson]]
 id = "harmonic_mixing.mood_shift"
 title = "Shifting mood with major and minor"
@@ -61,3 +73,8 @@ skill = "camelot_wheel"
 intro = "Switching letter at the same Camelot number keeps the notes compatible but changes the mood. You will try this move in both directions and listen to how it changes the feel of a transition."
 body = "TODO"
 scored_by = ["key_clash"]
+
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 2

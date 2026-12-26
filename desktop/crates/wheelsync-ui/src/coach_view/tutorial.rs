@@ -79,13 +79,16 @@ impl CoachView {
                 let Some(engine) = self.engine.clone() else {
                     return;
                 };
-                match practice::start_kind(
+                // The walkthrough is lesson 1 of the course: grade it as such.
+                let lesson = wheelsync_coach::curriculum::guided_lesson().id.clone();
+                match practice::start_lesson(
                     engine,
                     &self.library,
                     &self.root,
                     settings,
                     KIND_GUIDED,
                     None,
+                    Some(&lesson),
                 ) {
                     Ok(p) => {
                         if let Some(gs) = self.guided.as_mut() {

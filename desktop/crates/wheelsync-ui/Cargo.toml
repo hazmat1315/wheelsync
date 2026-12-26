@@ -20,6 +20,8 @@ tracing.workspace = true
 # eframe/egui: immediate-mode, cross-platform (macOS/Windows/Linux) with a small
 # dependency surface. Only the glow (OpenGL) renderer + X11/Wayland backends are enabled.
 eframe.workspace = true
+# Share-card PNG export (pure Rust encoder; already in the tree for the screenshots).
+png = "0.18"
 
 [features]
 # Offline demo scene (synthetic tracks, fake YouTube, pretend iPad) for the screenshot
@@ -28,7 +30,6 @@ demo = []
 
 [dev-dependencies]
 tempfile.workspace = true
-png = "0.18"
 
 [[example]]
 name = "screenshots"

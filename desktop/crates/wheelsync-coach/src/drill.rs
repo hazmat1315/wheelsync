@@ -462,6 +462,7 @@ mod tests {
             axes,
             overall: Some(overall),
             key_warning: None,
+            key_check: true,
             drift_point_s: None,
             from_position_s: None,
             to_position_s: None,

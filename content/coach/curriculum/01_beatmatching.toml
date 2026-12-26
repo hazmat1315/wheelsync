@@ -7,7 +7,22 @@ order = 1
 name = "Beatmatching by Ear"
 blurb = "Learn to lock two tracks together using only your ears, the pitch fader and the jog wheel. Sync is a great tool, but knowing how to match by ear means you can fix any blend when something drifts. This pack takes you from hearing a flam to holding a 32 bar blend with no help."
 skills = ["tempo_matching", "phase_alignment", "headphone_cueing"]
+skill_names = ["Tempo matching", "Phase alignment", "Headphone cueing"]
 scored_by = ["beat_drift"]
+
+[[lesson]]
+id = "beatmatching.first_mix"
+title = "Your first guided mix"
+objective = "Cue a track in your headphones, start it on a phrase line and blend it in while the coach walks you through each step."
+skill = "headphone_cueing"
+intro = "Before any drills, you will do one complete mix from start to finish with the coach beside you. It picks two tracks with close tempos, matches their speed for you and tells you what to do at each step. At the end you get your first report card."
+body = "TODO"
+scored_by = ["phrase_alignment"]
+
+[lesson.practice]
+mode = "guided"
+pass_band = "any"
+pass_count = 1
 
 [[lesson]]
 id = "beatmatching.hear_the_flam"
@@ -34,6 +49,13 @@ intro = "A clean start makes the rest of the beatmatch easier. You will cue a tr
 body = "TODO"
 scored_by = ["beat_drift"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "beatmatching.which_is_faster"
 title = "Which track is faster?"
@@ -42,6 +64,13 @@ skill = "tempo_matching"
 intro = "This is the core skill of beatmatching. You will listen to two tracks at slightly different tempos and decide which one is faster, then correct it with the pitch fader. The coach will tell you whether you moved it the right way."
 body = "TODO"
 scored_by = ["beat_drift"]
+
+[lesson.practice]
+mode = "drill"
+drill = "blind"
+reps = 4
+pass_band = "mild"
+pass_count = 3
 
 [[lesson]]
 id = "beatmatching.nudge_vs_pitch"
@@ -52,6 +81,13 @@ intro = "The jog wheel moves the beat, the pitch fader changes the speed. If you
 body = "TODO"
 scored_by = ["beat_drift"]
 
+[lesson.practice]
+mode = "drill"
+drill = "tempo_ladder"
+reps = 3
+pass_band = "mild"
+pass_count = 2
+
 [[lesson]]
 id = "beatmatching.blind_match"
 title = "Blind beatmatch"
@@ -60,6 +96,13 @@ skill = "tempo_matching"
 intro = "Now the training wheels come off. The display is hidden and you have only your ears. The coach measures how long the beats stay together once you let go of the controls."
 body = "TODO"
 scored_by = ["beat_drift"]
+
+[lesson.practice]
+mode = "drill"
+drill = "blind"
+reps = 4
+pass_band = "none"
+pass_count = 3
 
 [[lesson]]
 id = "beatmatching.tempo_ladder"
@@ -70,6 +113,13 @@ intro = "Matching tracks a fraction of a BPM apart is a different feel from matc
 body = "TODO"
 scored_by = ["beat_drift"]
 
+[lesson.practice]
+mode = "drill"
+drill = "tempo_ladder"
+reps = 6
+pass_band = "none"
+pass_count = 4
+
 [[lesson]]
 id = "beatmatching.long_hold"
 title = "Holding a 32 bar blend"
@@ -78,3 +128,10 @@ skill = "phase_alignment"
 intro = "Short blends hide small tempo errors, long ones expose them. In this lesson you will hold a full 32 bar blend and keep an ear on it the whole way, correcting early before anyone else could hear it."
 body = "TODO"
 scored_by = ["beat_drift"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2

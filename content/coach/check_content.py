@@ -138,6 +138,54 @@ def check_tips(severities: set[str]) -> dict[str, Counter]:
     return counts
 
 
+PRACTICE_MODES = {"drill", "free", "guided"}
+DRILLS = {"loop", "tempo_ladder", "blind"}
+PASS_BANDS = {"none", "mild", "any"}
+MAX_REPS = 8  # wheelsync-coach drill::MAX_REPS
+
+
+def check_practice(w: str, les: dict) -> None:
+    """`[lesson.practice]`: how a lesson is practised and passed (see README)."""
+    p = les.get("practice")
+    scored = les.get("scored_by", [])
+    if p is None:
+        if scored:
+            err(w, "scored_by set but no [lesson.practice]")
+        return
+    allowed = {"mode", "drill", "reps", "pass_band", "pass_count", "axes"}
+    for k in p:
+        if k not in allowed:
+            err(w, f"practice: unknown field {k}")
+    mode = p.get("mode")
+    if mode not in PRACTICE_MODES:
+        err(w, f"practice: mode {mode!r} not in {sorted(PRACTICE_MODES)}")
+    if not scored:
+        err(w, "practice needs scored_by axes")
+    if p.get("pass_band") not in PASS_BANDS:
+        err(w, f"practice: pass_band {p.get('pass_band')!r} not in {sorted(PASS_BANDS)}")
+    count = p.get("pass_count")
+    if not isinstance(count, int) or count < 1:
+        err(w, "practice: pass_count must be a positive integer")
+    for a in p.get("axes", []):
+        if a not in scored:
+            err(w, f"practice: axes entry {a} not in the lesson's scored_by")
+    if mode == "drill":
+        if p.get("drill") not in DRILLS:
+            err(w, f"practice: drill {p.get('drill')!r} not in {sorted(DRILLS)}")
+        reps = p.get("reps")
+        if not isinstance(reps, int) or not 1 <= reps <= MAX_REPS:
+            err(w, f"practice: reps must be 1 to {MAX_REPS}")
+        elif isinstance(count, int) and count > reps:
+            err(w, "practice: pass_count exceeds reps")
+    else:
+        for k in ("drill", "reps"):
+            if k in p:
+                err(w, f"practice: {k} only applies to drill mode")
+
+
+guided_total = [0]
+
+
 def check_curriculum() -> list[tuple[str, str, int]]:
     packs = []
     files = sorted((ROOT / "curriculum").glob("*.toml"))
@@ -152,6 +200,9 @@ def check_curriculum() -> list[tuple[str, str, int]]:
         for field in ("id", "order", "name", "blurb", "skills"):
             if field not in pack:
                 err(fname, f"pack missing {field}")
+        names = pack.get("skill_names")
+        if names is not None and len(names) != len(pack.get("skills", [])):
+            err(fname, "skill_names must match skills one to one")
         n = sentences(pack.get("blurb", ""))
         if not 2 <= n <= 3:
             err(fname, f"blurb has {n} sentences (want 2 to 3)")
@@ -182,7 +233,14 @@ def check_curriculum() -> list[tuple[str, str, int]]:
             for a in les.get("scored_by", []):
                 if a not in AXES:
                     err(w, f"scored_by unknown axis {a}")
+            check_practice(w, les)
+        guided = sum(
+            1 for les in lessons if les.get("practice", {}).get("mode") == "guided"
+        )
+        guided_total[0] += guided
         packs.append((pack.get("id", "?"), pack.get("name", "?"), len(lessons)))
+    if guided_total[0] != 1:
+        err("curriculum", f"{guided_total[0]} guided lessons (want exactly 1)")
     return packs
 
 

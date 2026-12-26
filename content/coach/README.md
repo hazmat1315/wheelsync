@@ -140,7 +140,7 @@ instead of asserting.
 Tables `first_mix`, `first_mix_short`, `record_prompt`, each with `lines` (array
 of strings) rendered in order as one coach message. `first_mix` is 3 to 5 lines.
 
-## curriculum/NN_<pack>.toml (Phase 2 skeleton)
+## curriculum/NN_<pack>.toml (Phase 2 lesson packs)
 
 `[pack]`:
 
@@ -151,6 +151,7 @@ of strings) rendered in order as one coach message. `first_mix` is 3 to 5 lines.
 | `name` | display name |
 | `blurb` | 2 to 3 sentences |
 | `skills` | skill ids taught in this pack |
+| `skill_names` | optional; display names, one per `skills` entry, same order |
 | `scored_by` | existing axis ids the pack's drills can be scored on (may be empty) |
 | `planned_axes` | optional; future axes from the spec that do not exist yet (`spectral_overlap`, `fx_timing`, `xfader_timing`) |
 
@@ -166,8 +167,24 @@ of strings) rendered in order as one coach message. `first_mix` is 3 to 5 lines.
 | `body` | `"TODO"` for now; full lesson content comes later |
 | `scored_by` | optional; axis ids used to score this lesson's drill |
 
-Pass criteria, demo assets and drill specs (spec section 3.1: goal, demo, drill
-spec, pass criteria) are intentionally left out until the drill engine (1.2) exists.
+`[lesson.practice]` (Phase 2, optional): how the lesson is practised and passed.
+Every lesson with `scored_by` must have one; lessons without one are reading lessons
+the learner marks done. Read by `desktop/crates/wheelsync-coach/src/curriculum.rs`.
+
+| field | meaning |
+|---|---|
+| `mode` | `drill` (one of the practice drills), `free` (a free practice recording) or `guided` (the guided first mix; exactly one lesson in the course) |
+| `drill` | drill mode only: `loop`, `tempo_ladder` or `blind` |
+| `reps` | drill mode only: reps per attempt, 1 to 8 |
+| `pass_band` | the band every gated axis must reach for a rep or transition to pass: `none` (clean), `mild` (anything but `bad`) or `any` (completing it is enough). Bands use the same per-axis calibration as the tips, so "clean" here and on the report card agree |
+| `pass_count` | reps (drill) or transitions (free, guided) that must pass; at most `reps` |
+| `axes` | optional subset of `scored_by` that gates passing (default: all of `scored_by`). The lesson's report still highlights every `scored_by` axis |
+
+`key_clash` in a gate means "no likely key clash warning" (it is a check, not a
+score). Skills whose lessons are only reading or key checks top out at bronze mastery,
+because the coach can't measure them.
+
+Demo assets and full lesson bodies (`body`) are still to come.
 
 ## Writing rules for new copy
 

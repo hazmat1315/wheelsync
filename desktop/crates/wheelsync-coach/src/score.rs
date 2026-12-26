@@ -927,23 +927,37 @@ pub fn phrase_alignment(c: &Ctx) -> AxisReport {
 // ------------------------------------------------------------------ key (passive)
 
 /// "Likely key clash" warning from Camelot distance of the keys as heard (pitched by
-/// each deck's tempo, no key lock). Not scored.
-pub fn key_warning(c: &Ctx) -> Option<String> {
-    let (to, ti) = (c.out_track()?, c.in_track()?);
-    let (ko, ki) = (to.key?, ti.key?);
-    let f = frame_at(&c.session.timeline, c.seg.crossover_s)?;
+/// each deck's tempo, no key lock). Not scored. The bool is `key_check`: the coach
+/// actually compared the two keys (both detected, both decks framed at the crossover);
+/// a missing key or frame means the check never ran, so "no warning" proves nothing.
+pub fn key_check(c: &Ctx) -> (Option<String>, bool) {
+    let (Some(to), Some(ti)) = (c.out_track(), c.in_track()) else {
+        return (None, false);
+    };
+    let (Some(ko), Some(ki)) = (to.key, ti.key) else {
+        return (None, false);
+    };
+    let Some(f) = frame_at(&c.session.timeline, c.seg.crossover_s) else {
+        return (None, false);
+    };
     let ho = pitched_key(ko, f.decks[c.out_deck()].tempo_ratio);
     let hi = pitched_key(ki, f.decks[c.in_deck()].tempo_ratio);
     if ho.is_compatible(hi) {
-        return None;
+        return (None, true);
     }
     let d = (hi.number() as i32 - ho.number() as i32).rem_euclid(12);
     let steps = d.min(12 - d);
-    Some(format!(
+    let w = format!(
         "Likely key clash: {} → {} as played ({steps} step{} apart on the Camelot wheel). \
          Key detection can mistake relative major/minor, so trust your ears.",
         ho.camelot(),
         hi.camelot(),
         if steps == 1 { "" } else { "s" }
-    ))
+    );
+    (Some(w), true)
+}
+
+/// The "likely key clash" warning text alone (`key_check().0`).
+pub fn key_warning(c: &Ctx) -> Option<String> {
+    key_check(c).0
 }

@@ -155,6 +155,12 @@ pub struct TransitionReport {
     pub overall: Option<f32>,
     /// Passive pre-transition warning ("likely key clash …"); not scored.
     pub key_warning: Option<String>,
+    /// The coach actually compared the two tracks' keys for this transition (both keys
+    /// detected and framed). A missing key means the check never ran, so a `None`
+    /// `key_warning` alone proves nothing — the curriculum gate treats the unit as
+    /// unmeasured (see `curriculum::unit_passes`). `false` for reports stored before
+    /// this field existed.
+    pub key_check: bool,
     /// Worst beat-drift moment, for "jump to drift point".
     pub drift_point_s: Option<f64>,
     /// Track positions at the window start (for "solo outgoing/incoming" playback).
@@ -303,6 +309,7 @@ impl TransitionReport {
                 "blend": self.blend,
                 "mixed_by": self.mixed_by.key(),
                 "key_warning": self.key_warning,
+                "key_check": self.key_check,
                 "drift_point_s": self.drift_point_s,
                 "from_position_s": self.from_position_s,
                 "to_position_s": self.to_position_s,
@@ -334,6 +341,7 @@ impl TransitionReport {
             axes: r.scores.iter().filter_map(AxisReport::from_row).collect(),
             overall: r.overall_score,
             key_warning: d["key_warning"].as_str().map(str::to_owned),
+            key_check: d["key_check"].as_bool().unwrap_or(false),
             drift_point_s: d["drift_point_s"].as_f64(),
             from_position_s: d["from_position_s"].as_f64(),
             to_position_s: d["to_position_s"].as_f64(),
@@ -565,6 +573,7 @@ mod tests {
             overall: weighted_overall(&axes, &[1; 5]),
             axes,
             key_warning: Some("Likely key clash: 8A → 2B".into()),
+            key_check: true,
             drift_point_s: None,
             from_position_s: Some(120.0),
             to_position_s: Some(0.5),

@@ -1,7 +1,8 @@
 //! The progress dashboard: streak and score tiles, one trend row per axis (small
 //! multiples: a sparkline per axis in one ink, each labelled in text, so no series is
-//! told apart by colour alone), the weakest-axis spotlight, and a per-track-pair deep
-//! dive.
+//! told apart by colour alone), the weakest-axis spotlight, the per-skill mastery radar
+//! (Phase 2) and a per-track-pair deep dive: every session on the pair with its change
+//! against the first attempt.
 
 use super::{CoachView, now_unix, score_color};
 use crate::theme::{Theme, radius, space};
@@ -12,7 +13,8 @@ use eframe::egui::{
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wheelsync_coach::Axis;
-use wheelsync_coach::progress::{self, PairStats, Progress};
+use wheelsync_coach::curriculum::{self, Course, skill_label};
+use wheelsync_coach::progress::{self, PairDeepDive, PairStats, Progress};
 use wheelsync_library::{Library, ScoredTransition};
 
 const REFRESH: Duration = Duration::from_secs(10);
@@ -24,6 +26,7 @@ pub(crate) struct ProgressState {
     trans: Vec<ScoredTransition>,
     /// The pair being looked at (lower id first).
     pair: Option<(i64, i64)>,
+    course: Course,
     error: Option<String>,
 }
 
@@ -39,13 +42,18 @@ impl ProgressState {
         }
         self.read = Some(Instant::now());
         let lib = library.lock().unwrap();
-        match (lib.scored_transitions(), lib.list_sessions()) {
-            (Ok(t), Ok(s)) => {
+        match (
+            lib.scored_transitions(),
+            lib.list_sessions(),
+            lib.lesson_results(),
+        ) {
+            (Ok(t), Ok(s), Ok(r)) => {
                 self.data = progress::progress(&t, &s, now_unix(), 0);
                 self.trans = t;
+                self.course = curriculum::course(&r);
                 self.error = None;
             }
-            (Err(e), _) | (_, Err(e)) => self.error = Some(e.to_string()),
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => self.error = Some(e.to_string()),
         }
     }
 
@@ -76,6 +84,8 @@ impl CoachView {
                         .color(p.text_dim),
                     );
                     tiles(ui, theme, &d);
+                    ui.add_space(space::M);
+                    self.mastery_section(ui, theme);
                     return;
                 }
                 tiles(ui, theme, &d);
@@ -111,6 +121,8 @@ impl CoachView {
                     d.points.iter().map(|pt| (pt.started_at, pt.overall)).collect();
                 trend_row(ui, theme, "Overall", &overall, d.best.map(|b| b.1), d.recent);
                 ui.add_space(space::M);
+                self.mastery_section(ui, theme);
+                ui.add_space(space::M);
                 caption(ui, theme, "TRACK PAIRS");
                 for pr in d.pairs.iter().take(12) {
                     let sel = self.progress.pair == Some((pr.a, pr.b));
@@ -136,9 +148,80 @@ impl CoachView {
                     && let Some(pr) = d.pairs.iter().find(|x| (x.a, x.b) == (a, b))
                 {
                     let hist = progress::pair_history(&self.progress.trans, a, b);
-                    pair_dive(ui, theme, pr, &hist);
+                    let dd = progress::pair_deep_dive(&self.progress.trans, a, b);
+                    if let Some(id) = pair_dive(ui, theme, pr, &hist, &dd) {
+                        // Open that session's report.
+                        self.mode = super::Mode::Sessions;
+                        self.filter = Default::default();
+                        self.selected = Some(id);
+                        self.list_read = None;
+                    }
                 }
             });
+    }
+}
+
+impl CoachView {
+    /// Per-skill mastery radar with a text list beside it (the list carries the same
+    /// information, so the chart is never the only way to read it).
+    fn mastery_section(&mut self, ui: &mut Ui, theme: &Theme) {
+        let p = theme.p;
+        let c = &self.progress.course;
+        caption(
+            ui,
+            theme,
+            &format!("SKILL MASTERY · {}/{} LESSONS PASSED", c.done(), c.total()),
+        );
+        let skills = c.skills.clone();
+        ui.horizontal_top(|ui| {
+            let size = ui.available_width().clamp(300.0, 460.0);
+            ui.vertical(|ui| {
+                super::radar::radar(ui, theme, &skills, size);
+                super::radar::legend(ui, theme);
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for pack in &wheelsync_coach::content::content().packs {
+                    ui.label(
+                        RichText::new(&pack.pack.name)
+                            .font(Theme::strong(11.5))
+                            .color(p.text_dim),
+                    );
+                    for s in skills.iter().filter(|s| s.pack_id == pack.pack.id) {
+                        ui.label(
+                            RichText::new(format!(
+                                "   {} · {}{}",
+                                skill_label(&s.skill),
+                                s.level.label(),
+                                s.recent
+                                    .map_or(String::new(), |r| format!(" · recent {r:.0}"))
+                            ))
+                            .size(11.5)
+                            .color(
+                                if s.level == curriculum::Mastery::None {
+                                    p.text_faint
+                                } else {
+                                    p.text
+                                },
+                            ),
+                        );
+                    }
+                }
+            });
+        });
+        ui.label(
+            RichText::new(format!(
+                "Bronze: a lesson of the skill passed. Silver: {}+ scored attempts averaging {:.0}+ over your last {}, half the skill's lessons passed. Gold: {}+ attempts averaging {:.0}+ with none under {:.0}, every lesson passed.",
+                curriculum::SILVER_MIN_ATTEMPTS,
+                curriculum::SILVER_MEAN,
+                curriculum::MASTERY_WINDOW,
+                curriculum::GOLD_MIN_ATTEMPTS,
+                curriculum::GOLD_MEAN,
+                curriculum::GOLD_FLOOR,
+            ))
+            .size(11.0)
+            .color(p.text_faint),
+        );
     }
 }
 
@@ -312,8 +395,20 @@ fn sparkline(
     })
 }
 
-fn pair_dive(ui: &mut Ui, theme: &Theme, pr: &PairStats, hist: &[progress::PairPoint]) {
+fn fmt_delta(d: Option<f32>) -> String {
+    d.map_or("–".into(), |v| format!("{v:+.0}"))
+}
+
+/// The pair page. Returns a session to open, if one was clicked.
+fn pair_dive(
+    ui: &mut Ui,
+    theme: &Theme,
+    pr: &PairStats,
+    hist: &[progress::PairPoint],
+    dd: &PairDeepDive,
+) -> Option<i64> {
     let p = theme.p;
+    let mut open = None;
     ui.add_space(space::S);
     Frame::new()
         .fill(p.raised)
@@ -346,33 +441,96 @@ fn pair_dive(ui: &mut Ui, theme: &Theme, pr: &PairStats, hist: &[progress::PairP
                     .collect();
                 trend_row(ui, theme, a.label(), &s, None, None);
             }
-            caption(ui, theme, "EVERY TRANSITION OF THIS PAIR");
-            for h in hist.iter().rev().take(20) {
-                let (from, to) = if h.forward {
-                    (&pr.label_a, &pr.label_b)
-                } else {
-                    (&pr.label_b, &pr.label_a)
-                };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format_date(h.started_at))
-                            .size(12.0)
-                            .color(p.text_dim),
-                    );
-                    ui.label(
-                        RichText::new(fmt(h.overall))
-                            .font(Theme::mono(12.0))
-                            .color(h.overall.map_or(p.text_faint, |v| score_color(theme, v))),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{}{from} → {to}",
-                            super::filters::kind_prefix(&h.kind)
-                        ))
-                        .size(12.0)
-                        .color(p.text_faint),
-                    );
+            caption(
+                ui,
+                theme,
+                &format!(
+                    "EVERY SESSION ON THIS PAIR · CHANGE SINCE YOUR FIRST ATTEMPT ({})",
+                    fmt(dd.first)
+                ),
+            );
+            egui::Grid::new(("pair-sessions", dd.a, dd.b))
+                .striped(true)
+                .spacing(vec2(space::M, 4.0))
+                .show(ui, |ui| {
+                    for h in ["Date", "Session", "Mixes", "Score", "vs first"] {
+                        ui.label(
+                            RichText::new(h)
+                                .font(Theme::strong(10.5))
+                                .color(p.text_faint),
+                        );
+                    }
+                    for a in Axis::ALL {
+                        ui.label(
+                            RichText::new(a.label())
+                                .font(Theme::strong(10.5))
+                                .color(p.text_faint),
+                        );
+                    }
+                    ui.end_row();
+                    for (i, s) in dd.sessions.iter().enumerate().rev() {
+                        if ui
+                            .link(RichText::new(format_date(s.started_at)).size(12.0))
+                            .on_hover_text("Open this session's report")
+                            .clicked()
+                        {
+                            open = Some(s.session_id);
+                        }
+                        let mut what = super::filters::kind_prefix(&s.kind)
+                            .trim_end_matches([' ', '·'])
+                            .to_owned();
+                        if what.is_empty() {
+                            what = "practice".into();
+                        }
+                        if i == 0 {
+                            what.push_str(" · first");
+                        }
+                        if s.personal_best {
+                            what.push_str(" · best");
+                        }
+                        ui.label(RichText::new(what).size(11.5).color(p.text_dim));
+                        ui.label(
+                            RichText::new(format!("{} ({}→)", s.transitions, s.forward))
+                                .font(Theme::mono(11.5))
+                                .color(p.text_dim),
+                        )
+                        .on_hover_text(format!(
+                            "{} transitions, {} of them {} → {}",
+                            s.transitions, s.forward, dd.label_a, dd.label_b
+                        ));
+                        ui.label(
+                            RichText::new(fmt(s.overall))
+                                .font(Theme::mono(12.0))
+                                .color(s.overall.map_or(p.text_faint, |v| score_color(theme, v))),
+                        );
+                        delta_cell(ui, theme, s.delta);
+                        for a in Axis::ALL {
+                            let i = a.index();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    fmt(s.axes[i]),
+                                    fmt_delta(s.delta_axes[i])
+                                ))
+                                .font(Theme::mono(11.0))
+                                .color(p.text_dim),
+                            );
+                        }
+                        ui.end_row();
+                    }
                 });
-            }
         });
+    open
+}
+
+/// A change since the first attempt, signed, with its direction also in words.
+fn delta_cell(ui: &mut Ui, theme: &Theme, d: Option<f32>) {
+    let p = theme.p;
+    let (text, color) = match d {
+        None => ("–".to_owned(), p.text_faint),
+        Some(v) if v >= 0.5 => (format!("{v:+.0} up"), p.success),
+        Some(v) if v <= -0.5 => (format!("{v:+.0} down"), p.danger),
+        Some(_) => ("same".to_owned(), p.text_dim),
+    };
+    ui.label(RichText::new(text).font(Theme::mono(12.0)).color(color));
 }

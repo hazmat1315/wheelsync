@@ -7,6 +7,7 @@ order = 6
 name = "Scratching Basics"
 blurb = "Scratching is rhythm played with your hands: one hand moves the record, the other opens and closes the crossfader. This pack covers the foundation scratches every turntablist learns first, played in time with a beat. Set the crossfader curve to sharp before you start."
 skills = ["record_hand", "fader_hand", "scratch_timing"]
+skill_names = ["Record hand", "Fader hand", "Scratch timing"]
 scored_by = []
 planned_axes = ["xfader_timing"]
 

@@ -242,6 +242,144 @@ pub fn pair_history(trans: &[ScoredTransition], a: i64, b: i64) -> Vec<PairPoint
     v
 }
 
+/// One session's attempts at a pair, against the first session on that pair.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairSession {
+    pub session_id: i64,
+    pub started_at: i64,
+    pub kind: String,
+    /// Transitions on this pair in the session (either direction).
+    pub transitions: u32,
+    pub forward: u32,
+    /// Session means over those transitions.
+    pub overall: Option<f32>,
+    pub axes: [Option<f32>; 5],
+    /// Versus the first attempt (the earliest session with a value), `None` on the first
+    /// attempt itself or when either side has no value.
+    pub delta: Option<f32>,
+    pub delta_axes: [Option<f32>; 5],
+    /// The best overall on this pair so far (ties: the earliest).
+    pub personal_best: bool,
+}
+
+/// Every session on one track pair, oldest first, each with its change since the first.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PairDeepDive {
+    /// Lower id first.
+    pub a: i64,
+    pub b: i64,
+    pub label_a: String,
+    pub label_b: String,
+    pub sessions: Vec<PairSession>,
+    /// The first attempt's overall and per-axis baselines.
+    pub first: Option<f32>,
+    pub first_axes: [Option<f32>; 5],
+    /// Latest session's change since the first.
+    pub latest_delta: Option<f32>,
+}
+
+fn delta(now: Option<f32>, base: Option<f32>, is_base: bool) -> Option<f32> {
+    if is_base {
+        return None;
+    }
+    Some(now? - base?)
+}
+
+/// The per-pair deep dive: every analysed session that mixed `a` and `b` (either
+/// direction), with session means and the change versus the first attempt.
+pub fn pair_deep_dive(trans: &[ScoredTransition], a: i64, b: i64) -> PairDeepDive {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let on_pair: Vec<&ScoredTransition> = trans
+        .iter()
+        .filter(|t| {
+            matches!((t.from_track_id, t.to_track_id), (Some(f), Some(to))
+                if (f, to) == (lo, hi) || (f, to) == (hi, lo))
+        })
+        .collect();
+    let mut by: BTreeMap<(i64, i64), Vec<&ScoredTransition>> = BTreeMap::new();
+    for t in &on_pair {
+        by.entry((t.started_at, t.session_id)).or_default().push(t);
+    }
+    let mut sessions: Vec<PairSession> = by
+        .into_iter()
+        .map(|((started_at, session_id), ts)| {
+            let mut axes = [None; 5];
+            for ax in Axis::ALL {
+                axes[ax.index()] = mean(ts.iter().filter_map(|t| axes_of(t)[ax.index()]));
+            }
+            PairSession {
+                session_id,
+                started_at,
+                kind: ts[0].kind.clone(),
+                transitions: ts.len() as u32,
+                forward: ts.iter().filter(|t| t.from_track_id == Some(lo)).count() as u32,
+                overall: mean(ts.iter().filter_map(|t| t.overall_score)),
+                axes,
+                delta: None,
+                delta_axes: [None; 5],
+                personal_best: false,
+            }
+        })
+        .collect();
+    // Baselines: the earliest session that has a value.
+    let first_ix = sessions.iter().position(|s| s.overall.is_some());
+    let first = first_ix.and_then(|i| sessions[i].overall);
+    let mut first_axes = [None; 5];
+    let mut first_axes_ix = [None; 5];
+    for ax in Axis::ALL {
+        let i = ax.index();
+        first_axes_ix[i] = sessions.iter().position(|s| s.axes[i].is_some());
+        first_axes[i] = first_axes_ix[i].and_then(|j| sessions[j].axes[i]);
+    }
+    let mut best: Option<f32> = None;
+    for (j, s) in sessions.iter_mut().enumerate() {
+        s.delta = delta(s.overall, first, Some(j) == first_ix);
+        for ax in Axis::ALL {
+            let i = ax.index();
+            s.delta_axes[i] = delta(s.axes[i], first_axes[i], Some(j) == first_axes_ix[i]);
+        }
+        if let Some(o) = s.overall
+            && best.is_none_or(|b| o > b)
+        {
+            best = Some(o);
+            s.personal_best = true;
+        }
+    }
+    // Only the current best keeps the flag.
+    if let Some(b) = best
+        && let Some(keep) = sessions.iter().position(|s| s.overall == Some(b))
+    {
+        for (j, s) in sessions.iter_mut().enumerate() {
+            s.personal_best = j == keep;
+        }
+    }
+    let (mut label_a, mut label_b) = (String::new(), String::new());
+    for t in &on_pair {
+        let (fl, tl) = labels(t);
+        let (x, y) = if t.from_track_id == Some(lo) {
+            (fl, tl)
+        } else {
+            (tl, fl)
+        };
+        if !x.is_empty() {
+            label_a = x;
+        }
+        if !y.is_empty() {
+            label_b = y;
+        }
+    }
+    PairDeepDive {
+        a: lo,
+        b: hi,
+        label_a,
+        label_b,
+        latest_delta: sessions.last().and_then(|s| s.delta),
+        sessions,
+        first,
+        first_axes,
+    }
+}
+
 /// The whole dashboard.
 pub fn progress(
     trans: &[ScoredTransition],
@@ -337,6 +475,7 @@ mod tests {
             summary_json: None,
             kind: "free".into(),
             drill_json: None,
+            lesson_id: None,
         }
     }
 
@@ -444,5 +583,83 @@ mod tests {
         );
         assert_eq!(h[2].overall, Some(65.0));
         assert!(pair_history(&t, 1, 9).is_empty());
+    }
+
+    #[test]
+    fn pair_deep_dive_shows_every_session_against_the_first() {
+        let mut d = [None; 5];
+        d[Axis::BeatDrift.index()] = Some(60.0);
+        let mut d2 = [None; 5];
+        d2[Axis::BeatDrift.index()] = Some(90.0);
+        let trans = vec![
+            // Session 1: one attempt (the first), plus an unrelated pair.
+            st(1, DAY, (1, 2), 50.0, d),
+            st(1, DAY, (3, 4), 99.0, d2),
+            // Session 2: two attempts, one each direction.
+            st(2, 2 * DAY, (1, 2), 70.0, d2),
+            st(2, 2 * DAY, (2, 1), 80.0, d2),
+            // Session 3: worse than session 2, still better than the first.
+            st(3, 3 * DAY, (2, 1), 60.0, [None; 5]),
+        ];
+        let dd = pair_deep_dive(&trans, 2, 1);
+        assert_eq!(
+            (dd.a, dd.b, dd.label_a.as_str(), dd.label_b.as_str()),
+            (1, 2, "T1", "T2")
+        );
+        assert_eq!(dd.sessions.len(), 3);
+        assert_eq!(dd.first, Some(50.0));
+        let s: Vec<_> = dd
+            .sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.session_id,
+                    s.transitions,
+                    s.forward,
+                    s.overall,
+                    s.delta,
+                    s.personal_best,
+                )
+            })
+            .collect();
+        assert_eq!(
+            s,
+            vec![
+                (1, 1, 1, Some(50.0), None, false),
+                (2, 2, 1, Some(75.0), Some(25.0), true),
+                (3, 1, 0, Some(60.0), Some(10.0), false),
+            ]
+        );
+        let bd = Axis::BeatDrift.index();
+        assert_eq!(dd.first_axes[bd], Some(60.0));
+        assert_eq!(dd.sessions[1].delta_axes[bd], Some(30.0));
+        // Axis not measured in session 3: no delta rather than a made-up one.
+        assert_eq!(dd.sessions[2].delta_axes[bd], None);
+        assert_eq!(dd.latest_delta, Some(10.0));
+        assert_eq!(
+            pair_deep_dive(&trans, 7, 8),
+            PairDeepDive {
+                a: 7,
+                b: 8,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn pair_deep_dive_baseline_skips_unscored_sessions() {
+        let mut first = st(1, DAY, (1, 2), 0.0, [None; 5]);
+        first.overall_score = None;
+        let trans = vec![
+            first,
+            st(2, 2 * DAY, (1, 2), 70.0, [None; 5]),
+            st(3, 3 * DAY, (1, 2), 65.0, [None; 5]),
+        ];
+        let dd = pair_deep_dive(&trans, 1, 2);
+        assert_eq!(dd.first, Some(70.0));
+        assert_eq!(dd.sessions[0].delta, None);
+        assert_eq!(dd.sessions[1].delta, None, "the baseline itself");
+        assert_eq!(dd.sessions[2].delta, Some(-5.0));
+        assert!(dd.sessions[1].personal_best && !dd.sessions[2].personal_best);
     }
 }

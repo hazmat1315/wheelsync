@@ -9,6 +9,7 @@ order = 8
 name = "First Gig Prep"
 blurb = "Playing for people is different from practising alone. This pack helps you plan a set, rehearse it under realistic conditions, and get a set-level report before the real thing. The coach checks your mechanics across a full set, while choosing the music stays your call."
 skills = ["set_planning", "set_rehearsal", "gig_readiness"]
+skill_names = ["Set planning", "Set rehearsal", "Gig readiness"]
 scored_by = ["dead_air", "gain_match", "clipping", "beat_drift", "phrase_alignment"]
 
 [[lesson]]
@@ -28,6 +29,11 @@ intro = "Most gig mistakes start before the gig. You will go through every track
 body = "TODO"
 scored_by = ["phrase_alignment", "gain_match"]
 
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 4
+
 [[lesson]]
 id = "first_gig_prep.full_run"
 title = "A full recorded run-through"
@@ -36,6 +42,11 @@ skill = "set_rehearsal"
 intro = "Rehearse the way you will perform: start to finish, no restarts. When you are done, the coach gives you a report across every transition so you can see where the set is shaky."
 body = "TODO"
 scored_by = ["dead_air", "gain_match", "clipping", "beat_drift", "phrase_alignment"]
+
+[lesson.practice]
+mode = "free"
+pass_band = "mild"
+pass_count = 6
 
 [[lesson]]
 id = "first_gig_prep.fix_the_weak_spots"
@@ -46,6 +57,13 @@ intro = "Your run-through report shows exactly which handovers need work. You wi
 body = "TODO"
 scored_by = ["beat_drift", "phrase_alignment", "gain_match"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "first_gig_prep.recover_from_mistakes"
 title = "Recovering from mistakes"
@@ -55,6 +73,11 @@ intro = "Every DJ makes mistakes live. What the crowd remembers is whether the m
 body = "TODO"
 scored_by = ["dead_air"]
 
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "first_gig_prep.levels_for_a_venue"
 title = "Levels on an unfamiliar system"
@@ -63,6 +86,11 @@ skill = "gig_readiness"
 intro = "Venue mixers and speakers vary, but clean gain staging works everywhere. You will practise keeping your channels out of the red and leaving the master headroom, so the sound engineer never has to come and turn you down."
 body = "TODO"
 scored_by = ["gain_match", "clipping"]
+
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 6
 
 [[lesson]]
 id = "first_gig_prep.gig_checklist"

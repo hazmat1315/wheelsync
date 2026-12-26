@@ -8,10 +8,16 @@
 //! Phase 1 adds three modes (sessions with search filters, practice drills, the
 //! progress dashboard), the guided first mix overlay ([`tutorial`]), content-library
 //! coach tips on every card, and Markdown + PDF export.
+//!
+//! Phase 2 adds the course ([`course`]: curriculum packs, lessons, mastery), lesson
+//! report banners that highlight the axes a lesson targets, the mastery radar and
+//! per-pair session deep dive in the progress view, and PNG share cards.
 
+mod course;
 mod drills;
 mod filters;
 mod progress_view;
+mod radar;
 mod tutorial;
 
 use crate::icons::Icon;
@@ -64,6 +70,7 @@ enum Job {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Sessions,
+    Course,
     Drills,
     Progress,
 }
@@ -90,6 +97,7 @@ pub(crate) struct CoachView {
     drill: drills::DrillState,
     progress: progress_view::ProgressState,
     guided: Option<tutorial::GuidedState>,
+    course: course::CourseState,
 }
 
 impl CoachView {
@@ -100,6 +108,10 @@ impl CoachView {
             Ok(0) => {}
             Ok(n) => tracing::info!("{n} interrupted practice recording(s) marked failed"),
             Err(e) => tracing::warn!("could not check practice sessions: {e}"),
+        }
+        // Phase 1 guided first mixes count as lesson 1 of the course.
+        if let Err(e) = wheelsync_coach::curriculum::backfill_guided(&library.lock().unwrap()) {
+            tracing::warn!("could not link earlier guided mixes to the course: {e}");
         }
         let (tx, rx) = channel();
         CoachView {
@@ -121,6 +133,7 @@ impl CoachView {
             drill: drills::DrillState::default(),
             progress: progress_view::ProgressState::default(),
             guided: None,
+            course: course::CourseState::default(),
         }
     }
 
@@ -147,6 +160,7 @@ impl CoachView {
     pub fn preview_mode(&mut self, mode: &str) {
         self.mode = match mode {
             "drills" => Mode::Drills,
+            "course" => Mode::Course,
             "progress" => Mode::Progress,
             _ => Mode::Sessions,
         };
@@ -205,6 +219,7 @@ impl CoachView {
             }
             self.list_read = None;
             self.progress.stale();
+            self.course.stale();
         }
         self.guided_tick(settings);
     }
@@ -402,6 +417,7 @@ impl CoachView {
                 &mut self.mode,
                 &[
                     (Mode::Sessions, "SESSIONS"),
+                    (Mode::Course, "COURSE"),
                     (Mode::Drills, "DRILLS"),
                     (Mode::Progress, "PROGRESS"),
                 ],
@@ -415,7 +431,7 @@ impl CoachView {
                         .size(150.0, 28.0)
                         .enabled(can_guide),
                 )
-                .on_hover_text("A walkthrough: cue, start, bring the next track in on a phrase, read your first report")
+                .on_hover_text("Lesson 1 of the course, a walkthrough: cue, start, bring the next track in on a phrase, read your first report")
                 .clicked()
             {
                 self.open_guided();
@@ -424,6 +440,7 @@ impl CoachView {
         ui.add_space(space::S);
         match self.mode {
             Mode::Sessions => self.sessions_panel(ui, theme, settings),
+            Mode::Course => self.course_panel(ui, theme, settings),
             Mode::Drills => self.drills_panel(ui, theme, settings),
             Mode::Progress => self.progress_panel(ui, theme),
         }
@@ -501,6 +518,19 @@ impl CoachView {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
         });
+        if let Some(l) = self
+            .active
+            .as_ref()
+            .and_then(|a| a.lesson.as_deref())
+            .and_then(|l| wheelsync_coach::content::content().lesson(l))
+        {
+            ui.label(
+                RichText::new(format!("Lesson: {}", l.title))
+                    .font(Theme::strong(12.5))
+                    .color(p.text),
+            );
+            ui.label(RichText::new(&l.objective).size(12.0).color(p.text_dim));
+        }
         let hint = if recording {
             format!(
                 "Mix as usual. Under {} min isn't kept.",
@@ -675,6 +705,16 @@ impl CoachView {
                 }
                 if let Some(r) = &report
                     && ui
+                        .add(Pad::new(theme, "Share card").size(100.0, 28.0))
+                        .on_hover_text(
+                            "Save a PNG summary (scores, one tip, the date) next to the recording",
+                        )
+                        .clicked()
+                {
+                    self.save_share_card(&row, r, theme);
+                }
+                if let Some(r) = &report
+                    && ui
                         .add(
                             Pad::new(theme, "Export MD + PDF")
                                 .with_icon(Icon::Download)
@@ -714,6 +754,10 @@ impl CoachView {
             )
             .on_hover_text(&b.body);
         }
+        let focus = wheelsync_coach::curriculum::focus(&row, &report);
+        if let Some(f) = &focus {
+            self.lesson_banner(ui, theme, f);
+        }
         if let Some(plan) = practice::drill_of(&row) {
             drill_results(
                 ui,
@@ -734,8 +778,85 @@ impl CoachView {
         }
         let can_play = self.active.is_none() && !self.playing && self.engine.is_some();
         for t in &report.transitions {
-            self.transition_card(ui, theme, &row, t, can_play);
+            self.transition_card(ui, theme, &row, t, can_play, focus.as_ref());
         }
+    }
+
+    /// A lesson session's banner: the lesson, its pass rule, the result, and the
+    /// lesson-relevant tips first.
+    fn lesson_banner(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        f: &wheelsync_coach::curriculum::Focus,
+    ) {
+        let p = theme.p;
+        Frame::new()
+            .fill(p.raised)
+            .stroke(Stroke::new(1.0, theme.deck_a))
+            .corner_radius(CornerRadius::same(radius::MEDIUM))
+            .inner_margin(Margin::same(space::M as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = space::XS;
+                ui.horizontal(|ui| {
+                    caption(ui, theme, "LESSON");
+                    ui.label(
+                        RichText::new(&f.title)
+                            .font(Theme::strong(14.0))
+                            .color(p.text),
+                    );
+                    let (t, c) = if f.attempt.passed {
+                        ("PASSED", p.success)
+                    } else {
+                        ("NOT PASSED YET", p.warning)
+                    };
+                    ui.label(RichText::new(t).font(Theme::strong(11.0)).color(c));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Pad::new(theme, "Open in course").size(120.0, 24.0))
+                            .clicked()
+                        {
+                            self.course.open(&f.plan.lesson_id);
+                            self.mode = Mode::Course;
+                        }
+                    });
+                });
+                ui.label(RichText::new(&f.objective).size(12.5).color(p.text_dim));
+                let unit = f.unit;
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}/{} {unit} passed{}",
+                        f.pass_rule,
+                        f.attempt.passed_units,
+                        f.attempt.units.len(),
+                        f.attempt
+                            .score
+                            .map_or(String::new(), |s| format!(" · lesson score {s:.0}"))
+                    ))
+                    .size(12.0)
+                    .color(p.text),
+                );
+                let names: Vec<String> = f.plan.focus.iter().map(|t| t.label()).collect();
+                ui.label(
+                    RichText::new(format!("Targets ◆ {}", names.join(", ")))
+                        .size(12.0)
+                        .color(p.text_dim),
+                );
+                for tip in &f.tips {
+                    coach_tip(ui, theme, tip);
+                }
+            });
+    }
+
+    /// Render the session's share card to `share-card.png` in its directory.
+    fn save_share_card(&mut self, row: &SessionRow, report: &SessionReport, theme: &Theme) {
+        let card = wheelsync_coach::share::share_card(row, report);
+        let path = row.dir.join(wheelsync_coach::share::SHARE_CARD_FILE);
+        self.notice = Some(match crate::share_card::save(&card, theme, &path) {
+            Ok(()) => (true, format!("Share card saved to {}", path.display())),
+            Err(e) => (false, format!("Could not save the share card: {e}")),
+        });
     }
 
     fn transition_card(
@@ -745,6 +866,7 @@ impl CoachView {
         row: &SessionRow,
         t: &TransitionReport,
         can_play: bool,
+        focus: Option<&wheelsync_coach::curriculum::Focus>,
     ) {
         let p = theme.p;
         Frame::new()
@@ -792,11 +914,23 @@ impl CoachView {
                 });
                 for a in Axis::ALL {
                     let Some(ax) = t.axis(a) else { continue };
+                    let targeted = focus.is_some_and(|f| f.targets(a));
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            vec2(118.0, 18.0),
-                            egui::Label::new(RichText::new(a.label()).size(12.0).color(p.text_dim)),
-                        );
+                        // Lesson sessions: the lesson's axes lead in full ink and are
+                        // marked in text; the others recede.
+                        let label = if targeted {
+                            RichText::new(format!("{} ◆", a.label()))
+                                .font(Theme::strong(12.0))
+                                .color(p.text)
+                        } else if focus.is_some() {
+                            RichText::new(a.label()).size(12.0).color(p.text_faint)
+                        } else {
+                            RichText::new(a.label()).size(12.0).color(p.text_dim)
+                        };
+                        let r = ui.add_sized(vec2(118.0, 18.0), egui::Label::new(label));
+                        if targeted {
+                            r.on_hover_text("This lesson targets this axis");
+                        }
                         let (frac, color) = match ax.score {
                             Some(s) => (s / 100.0, score_color(theme, s)),
                             None => (0.0, p.text_faint),
@@ -836,7 +970,12 @@ impl CoachView {
                         });
                     }
                 }
-                for c in wheelsync_coach::report::coach_tips(t) {
+                let tips = wheelsync_coach::report::coach_tips(t);
+                let tips = match focus {
+                    Some(f) => wheelsync_coach::curriculum::order_tips(&f.plan, tips),
+                    None => tips,
+                };
+                for c in tips {
                     coach_tip(ui, theme, &c);
                 }
                 if let Some(k) = &t.key_warning {
@@ -931,7 +1070,7 @@ fn failure_text(row: &SessionRow) -> String {
     }
 }
 
-fn score_color(theme: &Theme, score: f32) -> Color32 {
+pub(crate) fn score_color(theme: &Theme, score: f32) -> Color32 {
     let p = theme.p;
     if score >= 80.0 {
         p.success
@@ -992,10 +1131,10 @@ pub(crate) fn now_unix() -> i64 {
 fn coach_tip(ui: &mut Ui, theme: &Theme, c: &wheelsync_coach::content::RenderedTip) {
     use wheelsync_coach::content::{Severity, content};
     let p = theme.p;
-    let color = if c.severity == Severity::Bad {
-        p.danger
-    } else {
-        p.warning
+    let color = match c.severity {
+        Severity::Bad => p.danger,
+        Severity::Mild => p.warning,
+        Severity::Clean => p.success,
     };
     let band = content().band(c.severity).map_or("", |b| b.label.as_str());
     let axis = Axis::from_key(&c.axis).map_or("", Axis::label);
@@ -1125,6 +1264,7 @@ mod tests {
             summary_json: Some(practice::error_json(&"no audio")),
             kind: wheelsync_library::KIND_FREE.into(),
             drill_json: None,
+            lesson_id: None,
         };
         assert_eq!(failure_text(&row), "Failed: no audio");
     }

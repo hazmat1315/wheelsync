@@ -50,6 +50,8 @@ pub(crate) enum LoadPurpose {
         kind: DrillKind,
         reps: u32,
         target: f32,
+        /// The curriculum lesson the drill is practice for.
+        lesson: Option<String>,
     },
     Guided,
 }
@@ -74,6 +76,8 @@ pub(crate) struct DrillState {
     pub loading: bool,
     /// The running drill's tempos (for each rep's re-cue).
     pub bpms: (Option<f32>, Option<f32>),
+    /// Set up from a course lesson: the drill is graded against it.
+    pub lesson: Option<String>,
 }
 
 impl Default for DrillState {
@@ -88,6 +92,7 @@ impl Default for DrillState {
             read: None,
             loading: false,
             bpms: (None, None),
+            lesson: None,
         }
     }
 }
@@ -197,7 +202,12 @@ impl CoachView {
                     engine.control_automation(ev);
                 }
             }
-            LoadPurpose::Drill { kind, reps, target } => {
+            LoadPurpose::Drill {
+                kind,
+                reps,
+                target,
+                lesson,
+            } => {
                 let plan = DrillPlan::new(
                     kind,
                     pair.out.track_id,
@@ -210,13 +220,14 @@ impl CoachView {
                     pair.inc.start_offset_s,
                 );
                 self.drill.bpms = (pair.out.bpm, pair.inc.bpm);
-                match practice::start_kind(
+                match practice::start_lesson(
                     engine,
                     &self.library,
                     &self.root,
                     settings,
                     kind.key(),
                     Some(plan),
+                    lesson.as_deref(),
                 ) {
                     Ok(p) => {
                         self.active = Some(p);
@@ -268,6 +279,7 @@ impl CoachView {
                     );
                     return;
                 }
+                self.lesson_drill_banner(ui, theme);
                 caption(ui, theme, "DRILL");
                 crate::widgets::segmented(
                     ui,
@@ -363,6 +375,7 @@ impl CoachView {
                                 kind,
                                 reps: self.drill.reps,
                                 target: self.drill.target,
+                                lesson: lesson_for(self.drill.lesson.as_deref(), kind),
                             },
                         );
                     }
@@ -459,6 +472,63 @@ impl CoachView {
     }
 }
 
+/// The lesson a drill is graded against: the course lesson it was set up from, as long
+/// as the learner kept that lesson's drill kind.
+pub(crate) fn lesson_for(lesson: Option<&str>, kind: DrillKind) -> Option<String> {
+    let l = lesson?;
+    let p = wheelsync_coach::curriculum::plan_of(l)?;
+    (p.mode == wheelsync_coach::curriculum::Mode::Drill(kind)).then(|| l.to_owned())
+}
+
+impl CoachView {
+    /// "Practising lesson …" above the drill picker, while one is set.
+    fn lesson_drill_banner(&mut self, ui: &mut Ui, theme: &Theme) {
+        let p = theme.p;
+        let Some(id) = self.drill.lesson.clone() else {
+            return;
+        };
+        let (Some(l), Some(plan)) = (
+            wheelsync_coach::content::content().lesson(&id),
+            wheelsync_coach::curriculum::plan_of(&id),
+        ) else {
+            self.drill.lesson = None;
+            return;
+        };
+        Frame::new()
+            .fill(p.raised)
+            .corner_radius(CornerRadius::same(radius::MEDIUM))
+            .inner_margin(Margin::same(space::S as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    caption(ui, theme, "LESSON");
+                    ui.label(
+                        RichText::new(&l.title)
+                            .font(Theme::strong(13.0))
+                            .color(p.text),
+                    );
+                    if ui
+                        .add(Pad::new(theme, "Leave lesson").size(110.0, 24.0))
+                        .clicked()
+                    {
+                        self.drill.lesson = None;
+                    }
+                });
+                ui.label(RichText::new(plan.pass_rule()).size(12.0).color(p.text));
+                if lesson_for(Some(&id), self.drill.kind).is_none() {
+                    ui.label(
+                        RichText::new(
+                            "You changed the drill type, so this run won't count for the lesson.",
+                        )
+                        .size(12.0)
+                        .color(p.warning),
+                    );
+                }
+            });
+        ui.add_space(space::XS);
+    }
+}
+
 fn cand_label(c: &Candidate) -> String {
     match c.bpm {
         Some(b) => format!("{} · {b:.1} BPM", c.label),
@@ -469,6 +539,23 @@ fn cand_label(c: &Candidate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lesson_drills_keep_the_lesson_only_for_its_kind() {
+        let l = Some("beatmatching.tempo_ladder");
+        assert_eq!(
+            lesson_for(l, DrillKind::TempoLadder).as_deref(),
+            Some("beatmatching.tempo_ladder")
+        );
+        assert_eq!(lesson_for(l, DrillKind::Loop), None);
+        assert_eq!(lesson_for(None, DrillKind::Loop), None);
+        assert_eq!(
+            lesson_for(Some("eq_mixing.gain_staging"), DrillKind::Loop),
+            None,
+            "free lesson"
+        );
+        assert_eq!(lesson_for(Some("nope.nope"), DrillKind::Loop), None);
+    }
 
     #[test]
     fn demo_pair_is_a_valid_first_mix_pair() {

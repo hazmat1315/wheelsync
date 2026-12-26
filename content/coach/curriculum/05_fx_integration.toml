@@ -7,6 +7,7 @@ order = 5
 name = "FX Integration"
 blurb = "Effects can turn an ordinary transition into a memorable one, or bury a good mix in noise. This pack covers the effects DJs use most, like filters and echo, and when to reach for them. The coach checks the timing of your effect moves against the bar grid."
 skills = ["filter_sweeps", "echo_out", "fx_timing"]
+skill_names = ["Filter sweeps", "Echo out", "FX timing"]
 scored_by = ["phrase_alignment", "dead_air", "clipping"]
 planned_axes = ["fx_timing"]
 
@@ -27,6 +28,13 @@ intro = "A filter sweep can carry a track out without a hard fader move. You wil
 body = "TODO"
 scored_by = ["phrase_alignment", "dead_air"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "fx_integration.echo_out"
 title = "The echo out"
@@ -36,6 +44,13 @@ intro = "The echo out is a classic way to leave a track when the next one does n
 body = "TODO"
 scored_by = ["phrase_alignment", "dead_air"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "fx_integration.timing_on_the_grid"
 title = "Timing effects to the bar"
@@ -44,6 +59,13 @@ skill = "fx_timing"
 intro = "Effects sound intentional when they start and stop with the music. You will practise switching an effect on at the start of a bar and off at the start of a later one, and the coach will measure how close you were."
 body = "TODO"
 scored_by = ["phrase_alignment"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
 
 [[lesson]]
 id = "fx_integration.less_is_more"
@@ -61,3 +83,8 @@ skill = "fx_timing"
 intro = "Echo and reverb add sound on top of the track, which adds level. You will learn to keep an eye on the meters while effects are running and to pull the trim or wet level back before the limiter steps in."
 body = "TODO"
 scored_by = ["clipping"]
+
+[lesson.practice]
+mode = "free"
+pass_band = "none"
+pass_count = 3

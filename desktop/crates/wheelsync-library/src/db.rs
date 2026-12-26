@@ -114,7 +114,7 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-pub(crate) const SCHEMA_VERSION: i32 = 8;
+pub(crate) const SCHEMA_VERSION: i32 = 9;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
@@ -294,9 +294,35 @@ CREATE INDEX sessions_by_start ON sessions (started_at);
 CREATE INDEX session_transitions_by_pair ON session_transitions (from_track_id, to_track_id);
 "#;
 
+/// v9: Mix Coach Phase 2 (curriculum). `sessions.lesson_id` says which curriculum lesson a
+/// session was practice for (NULL: none). `lesson_results` holds one row per lesson
+/// attempt: an analysed session evaluated against its lesson's pass rule (`session_id`
+/// set; re-analysis replaces the row), or a reading lesson the learner marked done
+/// (`session_id` NULL). Results outlive their session (`ON DELETE SET NULL`): a passed
+/// lesson stays passed when the recording is deleted. Lesson ids are content ids
+/// (`<pack>.<slug>`), not foreign keys: content can be renamed without losing history.
+const SCHEMA_V9: &str = r#"
+ALTER TABLE sessions ADD COLUMN lesson_id TEXT;
+CREATE TABLE lesson_results (
+    id              INTEGER PRIMARY KEY,
+    lesson_id       TEXT NOT NULL,
+    session_id      INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+    at              INTEGER NOT NULL,
+    score           REAL,
+    passed          INTEGER NOT NULL CHECK (passed IN (0, 1)),
+    units           INTEGER NOT NULL DEFAULT 0,
+    passed_units    INTEGER NOT NULL DEFAULT 0,
+    scoring_version INTEGER
+);
+CREATE INDEX lesson_results_by_lesson ON lesson_results (lesson_id, at);
+CREATE INDEX lesson_results_by_session ON lesson_results (session_id);
+CREATE INDEX sessions_by_lesson ON sessions (lesson_id);
+"#;
+
 /// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
+    SCHEMA_V9,
 ];
 
 const FEATURE_COLS: &str = "track_id, grid_bpm, grid_offset_s, beats_per_bar, downbeat_offset_s, downbeat_confidence, energy, loudness_db, centroid, onset_rate, band_low, band_mid, band_high";

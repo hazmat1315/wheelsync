@@ -9,6 +9,7 @@ order = 7
 name = "Genre Playbooks"
 blurb = "Different styles of music have different mixing habits, from the long layered blends of house and techno to the fast cuts of hip-hop. This pack walks through the conventions of several genres so you can mix each one the way its audience expects. Each lesson uses the same coach checks, tuned to that style."
 skills = ["genre_conventions", "blend_length", "transition_choice"]
+skill_names = ["Genre conventions", "Blend length", "Transition choice"]
 scored_by = ["beat_drift", "phrase_alignment", "gain_match"]
 
 [[lesson]]
@@ -20,6 +21,13 @@ intro = "House usually runs at around 120 to 128 BPM and is built in clear 8, 16
 body = "TODO"
 scored_by = ["beat_drift", "phrase_alignment"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2
+
 [[lesson]]
 id = "genre_playbooks.techno"
 title = "Techno: layering and tension"
@@ -28,6 +36,13 @@ skill = "blend_length"
 intro = "Techno is typically faster than house and leans on long, hypnotic layers. Blends often last several phrases, with two tracks running together as one. You will build a long layered blend and keep it tight from start to finish."
 body = "TODO"
 scored_by = ["beat_drift", "gain_match"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2
 
 [[lesson]]
 id = "genre_playbooks.drum_and_bass"
@@ -38,6 +53,13 @@ intro = "Drum and bass is fast, usually around 170 to 175 BPM, and its busy brea
 body = "TODO"
 scored_by = ["beat_drift", "phrase_alignment"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2
+
 [[lesson]]
 id = "genre_playbooks.hip_hop"
 title = "Hip-hop: quick cuts"
@@ -46,6 +68,13 @@ skill = "transition_choice"
 intro = "Hip-hop is often slower, usually somewhere around 85 to 100 BPM, and vocals carry most tracks. Long blends can make two sets of vocals clash, so quick cuts and short blends are common. You will practise cutting cleanly on the beat."
 body = "TODO"
 scored_by = ["phrase_alignment", "dead_air"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
 
 [[lesson]]
 id = "genre_playbooks.open_format"
@@ -56,6 +85,11 @@ intro = "Open format sets move between genres and tempos. When the gap is too bi
 body = "TODO"
 scored_by = ["dead_air", "phrase_alignment"]
 
+[lesson.practice]
+mode = "free"
+pass_band = "mild"
+pass_count = 2
+
 [[lesson]]
 id = "genre_playbooks.vocals_and_blends"
 title = "Mixing vocal tracks"
@@ -64,3 +98,10 @@ skill = "genre_conventions"
 intro = "Across every genre, two vocals at once usually sounds messy. You will learn to time your blend so the incoming vocal starts after the outgoing one has finished, using phrase counting and the mid EQ."
 body = "TODO"
 scored_by = ["phrase_alignment"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2

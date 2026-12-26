@@ -7,6 +7,7 @@ order = 2
 name = "Phrasing and Bar Structure"
 blurb = "Dance music is built in blocks of 4, 8, 16 and 32 bars, and mixes feel natural when those blocks line up. This pack teaches you to count bars and phrases by ear and to time your transitions to them. The coach checks your timing against both tracks' bar grids."
 skills = ["bar_counting", "phrase_counting", "transition_timing"]
+skill_names = ["Bar counting", "Phrase counting", "Transition timing"]
 scored_by = ["phrase_alignment"]
 
 [[lesson]]
@@ -42,6 +43,13 @@ intro = "Now you put counting and cueing together. While one track plays, you co
 body = "TODO"
 scored_by = ["phrase_alignment"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "phrasing.blend_length"
 title = "Planning a 16 bar blend"
@@ -50,6 +58,13 @@ skill = "transition_timing"
 intro = "A blend has a start and an end, and both should land on phrase lines. You will plan a 16 bar transition, count it through, and finish your last move as the next phrase begins."
 body = "TODO"
 scored_by = ["phrase_alignment"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
 
 [[lesson]]
 id = "phrasing.clean_exit"
@@ -60,6 +75,13 @@ intro = "Pulling a track out mid-phrase sounds like an interruption. This lesson
 body = "TODO"
 scored_by = ["phrase_alignment"]
 
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 4
+pass_band = "none"
+pass_count = 3
+
 [[lesson]]
 id = "phrasing.long_blend"
 title = "The 32 bar blend"
@@ -68,6 +90,13 @@ skill = "phrase_counting"
 intro = "Long blends are common in house and techno, and they need both tracks' phrases to stay lined up for a long time. You will plan the blend in four blocks of eight and keep count throughout."
 body = "TODO"
 scored_by = ["phrase_alignment", "beat_drift"]
+
+[lesson.practice]
+mode = "drill"
+drill = "loop"
+reps = 3
+pass_band = "none"
+pass_count = 2
 
 [[lesson]]
 id = "phrasing.fix_the_grid"
