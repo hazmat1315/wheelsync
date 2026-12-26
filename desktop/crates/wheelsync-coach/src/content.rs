@@ -28,7 +28,11 @@ use std::sync::OnceLock;
 
 macro_rules! content_file {
     ($p:literal) => {
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../content/coach/", $p))
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../content/coach/",
+            $p
+        ))
     };
 }
 
@@ -311,9 +315,13 @@ impl Content {
         self.pack(pack)?.lesson.iter().find(|l| l.id == id)
     }
 
-    /// The best tip for `axis` at `severity` in `context`, whose vars are all in `vars`:
-    /// a context match first, then `general`, then any tip of the band. `seed` rotates
-    /// between equally good tips so the learner doesn't read the same sentence every time.
+    /// The best tip for `axis` at `severity` in `context`, whose vars are all in `vars`.
+    /// Order: the context in this band, then `general` in this band, then the same
+    /// context in the other fault band (`mild` ↔ `bad`; the situation it describes was
+    /// measured, only the band differs). Never a tip written for a *different* situation,
+    /// and `none` never borrows from a fault band or vice versa: when nothing fits, no tip
+    /// (the measured findings still show). `seed` rotates between equally good tips so the
+    /// learner doesn't read the same sentence every session.
     pub fn pick(
         &self,
         axis: &str,
@@ -322,17 +330,22 @@ impl Content {
         vars: &BTreeMap<&str, String>,
         seed: usize,
     ) -> Option<RenderedTip> {
-        let eligible: Vec<&Tip> = self
-            .tips
-            .get(axis)?
-            .iter()
-            .filter(|t| t.severity == severity.key())
-            .filter(|t| t.vars.iter().all(|v| vars.contains_key(v.as_str())))
-            .collect();
-        for pass in [Some(context), Some("general"), None] {
-            let group: Vec<&&Tip> = eligible
+        let tips = self.tips.get(axis)?;
+        let other = match severity {
+            Severity::Clean => None,
+            Severity::Mild => Some(Severity::Bad),
+            Severity::Bad => Some(Severity::Mild),
+        };
+        let passes = [
+            Some((severity, context)),
+            Some((severity, "general")),
+            other.map(|o| (o, context)),
+        ];
+        for (sev, ctx) in passes.into_iter().flatten() {
+            let group: Vec<&Tip> = tips
                 .iter()
-                .filter(|t| pass.is_none_or(|c| t.context == c))
+                .filter(|t| t.severity == sev.key() && t.context == ctx)
+                .filter(|t| t.vars.iter().all(|v| vars.contains_key(v.as_str())))
                 .collect();
             if !group.is_empty() {
                 let t = group[seed % group.len()];
@@ -521,7 +534,9 @@ pub fn context_of(a: &AxisReport, t: &TransitionReport, sev: Severity) -> &'stat
             } else if end >= 15.0 {
                 "end"
             } else {
-                "general"
+                // Over the line, but not at the start, not at the end and not growing:
+                // the offset swung back and forth.
+                "oscillating"
             }
         }
         Axis::PhraseAlignment => {
@@ -591,6 +606,13 @@ pub fn vars_of<'a>(a: &AxisReport, t: &TransitionReport, ctx: &str) -> BTreeMap<
         Axis::BeatDrift => {
             if let Some(ms) = num(m, "max_ms") {
                 v.insert("drift_ms", format!("{ms:.0}"));
+            } else if let (Some(o), Some(i)) = (num(m, "bpm_out"), num(m, "bpm_in"))
+                && o > 0.0
+            {
+                // Tempos never matched: the accumulated grid slip over the blend, from
+                // the engine's measured tempos (the axis's own definition of drift).
+                let slip = (i / o - 1.0).abs() * (t.end_s - t.start_s).max(0.0) * 1000.0;
+                v.insert("drift_ms", format!("{slip:.0}"));
             }
             if let Some(w) = num(m, "worst_at_s") {
                 v.insert("at", clock(w));
@@ -600,8 +622,7 @@ pub fn vars_of<'a>(a: &AxisReport, t: &TransitionReport, ctx: &str) -> BTreeMap<
             v.insert("deck", "incoming track".into());
         }
         Axis::PhraseAlignment => {
-            if let Some(b) =
-                num(m, "bar_offset_beats").or_else(|| num(m, "incoming_off_bar_beats"))
+            if let Some(b) = num(m, "bar_offset_beats").or_else(|| num(m, "incoming_off_bar_beats"))
             {
                 v.insert("offset_beats", format!("{:.0}", b.round().max(1.0)));
             }
@@ -637,18 +658,6 @@ mod tests {
     use crate::score::{DRIFT_FAULT_MS, GAIN_STEP_FAULT_LU, LIMITER_FAULT_FRACTION};
     use serde_json::json;
     use wheelsync_core::DeckId;
-
-    fn contexts(axis: &str) -> Vec<String> {
-        let mut c: Vec<String> = content().tips[axis]
-            .iter()
-            .map(|t| t.context.clone())
-            .collect();
-        c.sort();
-        c.dedup();
-        c.push("general".into());
-        c.push("no_such_context".into());
-        c
-    }
 
     fn full_vars() -> BTreeMap<&'static str, String> {
         [
@@ -692,52 +701,553 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for (axis, tips) in &c.tips {
             for t in tips {
-                assert!(t.id.starts_with(&format!("{axis}.{}.", t.severity)), "{}", t.id);
+                assert!(
+                    t.id.starts_with(&format!("{axis}.{}.", t.severity)),
+                    "{}",
+                    t.id
+                );
                 assert!(ids.insert(t.id.clone()), "duplicate {}", t.id);
             }
         }
     }
 
     #[test]
-    fn every_axis_and_severity_resolves_to_a_tip_in_every_context() {
+    fn every_axis_and_severity_has_tips_and_selection_never_changes_situation() {
         let c = content();
         let vars = full_vars();
+        // Every scored axis has tips in every band, and a `general` or context tip for
+        // every context the band ships.
         for a in Axis::ALL {
             for s in Severity::ALL {
-                for ctx in contexts(a.key()) {
-                    for seed in 0..4 {
-                        let t = c
-                            .pick(a.key(), s, &ctx, &vars, seed)
-                            .unwrap_or_else(|| panic!("{} {} {ctx}", a.key(), s.key()));
-                        assert_eq!(t.severity, s);
-                        for text in [&t.title, &t.what_happened, &t.fix] {
-                            assert!(!text.contains('{'), "unfilled var in {}: {text}", t.id);
-                        }
+                let band: Vec<&Tip> = c.tips[a.key()]
+                    .iter()
+                    .filter(|t| t.severity == s.key())
+                    .collect();
+                assert!(!band.is_empty(), "{} {}", a.key(), s.key());
+                for t in band {
+                    let r = c.pick(a.key(), s, &t.context, &vars, 0).unwrap();
+                    assert_eq!(r.context, t.context);
+                    for text in [&r.title, &r.what_happened, &r.fix] {
+                        assert!(!text.contains('{'), "unfilled var in {}: {text}", r.id);
                     }
                 }
             }
         }
-        // Context wins over general; general over the rest of the band.
+        // Context wins; then general in the band.
         let t = c
             .pick("dead_air", Severity::Bad, "multiple", &vars, 0)
             .unwrap();
         assert_eq!(t.id, "dead_air.bad.multiple_gaps");
-        assert!(t.what_happened.contains("had 7 separate"), "{}", t.what_happened);
+        assert!(
+            t.what_happened.contains("had 7 separate"),
+            "{}",
+            t.what_happened
+        );
         let g = c
             .pick("dead_air", Severity::Bad, "no_such_context", &vars, 0)
             .unwrap();
         assert_eq!(g.context, "general");
+        // Same situation from the other fault band; never a different situation.
+        let x = c
+            .pick("gain_match", Severity::Mild, "blend_bump", &vars, 0)
+            .unwrap();
+        assert_eq!(
+            (x.context.as_str(), x.severity),
+            ("blend_bump", Severity::Mild)
+        );
+        assert!(
+            c.pick("gain_match", Severity::Mild, "general", &vars, 0)
+                .is_none()
+        );
+        assert!(
+            c.pick("gain_match", Severity::Mild, "no_such_context", &vars, 0)
+                .is_none()
+        );
         // Tips whose vars weren't measured are skipped.
         let only_count: BTreeMap<&str, String> = [("count", "2".to_owned())].into();
-        let t = c
-            .pick("dead_air", Severity::Bad, "general", &only_count, 0)
-            .unwrap();
-        assert_eq!(t.id, "dead_air.bad.multiple_gaps");
-        // Rotation covers more than one tip where the band has several.
+        assert_eq!(
+            c.pick("dead_air", Severity::Bad, "multiple", &only_count, 0)
+                .unwrap()
+                .id,
+            "dead_air.bad.multiple_gaps"
+        );
+        assert!(
+            c.pick("dead_air", Severity::Bad, "general", &only_count, 0)
+                .is_none()
+        );
+        // Rotation covers more than one tip where a context has several.
         let picks: std::collections::HashSet<String> = (0..6)
-            .map(|s| c.pick("key_clash", Severity::Bad, "distant", &vars, s).unwrap().id)
+            .map(|s| {
+                c.pick("key_clash", Severity::Bad, "distant", &vars, s)
+                    .unwrap()
+                    .id
+            })
             .collect();
         assert!(picks.len() > 1);
+    }
+
+    /// Every (axis, severity, context) the calibration and context rules can produce from
+    /// Phase 0 measurements resolves to a tip for that exact situation.
+    #[test]
+    fn every_measured_situation_resolves_to_a_tip() {
+        let drop = |len: f64| json!({"start_s": 75.0, "len_s": len, "floor_lufs": -60.0});
+        let d = |extra: Value| {
+            let mut m = json!({"max_ms": 34.0, "worst_at_s": 80.0, "notes": []});
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            m
+        };
+        let g = |step: f64, bump: f64, trim: f64, fader: f64, lufs: f64| {
+            json!({"step_lu": step, "blend_bump_lu": bump, "incoming_trim_db": trim,
+                   "incoming_gain_db": fader, "blend_lufs": lufs})
+        };
+        let clip = |lim: f64, clips: u32, tp: f64| json!({"limiter_fraction": lim, "limiter_s": lim * 20.0, "hard_clips": clips, "true_peak_dbtp": tp});
+        let ph = |extra: Value| {
+            let mut m = json!({"overlap_bars": 8.0, "outgoing_bar_at_exit": 1, "outgoing_off_phrase_beats_at_exit": 0.0});
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            m
+        };
+        use Axis::*;
+        // (axis, score, fault, blend, metrics, expected severity, expected context)
+        let cases: Vec<(Axis, f32, bool, bool, Value, Severity, &str)> = vec![
+            (
+                DeadAir,
+                100.0,
+                false,
+                true,
+                json!({"dropouts": []}),
+                Severity::Clean,
+                "general",
+            ),
+            (
+                DeadAir,
+                100.0,
+                false,
+                false,
+                json!({"dropouts": []}),
+                Severity::Clean,
+                "short_overlap",
+            ),
+            (
+                DeadAir,
+                50.0,
+                true,
+                false,
+                json!({"dropouts": [drop(1.5)]}),
+                Severity::Mild,
+                "incoming_late",
+            ),
+            (
+                DeadAir,
+                20.0,
+                true,
+                false,
+                json!({"dropouts": [drop(4.0)]}),
+                Severity::Bad,
+                "incoming_late",
+            ),
+            (
+                DeadAir,
+                50.0,
+                true,
+                true,
+                json!({"dropouts": [drop(1.5)]}),
+                Severity::Mild,
+                "during_blend",
+            ),
+            (
+                DeadAir,
+                30.0,
+                true,
+                true,
+                json!({"dropouts": [drop(2.5)]}),
+                Severity::Bad,
+                "during_blend",
+            ),
+            (
+                DeadAir,
+                0.0,
+                true,
+                true,
+                json!({"dropouts": [drop(1.0), drop(1.2)]}),
+                Severity::Bad,
+                "multiple",
+            ),
+            (
+                GainMatch,
+                100.0,
+                false,
+                true,
+                g(0.2, 0.5, 0.0, 0.0, -12.0),
+                Severity::Clean,
+                "general",
+            ),
+            (
+                GainMatch,
+                100.0,
+                false,
+                true,
+                g(0.2, 0.5, 0.0, 0.0, -18.0),
+                Severity::Clean,
+                "set_level",
+            ),
+            (
+                GainMatch,
+                85.0,
+                false,
+                true,
+                g(2.2, 0.5, 1.0, 0.0, -12.0),
+                Severity::Mild,
+                "incoming_louder",
+            ),
+            (
+                GainMatch,
+                85.0,
+                false,
+                true,
+                g(-2.2, 0.5, 1.0, 0.0, -12.0),
+                Severity::Mild,
+                "incoming_quieter",
+            ),
+            (
+                GainMatch,
+                85.0,
+                false,
+                true,
+                g(-2.2, 0.5, 1.0, -3.0, -12.0),
+                Severity::Mild,
+                "fader_position",
+            ),
+            (
+                GainMatch,
+                56.0,
+                true,
+                true,
+                g(-4.5, 0.5, 1.0, -3.0, -12.0),
+                Severity::Bad,
+                "fader_position",
+            ),
+            (
+                GainMatch,
+                56.0,
+                true,
+                true,
+                g(4.5, 0.5, 1.0, 0.0, -12.0),
+                Severity::Bad,
+                "incoming_louder",
+            ),
+            (
+                GainMatch,
+                56.0,
+                true,
+                true,
+                g(-4.5, 0.5, 1.0, 0.0, -12.0),
+                Severity::Bad,
+                "incoming_quieter",
+            ),
+            (
+                GainMatch,
+                56.0,
+                true,
+                true,
+                g(4.5, 0.5, 0.0, 0.0, -12.0),
+                Severity::Bad,
+                "loudness_mismatch_tracks",
+            ),
+            (
+                GainMatch,
+                90.0,
+                true,
+                true,
+                g(0.5, 4.0, 0.0, 0.0, -12.0),
+                Severity::Mild,
+                "blend_bump",
+            ),
+            (
+                GainMatch,
+                70.0,
+                true,
+                true,
+                g(0.5, 6.0, 0.0, 0.0, -12.0),
+                Severity::Bad,
+                "blend_bump",
+            ),
+            (
+                Clipping,
+                100.0,
+                false,
+                true,
+                clip(0.0, 0, -3.0),
+                Severity::Clean,
+                "general",
+            ),
+            (
+                Clipping,
+                100.0,
+                false,
+                true,
+                clip(0.0, 0, -0.5),
+                Severity::Clean,
+                "near_limit",
+            ),
+            (
+                Clipping,
+                97.0,
+                true,
+                true,
+                clip(0.0, 1, -0.1),
+                Severity::Bad,
+                "full_scale",
+            ),
+            (
+                Clipping,
+                90.0,
+                true,
+                true,
+                clip(0.0, 0, 0.6),
+                Severity::Mild,
+                "true_peak",
+            ),
+            (
+                Clipping,
+                85.0,
+                false,
+                true,
+                clip(0.01, 0, -0.2),
+                Severity::Mild,
+                "during_blend",
+            ),
+            (
+                Clipping,
+                85.0,
+                false,
+                false,
+                clip(0.01, 0, -0.2),
+                Severity::Mild,
+                "limiter",
+            ),
+            (
+                Clipping,
+                25.0,
+                true,
+                true,
+                clip(0.05, 0, -0.1),
+                Severity::Bad,
+                "during_blend",
+            ),
+            (
+                Clipping,
+                25.0,
+                true,
+                false,
+                clip(0.05, 0, -0.1),
+                Severity::Bad,
+                "limiter",
+            ),
+            (
+                BeatDrift,
+                100.0,
+                false,
+                true,
+                d(json!({})),
+                Severity::Clean,
+                "general",
+            ),
+            (
+                BeatDrift,
+                96.0,
+                false,
+                true,
+                d(json!({"jog_nudges": 2})),
+                Severity::Clean,
+                "corrected",
+            ),
+            (
+                BeatDrift,
+                70.0,
+                true,
+                true,
+                d(json!({"accumulated_ms": 20.0})),
+                Severity::Mild,
+                "steady_growth",
+            ),
+            (
+                BeatDrift,
+                0.0,
+                true,
+                true,
+                json!({"matched": false, "bpm_out": 128.0, "bpm_in": 122.88}),
+                Severity::Bad,
+                "steady_growth",
+            ),
+            (
+                BeatDrift,
+                70.0,
+                true,
+                true,
+                d(json!({"notes": ["grid unconfirmed"]})),
+                Severity::Mild,
+                "low_confidence",
+            ),
+            (
+                BeatDrift,
+                70.0,
+                true,
+                true,
+                d(json!({"start_offset_ms": 18.0})),
+                Severity::Mild,
+                "start",
+            ),
+            (
+                BeatDrift,
+                30.0,
+                true,
+                true,
+                d(json!({"start_offset_ms": 40.0})),
+                Severity::Bad,
+                "start",
+            ),
+            (
+                BeatDrift,
+                70.0,
+                true,
+                true,
+                d(json!({"end_offset_ms": 18.0})),
+                Severity::Mild,
+                "end",
+            ),
+            (
+                BeatDrift,
+                30.0,
+                true,
+                true,
+                d(json!({"end_offset_ms": 40.0})),
+                Severity::Bad,
+                "end",
+            ),
+            (
+                BeatDrift,
+                70.0,
+                true,
+                true,
+                d(json!({})),
+                Severity::Mild,
+                "oscillating",
+            ),
+            (
+                BeatDrift,
+                30.0,
+                true,
+                true,
+                d(json!({})),
+                Severity::Bad,
+                "oscillating",
+            ),
+            (
+                PhraseAlignment,
+                100.0,
+                false,
+                true,
+                ph(json!({})),
+                Severity::Clean,
+                "overlap_length",
+            ),
+            (
+                PhraseAlignment,
+                100.0,
+                false,
+                false,
+                ph(json!({"overlap_bars": 0.0})),
+                Severity::Clean,
+                "general",
+            ),
+            (
+                PhraseAlignment,
+                90.0,
+                false,
+                true,
+                ph(json!({"overlap_bars": 6.0})),
+                Severity::Mild,
+                "overlap_length",
+            ),
+            (
+                PhraseAlignment,
+                65.0,
+                true,
+                true,
+                ph(json!({"bar_offset_beats": 2.0})),
+                Severity::Bad,
+                "incoming_start",
+            ),
+            (
+                PhraseAlignment,
+                65.0,
+                true,
+                true,
+                ph(json!({"phrase_offset_bars": 4.0})),
+                Severity::Mild,
+                "incoming_start",
+            ),
+            (
+                PhraseAlignment,
+                75.0,
+                true,
+                true,
+                ph(json!({"outgoing_off_phrase_beats_at_exit": 8.0, "outgoing_bar_at_exit": 3})),
+                Severity::Mild,
+                "outgoing_cut",
+            ),
+            (
+                PhraseAlignment,
+                40.0,
+                true,
+                true,
+                ph(json!({"phrase_offset_bars": 4.0, "outgoing_off_phrase_beats_at_exit": 8.0})),
+                Severity::Bad,
+                "incoming_start",
+            ),
+            (
+                PhraseAlignment,
+                50.0,
+                true,
+                true,
+                ph(json!({"outgoing_off_phrase_beats_at_exit": 8.0, "outgoing_bar_at_exit": 5})),
+                Severity::Bad,
+                "outgoing_cut",
+            ),
+        ];
+        let mut covered = std::collections::BTreeSet::new();
+        for (ax, score, fault, blend, metrics, sev, ctx) in cases {
+            let r = axis(ax, score, fault, metrics);
+            let t = transition(blend, vec![]);
+            assert_eq!(severity_of(&r), Some(sev), "{} {score}", ax.key());
+            assert_eq!(context_of(&r, &t, sev), ctx, "{} {}", ax.key(), sev.key());
+            for seed in 0..3 {
+                let tip = card_tip(&r, &t, seed)
+                    .unwrap_or_else(|| panic!("no tip for {} {} {ctx}", ax.key(), sev.key()));
+                assert!(
+                    tip.context == ctx || tip.context == "general",
+                    "{} {} {ctx}: borrowed another situation ({})",
+                    ax.key(),
+                    sev.key(),
+                    tip.context
+                );
+                assert_eq!(tip.severity, sev);
+                for text in [&tip.title, &tip.what_happened, &tip.fix] {
+                    assert!(!text.contains('{'), "unfilled var in {}: {text}", tip.id);
+                }
+            }
+            covered.insert((ax.key(), sev));
+        }
+        // Every axis × severity is reached by a real measurement.
+        for a in Axis::ALL {
+            for s in Severity::ALL {
+                assert!(covered.contains(&(a.key(), s)), "{} {}", a.key(), s.key());
+            }
+        }
     }
 
     #[test]
@@ -777,20 +1287,43 @@ mod tests {
     fn severity_is_calibrated_to_phase0_thresholds() {
         let sev = |a: Axis, s: f32, fault: bool| severity_of(&axis(a, s, fault, json!({})));
         // Gain: 1.5 LU clean, the 3 LU fault line mild, over it bad.
-        assert_eq!(sev(Axis::GainMatch, gain_score(1.5), false), Some(Severity::Clean));
         assert_eq!(
-            sev(Axis::GainMatch, gain_score(GAIN_STEP_FAULT_LU as f64), false),
+            sev(Axis::GainMatch, gain_score(1.5), false),
+            Some(Severity::Clean)
+        );
+        assert_eq!(
+            sev(
+                Axis::GainMatch,
+                gain_score(GAIN_STEP_FAULT_LU as f64),
+                false
+            ),
             Some(Severity::Mild)
         );
         assert_eq!(
-            sev(Axis::GainMatch, gain_score(GAIN_STEP_FAULT_LU as f64 + 0.2), true),
+            sev(
+                Axis::GainMatch,
+                gain_score(GAIN_STEP_FAULT_LU as f64 + 0.2),
+                true
+            ),
             Some(Severity::Bad)
         );
         // Drift: at the 20 ms fault line clean, 30 ms mild, beyond bad.
-        assert_eq!(sev(Axis::BeatDrift, drift_score(DRIFT_FAULT_MS), false), Some(Severity::Clean));
-        assert_eq!(sev(Axis::BeatDrift, drift_score(25.0), true), Some(Severity::Mild));
-        assert_eq!(sev(Axis::BeatDrift, drift_score(30.0), true), Some(Severity::Mild));
-        assert_eq!(sev(Axis::BeatDrift, drift_score(31.0), true), Some(Severity::Bad));
+        assert_eq!(
+            sev(Axis::BeatDrift, drift_score(DRIFT_FAULT_MS), false),
+            Some(Severity::Clean)
+        );
+        assert_eq!(
+            sev(Axis::BeatDrift, drift_score(25.0), true),
+            Some(Severity::Mild)
+        );
+        assert_eq!(
+            sev(Axis::BeatDrift, drift_score(30.0), true),
+            Some(Severity::Mild)
+        );
+        assert_eq!(
+            sev(Axis::BeatDrift, drift_score(31.0), true),
+            Some(Severity::Bad)
+        );
         // Clipping: the 2 % limiter fault line is mild.
         let lim = (100.0 - 1500.0 * LIMITER_FAULT_FRACTION as f64) as f32;
         assert_eq!(sev(Axis::Clipping, lim, false), Some(Severity::Mild));
@@ -804,12 +1337,25 @@ mod tests {
         // Content-defined escalations.
         let clip = axis(Axis::Clipping, 97.0, true, json!({"hard_clips": 1}));
         assert_eq!(severity_of(&clip), Some(Severity::Bad));
-        let bar = axis(Axis::PhraseAlignment, 65.0, true, json!({"bar_offset_beats": 2.0}));
+        let bar = axis(
+            Axis::PhraseAlignment,
+            65.0,
+            true,
+            json!({"bar_offset_beats": 2.0}),
+        );
         assert_eq!(severity_of(&bar), Some(Severity::Bad));
-        let phrase = axis(Axis::PhraseAlignment, 65.0, true, json!({"phrase_offset_bars": 2.0}));
+        let phrase = axis(
+            Axis::PhraseAlignment,
+            65.0,
+            true,
+            json!({"phrase_offset_bars": 2.0}),
+        );
         assert_eq!(severity_of(&phrase), Some(Severity::Mild));
         // Not applicable: no tip.
-        assert_eq!(severity_of(&AxisReport::not_applicable(Axis::BeatDrift, "cut")), None);
+        assert_eq!(
+            severity_of(&AxisReport::not_applicable(Axis::BeatDrift, "cut")),
+            None
+        );
     }
 
     fn transition(blend: bool, axes: Vec<AxisReport>) -> TransitionReport {
@@ -820,8 +1366,14 @@ mod tests {
             crossover_s: 80.0,
             from_deck: DeckId::A,
             to_deck: DeckId::B,
-            from_track: TrackLabel { id: Some(1), label: "One".into() },
-            to_track: TrackLabel { id: Some(2), label: "Two".into() },
+            from_track: TrackLabel {
+                id: Some(1),
+                label: "One".into(),
+            },
+            to_track: TrackLabel {
+                id: Some(2),
+                label: "Two".into(),
+            },
             blend,
             mixed_by: MixedBy::Human,
             axes,
@@ -841,11 +1393,18 @@ mod tests {
             true,
             json!({"dropouts": [{"start_s": 75.0, "len_s": 3.04, "floor_lufs": -60.0}]}),
         );
-        da.findings.push(Finding { at_s: 75.0, text: String::new() });
+        da.findings.push(Finding {
+            at_s: 75.0,
+            text: String::new(),
+        });
         let t = transition(false, vec![]);
         let tip = card_tip(&da, &t, 0).unwrap();
         assert_eq!(tip.id, "dead_air.bad.track_ran_out");
-        assert!(tip.what_happened.contains("about 3.0 seconds"), "{}", tip.what_happened);
+        assert!(
+            tip.what_happened.contains("about 3.0 seconds"),
+            "{}",
+            tip.what_happened
+        );
 
         let drift = axis(
             Axis::BeatDrift,
@@ -868,8 +1427,16 @@ mod tests {
         assert_eq!(tip.context, "loudness_mismatch_tracks");
         assert!(tip.what_happened.contains("4.2 LU"));
 
-        let clean = axis(Axis::Clipping, 100.0, false, json!({"true_peak_dbtp": -3.0}));
+        let clean = axis(
+            Axis::Clipping,
+            100.0,
+            false,
+            json!({"true_peak_dbtp": -3.0}),
+        );
         let tip = card_tip(&clean, &transition(true, vec![]), 0).unwrap();
-        assert_eq!((tip.severity, tip.context.as_str()), (Severity::Clean, "general"));
+        assert_eq!(
+            (tip.severity, tip.context.as_str()),
+            (Severity::Clean, "general")
+        );
     }
 }

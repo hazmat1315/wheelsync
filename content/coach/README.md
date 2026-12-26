@@ -1,8 +1,12 @@
 # Mix Coach content library
 
-This directory holds all of the Mix Coach's teaching copy as data. Content only: no
-Rust code reads from here yet. The scoring crate (`wheelsync-coach`) is expected to
-embed or load these files (for example with `include_str!` plus `toml`/`serde`).
+This directory holds all of the Mix Coach's teaching copy as data. The scoring crate
+embeds every file at build time (`desktop/crates/wheelsync-coach/src/content.rs`,
+`include_str!` + `toml`/`serde`), so edits here ship with the next build. Its tests fail
+the build if a file stops parsing, a scored axis or severity loses its tips, or a lesson
+the guided first mix or the drills quote is renamed. Severity bands are re-calibrated
+per axis against Phase 0's real scorer there (see that module's table); the bands in
+`scale.toml` remain the label/summary copy.
 
 Format: plain TOML, one file per concern. Every file has `schema_version = 1`.
 

@@ -319,6 +319,19 @@ impl WheelsyncApp {
         self.coach.preview(sessions, report);
     }
 
+    /// Open the Coach tab on one of its modes: `sessions`, `drills`, `progress`.
+    #[doc(hidden)]
+    pub fn preview_coach_mode(&mut self, mode: &str) {
+        self.tab = Tab::Coach;
+        self.coach.preview_mode(mode);
+    }
+
+    /// Open the guided first mix walkthrough (its first step).
+    #[doc(hidden)]
+    pub fn preview_guided(&mut self) {
+        self.coach.preview_guided();
+    }
+
     #[doc(hidden)]
     pub fn preview_select(&mut self, track_id: i64) {
         self.selected = Some(track_id);
@@ -653,6 +666,9 @@ impl WheelsyncApp {
         let dragging = ctx.input(|i| i.pointer.any_down());
         self.autodj.refresh(dragging);
         self.coach.refresh(self.settings.coach());
+        if self.coach.take_focus() {
+            self.tab = Tab::Coach;
+        }
         self.sync_from_engine(&snap, dragging);
         self.update_meters(&snap);
         self.refresh_library(false);
@@ -698,6 +714,8 @@ impl WheelsyncApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(space::M))
             .show(ui, |ui| self.decks_and_mixer(ui, &snap));
+        let coach_settings = *self.settings.coach();
+        self.coach.guided_overlay(&ctx, &theme, &coach_settings);
 
         let out = self.settings.show(
             &ctx,
@@ -1138,7 +1156,11 @@ impl WheelsyncApp {
                 readout(
                     ui,
                     &theme,
-                    &s.effective_bpm().map_or("–".into(), |b| format!("{b:.1}")),
+                    &if self.coach.hide_bpm() {
+                        "??".into()
+                    } else {
+                        s.effective_bpm().map_or("–".into(), |b| format!("{b:.1}"))
+                    },
                     &s.key
                         .map_or("BPM".into(), |k| format!("BPM · {}", k.camelot())),
                     loaded,
@@ -1246,8 +1268,14 @@ impl WheelsyncApp {
         let theme = self.theme;
         let i = deck.index();
         let loaded = s.track_id.is_some();
-        let tempo = format!("{:+.1}%", (s.tempo_ratio - 1.0) * 100.0);
-        let bpm = s.effective_bpm().map_or("–".into(), |b| format!("{b:.1}"));
+        let (tempo, bpm) = if self.coach.hide_bpm() {
+            ("±?%".to_owned(), "??".to_owned())
+        } else {
+            (
+                format!("{:+.1}%", (s.tempo_ratio - 1.0) * 100.0),
+                s.effective_bpm().map_or("–".into(), |b| format!("{b:.1}")),
+            )
+        };
         let progress = if s.duration_s > 0.0 {
             (s.position_s / s.duration_s) as f32
         } else {

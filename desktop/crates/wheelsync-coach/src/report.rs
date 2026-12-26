@@ -404,7 +404,10 @@ impl SessionReport {
             score(self.overall),
             self.scoring_version
         ));
-        if let Some(b) = self.overall.and_then(|o| crate::content::content().set_band(o)) {
+        if let Some(b) = self
+            .overall
+            .and_then(|o| crate::content::content().set_band(o))
+        {
             md.push_str(&format!("**{}** {}\n\n", b.headline, b.body));
         }
         md.push_str(

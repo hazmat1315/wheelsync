@@ -18,7 +18,10 @@ const REP_S: f64 = 45.0;
 const OUT: u64 = 21;
 const IN: u64 = 22;
 
-fn tracks() -> (wheelsync_audio::engine::PreparedTrack, wheelsync_audio::engine::PreparedTrack) {
+fn tracks() -> (
+    wheelsync_audio::engine::PreparedTrack,
+    wheelsync_audio::engine::PreparedTrack,
+) {
     (
         synth_track(OUT, "Outgoing", &Synth::new(BPM, 120.0)),
         synth_track(IN, "Incoming", &Synth::new(BPM, 120.0)),
@@ -45,7 +48,8 @@ fn store(lib: &Library, session: &Session, plan: &DrillPlan, report: &SessionRep
     let id = lib
         .create_session_kind(&session.dir, SR, 16, plan.kind.key(), Some(&plan.to_json()))
         .unwrap();
-    lib.finish_session_recording(id, session.duration_s).unwrap();
+    lib.finish_session_recording(id, session.duration_s)
+        .unwrap();
     store_report(lib, id, report).unwrap();
     id
 }
@@ -54,7 +58,17 @@ fn store(lib: &Library, session: &Session, plan: &DrillPlan, report: &SessionRep
 fn loop_drill_scores_each_rep_and_flows_into_the_library() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = tracks();
-    let mut plan = DrillPlan::new(DrillKind::Loop, OUT, IN, "Outgoing", "Incoming", 3, 70.0, 0.0, 0.0);
+    let mut plan = DrillPlan::new(
+        DrillKind::Loop,
+        OUT,
+        IN,
+        "Outgoing",
+        "Incoming",
+        3,
+        70.0,
+        0.0,
+        0.0,
+    );
     let mut s = MixScript::new()
         .load(0.0, DeckId::A, a)
         .load(0.0, DeckId::B, b)
@@ -72,7 +86,11 @@ fn loop_drill_scores_each_rep_and_flows_into_the_library() {
     let md = report.to_markdown("loop");
     assert_eq!(res.reps.len(), 3, "{md}");
     for r in &res.reps {
-        assert!(r.transition.is_some(), "rep {} has no transition\n{md}", r.rep);
+        assert!(
+            r.transition.is_some(),
+            "rep {} has no transition\n{md}",
+            r.rep
+        );
     }
     let (s0, s1, s2) = (
         res.reps[0].score.unwrap(),
@@ -94,18 +112,46 @@ fn loop_drill_scores_each_rep_and_flows_into_the_library() {
     assert_eq!(row.kind, "loop");
     assert_eq!(drill_of(&row), Some(plan.clone()));
     let found = |f: SessionFilter| lib.search_sessions(&f).unwrap().len();
-    assert_eq!(found(SessionFilter { kinds: vec!["loop".into()], ..Default::default() }), 1);
-    assert_eq!(found(SessionFilter { kinds: vec!["blind".into()], ..Default::default() }), 0);
-    assert_eq!(found(SessionFilter { track_pair: Some((IN as i64, OUT as i64)), ..Default::default() }), 1);
+    assert_eq!(
+        found(SessionFilter {
+            kinds: vec!["loop".into()],
+            ..Default::default()
+        }),
+        1
+    );
+    assert_eq!(
+        found(SessionFilter {
+            kinds: vec!["blind".into()],
+            ..Default::default()
+        }),
+        0
+    );
+    assert_eq!(
+        found(SessionFilter {
+            track_pair: Some((IN as i64, OUT as i64)),
+            ..Default::default()
+        }),
+        1
+    );
     let o = row.overall_score.unwrap();
-    assert_eq!(found(SessionFilter { score: Some((o.floor(), o.floor() + 1.0)), ..Default::default() }), 1);
+    assert_eq!(
+        found(SessionFilter {
+            score: Some((o.floor(), o.floor() + 1.0)),
+            ..Default::default()
+        }),
+        1
+    );
 
     // Progress: one session point, the pair has every forward rep.
     let trans = lib.scored_transitions().unwrap();
     let p = progress::progress(&trans, &lib.list_sessions().unwrap(), row.started_at, 0);
     assert_eq!(p.points.len(), 1);
     assert_eq!(p.streak.current, 1);
-    let pair = p.pairs.iter().find(|x| (x.a, x.b) == (OUT as i64, IN as i64)).unwrap();
+    let pair = p
+        .pairs
+        .iter()
+        .find(|x| (x.a, x.b) == (OUT as i64, IN as i64))
+        .unwrap();
     assert!(pair.transitions >= 3);
     let hist = progress::pair_history(&trans, OUT as i64, IN as i64);
     assert_eq!(hist.iter().filter(|h| h.forward).count(), 3);
@@ -126,7 +172,17 @@ fn loop_drill_scores_each_rep_and_flows_into_the_library() {
 fn tempo_ladder_offsets_the_incoming_deck_and_blind_scores_drift_only() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = tracks();
-    let mut plan = DrillPlan::new(DrillKind::TempoLadder, OUT, IN, "Outgoing", "Incoming", 2, 70.0, 0.0, 0.0);
+    let mut plan = DrillPlan::new(
+        DrillKind::TempoLadder,
+        OUT,
+        IN,
+        "Outgoing",
+        "Incoming",
+        2,
+        70.0,
+        0.0,
+        0.0,
+    );
     let mut s = MixScript::new()
         .load(0.0, DeckId::A, a)
         .load(0.0, DeckId::B, b)
@@ -139,7 +195,11 @@ fn tempo_ladder_offsets_the_incoming_deck_and_blind_scores_drift_only() {
             // The learner matches the +2 % rung by ear before starting B.
             s = s.human(
                 t0 + 5.0,
-                ControlEvent::Pitch { deck: DeckId::B, position: 0.0, range_pct: 16 },
+                ControlEvent::Pitch {
+                    deck: DeckId::B,
+                    position: 0.0,
+                    range_pct: 16,
+                },
             );
         }
         // Rep 2 (−4 %) is left unmatched.
@@ -168,13 +228,23 @@ fn tempo_ladder_offsets_the_incoming_deck_and_blind_scores_drift_only() {
     assert!(t1.overall.unwrap() >= 70.0);
     assert_eq!(res.reps[1].score, Some(0.0));
     assert_eq!(res.top_rung_pct(), Some(2.0));
-    assert!(res.summary().contains("matched up to 2 % off"), "{}", res.summary());
+    assert!(
+        res.summary().contains("matched up to 2 % off"),
+        "{}",
+        res.summary()
+    );
 
     // Scored as a blind drill: beat drift alone too; as a loop drill: overall.
-    let blind = DrillPlan { kind: DrillKind::Blind, ..plan.clone() };
+    let blind = DrillPlan {
+        kind: DrillKind::Blind,
+        ..plan.clone()
+    };
     let rb = DrillResult::score(&blind, &report);
     assert_eq!(rb.reps[0].score, Some(d0));
     assert_eq!(rb.reps[1].score, Some(0.0));
-    let lp = DrillPlan { kind: DrillKind::Loop, ..plan.clone() };
+    let lp = DrillPlan {
+        kind: DrillKind::Loop,
+        ..plan.clone()
+    };
     assert_eq!(DrillResult::score(&lp, &report).reps[1].score, t1.overall);
 }

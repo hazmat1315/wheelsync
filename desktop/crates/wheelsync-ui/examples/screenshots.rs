@@ -95,6 +95,30 @@ fn main() {
     app.preview_coach(rows, report);
     write_png(&out_dir.join("06-coach.png"), &shoot(&mut app, &mut off, 6));
 
+    // 7–9. Mix Coach Phase 1: progress dashboard, drills, guided first mix.
+    let mut off = Offscreen::new(w, h, 1.0);
+    let mut app = demo::app(&d, &off.ctx);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    demo::seed_coach_history(&d.deps.library.lock().unwrap(), now);
+    app.preview_coach_mode("progress");
+    write_png(
+        &out_dir.join("07-coach-progress.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+    app.preview_coach_mode("drills");
+    write_png(
+        &out_dir.join("08-coach-drills.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+    app.preview_coach_mode("sessions");
+    app.preview_guided();
+    write_png(
+        &out_dir.join("09-coach-guided.png"),
+        &shoot(&mut app, &mut off, 6),
+    );
+
     // 4. First run: empty library, nothing connected.
     let first = demo::build(Scene::FirstRun, conf);
     let mut off = Offscreen::new(w, h, 1.0);

@@ -9,7 +9,8 @@
 //! (curriculum lessons, onboarding), not from code.
 
 use crate::content::content;
-use wheelsync_core::MusicalKey;
+use wheelsync_core::{ControlEvent, DeckId, MusicalKey, TransportAction};
+use wheelsync_library::{DownloadStatus, Track};
 
 /// Shortest guided recording that is kept, seconds.
 pub const GUIDED_MIN_S: f64 = 30.0;
@@ -35,6 +36,83 @@ pub struct Candidate {
     pub duration_s: f64,
 }
 
+impl Candidate {
+    /// A library track that is downloaded and analysed (has a beat grid).
+    pub fn from_track(t: &Track) -> Option<Candidate> {
+        if t.download_status != DownloadStatus::Complete {
+            return None;
+        }
+        let a = t.analysis.as_ref()?;
+        Some(Candidate {
+            id: u64::try_from(t.id).ok()?,
+            label: if t.artist.is_empty() {
+                t.title.clone()
+            } else {
+                format!("{} — {}", t.artist, t.title)
+            },
+            bpm: a.bpm,
+            key: a.key,
+            duration_s: t.duration_ms as f64 / 1000.0,
+        })
+    }
+}
+
+/// Cue up a pair for the first mix (send as automation once both are loaded): crossfader
+/// and faders set for deck A, A at its start, B on its first downbeat in the headphones
+/// with its pitch matched to A (the first mix is about cueing and phrasing; tempo
+/// matching by ear is the beatmatching drills' job).
+pub fn cue_events(out_bpm: Option<f32>, in_bpm: Option<f32>, in_cue_s: f64) -> Vec<ControlEvent> {
+    let range = crate::drill::DRILL_PITCH_RANGE;
+    let position = match (out_bpm, in_bpm) {
+        (Some(o), Some(i)) if o > 0.0 && i > 0.0 => {
+            ((o / i - 1.0) * 100.0 / range as f32).clamp(-1.0, 1.0)
+        }
+        _ => 0.0,
+    };
+    let (a, b) = (DeckId::A, DeckId::B);
+    vec![
+        ControlEvent::Transport {
+            deck: a,
+            action: TransportAction::Pause,
+        },
+        ControlEvent::Transport {
+            deck: b,
+            action: TransportAction::Pause,
+        },
+        ControlEvent::Crossfader { position: -1.0 },
+        ControlEvent::ChannelFader {
+            deck: a,
+            value: 1.0,
+        },
+        ControlEvent::ChannelFader {
+            deck: b,
+            value: 1.0,
+        },
+        ControlEvent::Seek {
+            deck: a,
+            position_s: 0.0,
+        },
+        ControlEvent::Seek {
+            deck: b,
+            position_s: in_cue_s.max(0.0),
+        },
+        ControlEvent::Pitch {
+            deck: a,
+            position: 0.0,
+            range_pct: range,
+        },
+        ControlEvent::Pitch {
+            deck: b,
+            position,
+            range_pct: range,
+        },
+        ControlEvent::HeadphoneCue {
+            deck: b,
+            enabled: true,
+        },
+    ]
+}
+
 /// The easiest pair for a first mix: both with a beat grid and long enough, the closest
 /// tempos (within [`MAX_TEMPO_GAP_PCT`]), compatible keys breaking ties, then the lower
 /// ids (deterministic). Returns `(outgoing, incoming)`.
@@ -43,7 +121,8 @@ pub fn pick_pair(c: &[Candidate]) -> Option<(Candidate, Candidate)> {
         .iter()
         .filter(|t| t.bpm.is_some_and(|b| b.is_finite() && b > 40.0) && t.duration_s >= MIN_TRACK_S)
         .collect();
-    let mut best: Option<((f32, bool, u64, u64), (&Candidate, &Candidate))> = None;
+    type Rank = (f32, bool, u64, u64);
+    let mut best: Option<(Rank, (&Candidate, &Candidate))> = None;
     for (i, a) in ok.iter().enumerate() {
         for b in ok.iter().skip(i + 1) {
             let (ba, bb) = (a.bpm.unwrap(), b.bpm.unwrap());
@@ -143,7 +222,9 @@ impl Step {
             Step::Pick => "Two tracks with close tempos are ready. Start when you are.",
             Step::Cue => "Loading both decks and cueing track B on its first downbeat.",
             Step::StartA => "Press play on deck A.",
-            Step::BringInB => "Count deck A's phrases and press play on deck B as a new phrase begins.",
+            Step::BringInB => {
+                "Count deck A's phrases and press play on deck B as a new phrase begins."
+            }
             Step::Blend => "Keep the beats together and move the crossfader over to deck B.",
             Step::Wrap => "Let deck B play on its own for a moment.",
             Step::Report => "Done. Here is your first report card.",
@@ -247,7 +328,9 @@ impl Guided {
         let entered = *self.entered_s.get_or_insert(o.now_s);
         let next = match self.step {
             Step::Pick | Step::Report => None,
-            Step::Cue if o.a_loaded && o.b_loaded => Some((Step::StartA, vec![Effect::StartRecording])),
+            Step::Cue if o.a_loaded && o.b_loaded => {
+                Some((Step::StartA, vec![Effect::StartRecording]))
+            }
             Step::StartA if o.a_playing => Some((Step::BringInB, vec![])),
             Step::BringInB if o.b_playing => Some((Step::Blend, vec![])),
             Step::Blend if o.b_playing && o.crossfader >= CROSSFADER_DONE => {
@@ -302,8 +385,66 @@ mod tests {
         let (a, b) = pick_pair(&c).unwrap();
         assert_eq!((a.id, b.id), (1, 4));
         // Too far apart: nothing.
-        assert!(pick_pair(&[cand(1, Some(100.0), "8A", 200.0), cand(2, Some(128.0), "8A", 200.0)]).is_none());
+        assert!(
+            pick_pair(&[
+                cand(1, Some(100.0), "8A", 200.0),
+                cand(2, Some(128.0), "8A", 200.0)
+            ])
+            .is_none()
+        );
         assert!(pick_pair(&c[..1]).is_none());
+    }
+
+    #[test]
+    fn library_tracks_become_candidates_and_pairs_cue_up() {
+        let mut t = Track {
+            id: 7,
+            title: "Tune".into(),
+            artist: "Someone".into(),
+            duration_ms: 200_000,
+            bpm: Some(126.0),
+            key: None,
+            path: "/t".into(),
+            added_at: 0,
+            source: wheelsync_core::TrackSource::Local,
+            source_id: None,
+            analysis: None,
+            analysis_status: wheelsync_library::AnalysisStatus::Done,
+            download_status: DownloadStatus::Complete,
+        };
+        assert!(Candidate::from_track(&t).is_none(), "no beat grid");
+        t.analysis = Some(wheelsync_core::TrackAnalysis {
+            bpm: Some(126.0),
+            beat_offset_s: 0.1,
+            key: MusicalKey::parse_camelot("8A"),
+            start_offset_s: Some(0.1),
+        });
+        let c = Candidate::from_track(&t).unwrap();
+        assert_eq!(
+            (c.id, c.label.as_str(), c.bpm, c.duration_s),
+            (7, "Someone — Tune", Some(126.0), 200.0)
+        );
+        t.download_status = DownloadStatus::Failed;
+        assert!(Candidate::from_track(&t).is_none());
+
+        let ev = cue_events(Some(128.0), Some(120.0), 0.4);
+        assert!(ev.contains(&ControlEvent::Seek {
+            deck: DeckId::B,
+            position_s: 0.4
+        }));
+        assert!(ev.contains(&ControlEvent::HeadphoneCue {
+            deck: DeckId::B,
+            enabled: true
+        }));
+        let pos = ev.iter().find_map(|e| match e {
+            ControlEvent::Pitch {
+                deck: DeckId::B,
+                position,
+                range_pct,
+            } => Some(position * *range_pct as f32 / 100.0),
+            _ => None,
+        });
+        assert!((pos.unwrap() - (128.0 / 120.0 - 1.0)).abs() < 1e-5);
     }
 
     #[test]
@@ -312,7 +453,10 @@ mod tests {
         assert_eq!(beats_to_phrase(120.0, 0.5, 0.5, 4), 0.0);
         assert!((beats_to_phrase(120.0, 0.5, 1.0, 4) - 31.0).abs() < 1e-9);
         assert!((beats_to_phrase(120.0, 0.5, 16.0, 4) - 1.0).abs() < 1e-9);
-        assert!((beats_to_phrase(120.0, 0.5, 0.0, 4) - 1.0).abs() < 1e-9, "before the grid");
+        assert!(
+            (beats_to_phrase(120.0, 0.5, 0.0, 4) - 1.0).abs() < 1e-9,
+            "before the grid"
+        );
         assert_eq!(countdown_text(0.0, 4), "now");
         assert_eq!(countdown_text(0.4, 4), "1 beat");
         assert_eq!(countdown_text(4.0, 4), "1 bar");
@@ -322,7 +466,10 @@ mod tests {
 
     #[test]
     fn walkthrough_steps_through_to_the_report() {
-        let mut g = Guided::new(cand(1, Some(128.0), "8A", 300.0), cand(2, Some(128.0), "8A", 300.0));
+        let mut g = Guided::new(
+            cand(1, Some(128.0), "8A", 300.0),
+            cand(2, Some(128.0), "8A", 300.0),
+        );
         let mut o = Observation::default();
         assert!(g.update(&o).is_empty(), "waits for Start");
         assert_eq!(g.begin(), vec![Effect::LoadAndCue]);
@@ -371,7 +518,13 @@ mod tests {
                 assert_eq!(c.title, content().lesson(id).unwrap().title);
             }
         }
-        assert_eq!(copy(Step::Report, 1).body, content().onboarding.first_mix.lines);
-        assert_eq!(copy(Step::Report, 0).body, content().onboarding.first_mix_short.lines);
+        assert_eq!(
+            copy(Step::Report, 1).body,
+            content().onboarding.first_mix.lines
+        );
+        assert_eq!(
+            copy(Step::Report, 0).body,
+            content().onboarding.first_mix_short.lines
+        );
     }
 }

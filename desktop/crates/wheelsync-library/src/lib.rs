@@ -18,8 +18,8 @@ pub use import::{
 };
 pub use queue::{DownloadQueue, DownloadSlot, MAX_CONCURRENT_DOWNLOADS};
 pub use sessions::{
-    AxisScoreRow, KIND_FREE, KIND_GUIDED, ScoredTransition, SessionEvent, SessionFilter, SessionRow,
-    SessionStatus, TransitionRow,
+    AxisScoreRow, KIND_FREE, KIND_GUIDED, ScoredTransition, SessionEvent, SessionFilter,
+    SessionRow, SessionStatus, TransitionRow,
 };
 pub use settings::Settings;
 pub use youtube::{

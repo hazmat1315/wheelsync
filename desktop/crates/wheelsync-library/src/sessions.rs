@@ -190,7 +190,14 @@ impl Library {
         self.conn.execute(
             "INSERT INTO sessions (started_at, dir, sample_rate, bit_depth, kind, drill_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![now(), dir.to_string_lossy(), sample_rate, bit_depth, kind, drill_json],
+            params![
+                now(),
+                dir.to_string_lossy(),
+                sample_rate,
+                bit_depth,
+                kind,
+                drill_json
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -226,7 +233,10 @@ impl Library {
         };
         use rusqlite::types::Value as V;
         if let Some(from) = f.from {
-            clauses.push(format!("started_at >= {}", arg(V::Integer(from), &mut args)));
+            clauses.push(format!(
+                "started_at >= {}",
+                arg(V::Integer(from), &mut args)
+            ));
         }
         if let Some(to) = f.to {
             clauses.push(format!("started_at < {}", arg(V::Integer(to), &mut args)));
@@ -680,11 +690,21 @@ mod tests {
         let b = analysed(&lib, "loop", 11 * day, 80.0, (2, 1));
         let c = analysed(&lib, "blind", 12 * day, 92.0, (3, 4));
         let d = lib
-            .create_session_kind(std::path::Path::new("/d"), 48_000, 16, KIND_GUIDED, Some("{}"))
+            .create_session_kind(
+                std::path::Path::new("/d"),
+                48_000,
+                16,
+                KIND_GUIDED,
+                Some("{}"),
+            )
             .unwrap();
         lib.set_session_started_at(d, 13 * day).unwrap();
         let ids = |f: SessionFilter| -> Vec<i64> {
-            lib.search_sessions(&f).unwrap().iter().map(|r| r.id).collect()
+            lib.search_sessions(&f)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect()
         };
         assert_eq!(ids(SessionFilter::default()), vec![d, c, b, a]);
         assert_eq!(
@@ -748,13 +768,19 @@ mod tests {
             .is_err()
         );
         let row = lib.get_session(d).unwrap().unwrap();
-        assert_eq!((row.kind.as_str(), row.drill_json.as_deref()), (KIND_GUIDED, Some("{}")));
+        assert_eq!(
+            (row.kind.as_str(), row.drill_json.as_deref()),
+            (KIND_GUIDED, Some("{}"))
+        );
         lib.set_session_drill(d, Some("{\"reps\":[1.0]}")).unwrap();
         assert_eq!(
             lib.get_session(d).unwrap().unwrap().drill_json.as_deref(),
             Some("{\"reps\":[1.0]}")
         );
-        assert!(matches!(lib.set_session_drill(999, None), Err(LibraryError::NotFound)));
+        assert!(matches!(
+            lib.set_session_drill(999, None),
+            Err(LibraryError::NotFound)
+        ));
         assert!(
             lib.create_session_kind(std::path::Path::new("/x"), 48_000, 16, "Bad Kind", None)
                 .is_err()
@@ -773,10 +799,16 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!((all[0].session_id, all[1].session_id), (a, b));
         assert_eq!(all[1].kind, "loop");
-        assert_eq!((all[1].from_track_id, all[1].to_track_id), (Some(2), Some(1)));
+        assert_eq!(
+            (all[1].from_track_id, all[1].to_track_id),
+            (Some(2), Some(1))
+        );
         assert_eq!(
             all[0].axes,
-            vec![("dead_air".to_owned(), Some(100.0)), ("beat_drift".to_owned(), None)]
+            vec![
+                ("dead_air".to_owned(), Some(100.0)),
+                ("beat_drift".to_owned(), None)
+            ]
         );
     }
 

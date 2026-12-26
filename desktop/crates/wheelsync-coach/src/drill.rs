@@ -174,7 +174,7 @@ impl DrillPlan {
     /// The incoming deck's starting tempo offset for rep `rep` (0-based), percent of the
     /// outgoing tempo.
     pub fn offset_pct(&self, rep: u32) -> f32 {
-        let sign = if rep % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if rep.is_multiple_of(2) { 1.0 } else { -1.0 };
         match self.kind {
             DrillKind::Loop => 0.0,
             DrillKind::TempoLadder => {
@@ -188,7 +188,12 @@ impl DrillPlan {
     /// on the master, the incoming track paused on its cue with its pitch fader set to the
     /// rep's offset (tempos from the tracks' analysed BPMs; `None` = unknown → native
     /// tempo). Send as automation.
-    pub fn rep_setup(&self, rep: u32, out_bpm: Option<f32>, in_bpm: Option<f32>) -> Vec<ControlEvent> {
+    pub fn rep_setup(
+        &self,
+        rep: u32,
+        out_bpm: Option<f32>,
+        in_bpm: Option<f32>,
+    ) -> Vec<ControlEvent> {
         let ratio = match (out_bpm, in_bpm) {
             (Some(o), Some(i)) if o > 0.0 && i > 0.0 => {
                 // Incoming tempo = outgoing tempo × (1 + offset).
@@ -400,7 +405,8 @@ impl DrillResult {
                 r.rep + 1,
                 at,
                 r.offset_pct,
-                r.score.map_or("no transition".to_owned(), |s| format!("{s:.0}")),
+                r.score
+                    .map_or("no transition".to_owned(), |s| format!("{s:.0}")),
                 if r.passed { "yes" } else { "no" }
             ));
         }
@@ -424,7 +430,11 @@ mod tests {
             .into_iter()
             .map(|a| AxisReport {
                 axis: a,
-                score: if a == Axis::BeatDrift { drift } else { Some(overall) },
+                score: if a == Axis::BeatDrift {
+                    drift
+                } else {
+                    Some(overall)
+                },
                 fault: false,
                 headline: String::new(),
                 findings: vec![],
@@ -439,8 +449,14 @@ mod tests {
             crossover_s: start + 4.0,
             from_deck: DeckId::A,
             to_deck: DeckId::B,
-            from_track: TrackLabel { id: Some(from), label: String::new() },
-            to_track: TrackLabel { id: Some(to), label: String::new() },
+            from_track: TrackLabel {
+                id: Some(from),
+                label: String::new(),
+            },
+            to_track: TrackLabel {
+                id: Some(to),
+                label: String::new(),
+            },
             blend: true,
             mixed_by: MixedBy::Human,
             axes,
@@ -474,7 +490,10 @@ mod tests {
     #[test]
     fn plans_clamp_and_round_trip_as_json() {
         let mut p = DrillPlan::new(DrillKind::Loop, 1, 2, "a", "b", 99, f32::NAN, -3.0, 1.0);
-        assert_eq!((p.reps, p.target, p.out_start_s), (MAX_REPS, DEFAULT_TARGET, 0.0));
+        assert_eq!(
+            (p.reps, p.target, p.out_start_s),
+            (MAX_REPS, DEFAULT_TARGET, 0.0)
+        );
         p.mark_rep(0.0);
         p.mark_rep(30.5);
         p.mark_rep(10.0); // out of order: ignored
@@ -513,25 +532,38 @@ mod tests {
         let pitch_in = ev
             .iter()
             .find_map(|e| match e {
-                ControlEvent::Pitch { deck, position, range_pct } if *deck == IN_DECK => {
-                    Some(*position * *range_pct as f32 / 100.0)
-                }
+                ControlEvent::Pitch {
+                    deck,
+                    position,
+                    range_pct,
+                } if *deck == IN_DECK => Some(*position * *range_pct as f32 / 100.0),
                 _ => None,
             })
             .unwrap();
         assert!((pitch_in - 0.008).abs() < 1e-5, "{pitch_in}");
-        assert!(ev.contains(&ControlEvent::Seek { deck: IN_DECK, position_s: 0.25 }));
-        assert!(ev.contains(&ControlEvent::Seek { deck: OUT_DECK, position_s: 64.0 }));
+        assert!(ev.contains(&ControlEvent::Seek {
+            deck: IN_DECK,
+            position_s: 0.25
+        }));
+        assert!(ev.contains(&ControlEvent::Seek {
+            deck: OUT_DECK,
+            position_s: 64.0
+        }));
         assert!(ev.contains(&ControlEvent::Crossfader { position: -1.0 }));
         assert_eq!(
             ev.first(),
-            Some(&ControlEvent::Transport { deck: IN_DECK, action: TransportAction::Pause })
+            Some(&ControlEvent::Transport {
+                deck: IN_DECK,
+                action: TransportAction::Pause
+            })
         );
         // Unknown BPMs: offset from native tempo; clamped to the fader.
         let ev = p.rep_setup(0, None, Some(120.0));
-        assert!(ev.iter().any(|e| matches!(e, ControlEvent::Pitch { deck, position, range_pct }
+        assert!(ev.iter().any(
+            |e| matches!(e, ControlEvent::Pitch { deck, position, range_pct }
             if *deck == IN_DECK && *range_pct == DRILL_PITCH_RANGE
-                && (*position - 2.0 / DRILL_PITCH_RANGE as f32).abs() < 1e-5)));
+                && (*position - 2.0 / DRILL_PITCH_RANGE as f32).abs() < 1e-5)
+        ));
         let far = p.rep_setup(0, Some(170.0), Some(80.0));
         assert!(far.iter().any(|e| matches!(e, ControlEvent::Pitch { deck, position, .. } if *deck == IN_DECK && *position == 1.0)));
     }
@@ -559,8 +591,14 @@ mod tests {
         assert_eq!(res.trend(), Some(-7.0));
         assert!((res.mean().unwrap() - 72.333).abs() < 0.01);
         let md = res.to_markdown(&p, &r);
-        assert!(md.contains("| 3 | – | +0.0% | no transition | no |"), "{md}");
-        assert!(res.summary().starts_with("Loop drill: 2/4 reps at or above 70"));
+        assert!(
+            md.contains("| 3 | – | +0.0% | no transition | no |"),
+            "{md}"
+        );
+        assert!(
+            res.summary()
+                .starts_with("Loop drill: 2/4 reps at or above 70")
+        );
     }
 
     #[test]
@@ -568,7 +606,10 @@ mod tests {
         let mut p = plan(DrillKind::Blind);
         p.mark_rep(0.0);
         p.mark_rep(40.0);
-        let r = report(vec![t(10.0, 1, 2, 30.0, Some(88.0)), t(50.0, 1, 2, 95.0, None)]);
+        let r = report(vec![
+            t(10.0, 1, 2, 30.0, Some(88.0)),
+            t(50.0, 1, 2, 95.0, None),
+        ]);
         let res = DrillResult::score(&p, &r);
         assert_eq!(res.reps[0].score, Some(88.0));
         assert!(res.reps[0].passed, "levels don't count in a blind drill");

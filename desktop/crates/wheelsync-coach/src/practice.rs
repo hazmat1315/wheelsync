@@ -3,6 +3,8 @@
 //! (`analysed` with transitions and scores, or `failed` with the reason) and export.
 //! Shared by the Coach tab and `wheelsync --headless --record-practice`.
 
+use crate::drill::{DRILL_MIN_S, DrillKind, DrillPlan, DrillResult};
+use crate::guided::GUIDED_MIN_S;
 use crate::recorder::{FeatureLookup, MIN_SESSION_S, Recorder, RecorderOptions, new_session_dir};
 use crate::report::{SessionReport, clock};
 use crate::session::{REPORT_FILE, Session, SessionError};
@@ -12,8 +14,6 @@ use std::sync::{Arc, Mutex};
 use wheelsync_audio::EngineHandle;
 use wheelsync_audio::output::BitDepth;
 use wheelsync_library::settings::CoachSettings;
-use crate::drill::{DRILL_MIN_S, DrillKind, DrillPlan, DrillResult};
-use crate::guided::GUIDED_MIN_S;
 use wheelsync_library::{KIND_FREE, KIND_GUIDED, Library, LibraryError, SessionRow};
 
 #[derive(Debug, thiserror::Error)]
@@ -169,7 +169,10 @@ pub fn finish(
 
 fn finish_with_min(
     Practice {
-        recorder, id, drill, ..
+        recorder,
+        id,
+        drill,
+        ..
     }: Practice,
     library: &Mutex<Library>,
     settings: &CoachSettings,
@@ -297,7 +300,8 @@ pub fn share_text(report: &SessionReport, index: usize) -> Option<String> {
         t.index + 1,
         t.from_track.label,
         t.to_track.label,
-        t.overall.map_or("not scored".to_owned(), |o| format!("{o:.0}/100"))
+        t.overall
+            .map_or("not scored".to_owned(), |o| format!("{o:.0}/100"))
     );
     for a in &t.axes {
         if let Some(sc) = a.score {

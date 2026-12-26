@@ -145,7 +145,11 @@ pub fn streak(sessions: &[SessionRow], now_s: i64, utc_offset_s: i64) -> Streak 
     }
     let today = day_of(now_s, utc_offset_s);
     let mut current = 0u32;
-    let mut d = if days.contains(&today) { today } else { today - 1 };
+    let mut d = if days.contains(&today) {
+        today
+    } else {
+        today - 1
+    };
     while days.contains(&d) {
         current += 1;
         d -= 1;
@@ -179,7 +183,11 @@ pub fn pairs(trans: &[ScoredTransition]) -> Vec<PairStats> {
             let (mut la, mut lb) = (String::new(), String::new());
             for t in &ts {
                 let (fl, tl) = labels(t);
-                let (x, y) = if t.from_track_id == Some(a) { (fl, tl) } else { (tl, fl) };
+                let (x, y) = if t.from_track_id == Some(a) {
+                    (fl, tl)
+                } else {
+                    (tl, fl)
+                };
                 if !x.is_empty() {
                     la = x;
                 }
@@ -287,7 +295,13 @@ mod tests {
 
     const DAY: i64 = 86_400;
 
-    fn st(session: i64, at: i64, pair: (i64, i64), overall: f32, axes: [Option<f32>; 5]) -> ScoredTransition {
+    fn st(
+        session: i64,
+        at: i64,
+        pair: (i64, i64),
+        overall: f32,
+        axes: [Option<f32>; 5],
+    ) -> ScoredTransition {
         ScoredTransition {
             session_id: session,
             started_at: at,
@@ -329,14 +343,35 @@ mod tests {
     #[test]
     fn sessions_become_trend_points_with_axis_means() {
         let t = vec![
-            st(1, 100, (1, 2), 60.0, [Some(100.0), Some(50.0), None, Some(40.0), Some(80.0)]),
-            st(1, 100, (2, 3), 80.0, [Some(80.0), Some(70.0), None, None, Some(60.0)]),
-            st(2, 200, (1, 2), 90.0, [Some(100.0), Some(90.0), Some(100.0), Some(80.0), Some(90.0)]),
+            st(
+                1,
+                100,
+                (1, 2),
+                60.0,
+                [Some(100.0), Some(50.0), None, Some(40.0), Some(80.0)],
+            ),
+            st(
+                1,
+                100,
+                (2, 3),
+                80.0,
+                [Some(80.0), Some(70.0), None, None, Some(60.0)],
+            ),
+            st(
+                2,
+                200,
+                (1, 2),
+                90.0,
+                [Some(100.0), Some(90.0), Some(100.0), Some(80.0), Some(90.0)],
+            ),
         ];
         let p = session_points(&t);
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].overall, Some(70.0));
-        assert_eq!(p[0].axes, [Some(90.0), Some(60.0), None, Some(40.0), Some(70.0)]);
+        assert_eq!(
+            p[0].axes,
+            [Some(90.0), Some(60.0), None, Some(40.0), Some(70.0)]
+        );
         assert_eq!(p[0].transitions, 2);
         let pr = progress(&t, &[], 300, 0);
         assert_eq!(pr.best, Some((2, 90.0)));
@@ -361,7 +396,14 @@ mod tests {
             row(7, 100 * DAY, SessionStatus::Failed), // failed sessions don't count
         ];
         let k = streak(&s, now, 0);
-        assert_eq!(k, Streak { current: 2, longest: 3, days_practised: 5 });
+        assert_eq!(
+            k,
+            Streak {
+                current: 2,
+                longest: 3,
+                days_practised: 5
+            }
+        );
         // Practised today: today counts.
         let mut s2 = s.clone();
         s2.push(row(8, 100 * DAY + 10, SessionStatus::Recorded));
@@ -396,7 +438,10 @@ mod tests {
         assert!((p.mean.unwrap() - 61.666).abs() < 0.01);
         let h = pair_history(&t, 2, 1);
         assert_eq!(h.len(), 3);
-        assert_eq!(h.iter().map(|x| x.forward).collect::<Vec<_>>(), vec![false, true, true]);
+        assert_eq!(
+            h.iter().map(|x| x.forward).collect::<Vec<_>>(),
+            vec![false, true, true]
+        );
         assert_eq!(h[2].overall, Some(65.0));
         assert!(pair_history(&t, 1, 9).is_empty());
     }

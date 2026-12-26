@@ -12,14 +12,15 @@ const TEXT_W: f32 = PAGE_W - 2.0 * MARGIN;
 
 /// Helvetica advance widths (1/1000 em) for ASCII 32..=126 (Adobe AFM).
 const HELVETICA: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, // ' '..'/'
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278,
+    278, // ' '..'/'
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, // 0-9
     278, 278, 584, 584, 584, 556, 1015, // ':'..'@'
-    667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722,
-    667, 611, 722, 667, 944, 667, 667, 611, // A-Z
+    667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667,
+    611, 722, 667, 944, 667, 667, 611, // A-Z
     278, 278, 278, 469, 556, 333, // '['..'`'
-    556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333,
-    500, 278, 556, 500, 722, 500, 500, 500, // a-z
+    556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500,
+    278, 556, 500, 722, 500, 500, 500, // a-z
     334, 260, 334, 584, // '{'..'~'
 ];
 
@@ -137,7 +138,11 @@ fn wrap(bytes: &[u8], font: Font, size: f32, max_w: f32) -> Vec<Vec<u8>> {
 
 /// Drop inline Markdown markers.
 fn plain(s: &str) -> String {
-    s.replace("**", "").replace('`', "").replace(" *", " ").replace("* ", " ").replace("*:", ":")
+    s.replace("**", "")
+        .replace('`', "")
+        .replace(" *", " ")
+        .replace("* ", " ")
+        .replace("*:", ":")
 }
 
 struct Layout {
@@ -170,7 +175,10 @@ impl Layout {
 
     fn para(&mut self, text: &str, font: Font, size: f32, indent: f32, bullet: bool) {
         let bytes = win_ansi(&plain(text));
-        for (i, l) in wrap(&bytes, font, size, TEXT_W - indent).into_iter().enumerate() {
+        for (i, l) in wrap(&bytes, font, size, TEXT_W - indent)
+            .into_iter()
+            .enumerate()
+        {
             if bullet && i == 0 {
                 self.line(MARGIN + indent - 10.0, &[0x95], Font::Regular, size);
                 self.y += size * 1.35; // same baseline as the text
@@ -194,7 +202,11 @@ impl Layout {
             }
         }
         // Shrink the last column to fit the page.
-        let fixed: usize = widths.iter().take(cols.saturating_sub(1)).map(|w| w + 2).sum();
+        let fixed: usize = widths
+            .iter()
+            .take(cols.saturating_sub(1))
+            .map(|w| w + 2)
+            .sum();
         if let Some(last) = widths.last_mut() {
             *last = (*last).min(max_chars.saturating_sub(fixed).max(8));
         }
@@ -207,12 +219,18 @@ impl Layout {
             let last_lines: Vec<Vec<u8>> = if last.is_empty() {
                 vec![vec![]]
             } else {
-                last.chunks(widths[cols - 1].max(1)).map(<[u8]>::to_vec).collect()
+                last.chunks(widths[cols - 1].max(1))
+                    .map(<[u8]>::to_vec)
+                    .collect()
             };
             for (li, tail) in last_lines.iter().enumerate() {
                 let mut line = Vec::new();
                 for (i, w) in widths.iter().enumerate().take(cols - 1) {
-                    let c = if li == 0 { cells[i].clone() } else { Vec::new() };
+                    let c = if li == 0 {
+                        cells[i].clone()
+                    } else {
+                        Vec::new()
+                    };
                     line.extend_from_slice(&c);
                     line.resize(line.len() + (w + 2).saturating_sub(c.len()), b' ');
                 }
@@ -311,12 +329,21 @@ fn write_pdf(pages: &[Vec<u8>], title: &str) -> Vec<u8> {
     let first_page = 8;
     let mut objs: Vec<Vec<u8>> = Vec::new();
     objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-    let kids: Vec<String> = (0..n).map(|p| format!("{} 0 R", first_page + 2 * p)).collect();
+    let kids: Vec<String> = (0..n)
+        .map(|p| format!("{} 0 R", first_page + 2 * p))
+        .collect();
     objs.push(format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes());
-    for base in ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Courier"] {
+    for base in [
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Courier",
+    ] {
         objs.push(
-            format!("<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>")
-                .into_bytes(),
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>"
+            )
+            .into_bytes(),
         );
     }
     let mut info = b"<< /Producer (Wheelsync Mix Coach) /Title (".to_vec();
@@ -379,7 +406,14 @@ mod tests {
         assert!(pdf[xref..].starts_with(b"xref\n"));
         let table = std::str::from_utf8(&pdf[xref..sx]).unwrap();
         let mut lines = table.lines().skip(1);
-        let count: usize = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+        let count: usize = lines
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
         lines.next(); // free entry
         for (i, l) in lines.take(count - 1).enumerate() {
             let off: usize = l[..10].parse().unwrap();
@@ -407,8 +441,14 @@ mod tests {
         let pdf = markdown_to_pdf(md, "Practice (mix)");
         assert_eq!(check_structure(&pdf), 1);
         assert!(find(&pdf, b"(Practice mix) Tj").is_some());
-        assert!(find(&pdf, b"Length 3:30 \xb7 overall 72/100").is_some(), "middle dot in WinAnsi, bold markers gone");
-        assert!(find(&pdf, b"No gaps \\(none\\)").is_some(), "parentheses escaped");
+        assert!(
+            find(&pdf, b"Length 3:30 \xb7 overall 72/100").is_some(),
+            "middle dot in WinAnsi, bold markers gone"
+        );
+        assert!(
+            find(&pdf, b"No gaps \\(none\\)").is_some(),
+            "parentheses escaped"
+        );
         assert!(find(&pdf, b"Start earlier -> now").is_some());
         assert!(find(&pdf, b"/Title (Practice \\(mix\\))").is_some());
         assert!(find(&pdf, b"|---").is_none(), "table rule rows dropped");
