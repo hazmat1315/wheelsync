@@ -532,9 +532,16 @@ impl CoachView {
             ui.label(RichText::new(&l.objective).size(12.0).color(p.text_dim));
         }
         let hint = if recording {
+            // The kept-minimum depends on the kind: a drill rep or guided mix only
+            // needs 30 s (practice::min_session_s), a free mix the full 2 min.
+            let min_s = self
+                .active
+                .as_ref()
+                .map(|a| a.min_s())
+                .unwrap_or(MIN_SESSION_S);
             format!(
                 "Mix as usual. Under {} min isn't kept.",
-                (MIN_SESSION_S / 60.0) as u32
+                (min_s / 60.0).ceil() as u32
             )
         } else {
             "Records the master output and your moves, then scores every transition.".into()

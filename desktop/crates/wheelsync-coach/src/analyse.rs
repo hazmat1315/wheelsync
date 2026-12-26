@@ -129,6 +129,7 @@ fn transition(ctx: &Ctx, weights: &[u8; 5]) -> TransitionReport {
         .collect();
     let tl = &ctx.session.timeline;
     let pos = |deck: usize| frame_at(tl, seg.start_s).map(|f| f.decks[deck].position_s);
+    let keys = score::key_check(ctx);
     TransitionReport {
         index: seg.index,
         start_s: seg.start_s,
@@ -142,8 +143,8 @@ fn transition(ctx: &Ctx, weights: &[u8; 5]) -> TransitionReport {
         mixed_by: mixed_by(ctx),
         overall: weighted_overall(&axes, weights),
         axes,
-        key_warning: score::key_check(ctx).0,
-        key_check: score::key_check(ctx).1,
+        key_warning: keys.0,
+        key_check: keys.1,
         drift_point_s: drift_point.filter(|_| drift.fault),
         from_position_s: pos(seg.from_deck.index()),
         to_position_s: pos(seg.to_deck.index()),

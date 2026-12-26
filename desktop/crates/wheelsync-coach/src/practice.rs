@@ -68,8 +68,8 @@ pub fn min_session_s(kind: &str) -> f64 {
 /// How a stopped recording ended up.
 #[derive(Debug)]
 pub enum Finished {
-    /// Shorter than [`MIN_SESSION_S`]: the row and files are gone.
-    TooShort { duration_s: f64 },
+    /// Shorter than the kind's minimum: the row and files are gone.
+    TooShort { duration_s: f64, min_s: f64 },
     /// Kept, not analysed (auto-analyse off).
     Saved { session: Session },
     Analysed {
@@ -82,10 +82,10 @@ impl Finished {
     /// One line for the user.
     pub fn message(&self) -> String {
         match self {
-            Finished::TooShort { duration_s } => format!(
+            Finished::TooShort { duration_s, min_s } => format!(
                 "Recording was {} — under {} min isn't kept.",
                 clock(*duration_s),
-                (MIN_SESSION_S / 60.0) as u32
+                (min_s / 60.0).ceil() as u32
             ),
             Finished::Saved { session } => {
                 format!("Saved a {} session.", clock(session.duration_s))
@@ -220,6 +220,7 @@ fn finish_with_min(
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(Finished::TooShort {
             duration_s: session.duration_s,
+            min_s,
         });
     }
     {
@@ -445,7 +446,7 @@ mod tests {
     #[test]
     fn too_short_sessions_are_dropped_with_their_files() {
         let (dir, lib, r) = record(MIN_SESSION_S, true);
-        let Finished::TooShort { duration_s } = r.unwrap() else {
+        let Finished::TooShort { duration_s, .. } = r.unwrap() else {
             panic!("kept a short session")
         };
         assert!(duration_s < 5.0);

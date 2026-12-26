@@ -641,7 +641,7 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
             ));
         }
         tips.push(format!(
-            "Worst point at {} ({:.0} ms) — play it back with “Jump to drift point”.",
+            "Worst point at {} ({:.0} ms) — play it back with “Jump to drift”.",
             clock(worst_t),
             worst.abs()
         ));

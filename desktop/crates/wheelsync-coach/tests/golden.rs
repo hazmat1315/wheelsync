@@ -224,7 +224,7 @@ fn golden_beat_drift_unsynced_tempo_is_flagged_with_tempo_tip() {
         "{:?}",
         d.tips
     );
-    assert!(d.tips.iter().any(|x| x.contains("Jump to drift point")));
+    assert!(d.tips.iter().any(|x| x.contains("Jump to drift")));
     let worst = t.drift_point_s.expect("drift point");
     assert!(worst > 40.0 && worst <= t.end_s + 1e-6, "{worst}");
     // In phase at the start: no phase tip.
