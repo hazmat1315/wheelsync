@@ -649,6 +649,7 @@ pub fn coach_sessions() -> (
             axes,
             overall: Some(overall),
             key_warning: None,
+            key_check: true,
             drift_point_s: None,
             from_position_s: Some(180.0),
             to_position_s: Some(0.0),

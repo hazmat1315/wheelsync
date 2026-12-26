@@ -1410,6 +1410,7 @@ mod tests {
             axes,
             overall: None,
             key_warning: None,
+            key_check: true,
             drift_point_s: None,
             from_position_s: None,
             to_position_s: None,

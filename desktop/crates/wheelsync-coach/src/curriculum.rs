@@ -14,7 +14,8 @@
 //!   same per-axis calibration as the report-card tips ([`content::severity_of`]), so
 //!   "clean" means the same thing on the card and in the course. The attempt passes when
 //!   `pass_count` units pass. `key_clash` is not a score: a unit passes it when the
-//!   coach raised no "likely key clash" warning.
+//!   coach compared the two tracks' keys and raised no "likely key clash" warning —
+//!   with a key undetected the check never ran, so the unit counts as unmeasured.
 //! * **Attempt score.** Mean over units of the mean of the lesson's `scored_by` axes:
 //!   the number mastery and the course view track.
 //! * **Mastery** per skill (bronze/silver/gold) comes from *history*, never a single
@@ -425,9 +426,15 @@ pub fn unit_passes(p: &LessonPlan, t: &TransitionReport) -> bool {
     for g in &p.gate {
         match g {
             Target::KeyClash => {
-                measured = true;
-                if t.key_warning.is_some() {
-                    return false;
+                // Only a transition whose keys were actually compared can pass this
+                // gate: with a key undetected the coach raised no warning because it
+                // had nothing to compare, so the unit stays unmeasured (and fails,
+                // per the rule above) rather than passing by absence.
+                if t.key_check {
+                    measured = true;
+                    if t.key_warning.is_some() {
+                        return false;
+                    }
                 }
             }
             Target::Axis(a) => {
@@ -519,16 +526,23 @@ pub fn backfill_guided(lib: &Library) -> Result<usize, LibraryError> {
         if row.kind != KIND_GUIDED || row.lesson_id.is_some() {
             continue;
         }
-        lib.set_session_lesson(row.id, Some(lesson))?;
-        n += 1;
+        // Grade before tagging: if the report can't be loaded the session stays
+        // untagged and a later startup retries, instead of being tagged but never
+        // graded.
         if row.status == SessionStatus::Analysed {
+            let report = crate::load_report(lib, &row);
+            if let Err(e) = report {
+                tracing::warn!("could not load the report of guided session {}: {e}", row.id);
+                continue;
+            }
             let row = SessionRow {
                 lesson_id: Some(lesson.clone()),
                 ..row
             };
-            let report = crate::load_report(lib, &row)?;
-            record(lib, &row, &report)?;
+            record(lib, &row, &report.unwrap())?;
         }
+        lib.set_session_lesson(row.id, Some(lesson))?;
+        n += 1;
     }
     Ok(n)
 }

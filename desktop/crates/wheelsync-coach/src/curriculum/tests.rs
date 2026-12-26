@@ -41,6 +41,7 @@ fn tr(index: usize, from: u64, to: u64, scores: [Option<f32>; 5]) -> TransitionR
         axes,
         overall: Some(80.0),
         key_warning: None,
+        key_check: true,
         drift_point_s: None,
         from_position_s: None,
         to_position_s: None,
@@ -194,6 +195,20 @@ fn practice_axes_narrow_the_gate_but_not_the_focus() {
     assert!(unit_passes(&p, &t));
     let strict = plan_id("harmonic_mixing.mood_shift");
     assert!(!unit_passes(&strict, &t));
+}
+
+#[test]
+fn key_gate_is_unmeasured_when_the_check_never_ran() {
+    // A missing key means the coach never compared anything: "no warning" must not
+    // pass the gate (the honesty rule that a unit with nothing measured fails).
+    let p = plan_id("harmonic_mixing.mood_shift");
+    let mut t = tr(0, 1, 2, dp(None, Some(100.0)));
+    t.key_check = false;
+    assert!(!unit_passes(&p, &t), "keys unknown: unmeasured, not a pass");
+    t.key_check = true;
+    assert!(unit_passes(&p, &t), "keys compared, compatible");
+    t.key_warning = Some("Likely key clash".into());
+    assert!(!unit_passes(&p, &t), "keys compared, clash");
 }
 
 // ------------------------------------------------------------------ evaluation

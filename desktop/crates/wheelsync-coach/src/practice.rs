@@ -150,11 +150,14 @@ pub fn start_lesson(
         kind,
         drill.as_ref().map(DrillPlan::to_json).as_deref(),
     )?;
-    if let Some(l) = lesson
-        && let Err(e) = library.lock().unwrap().set_session_lesson(id, Some(l))
-    {
-        let _ = library.lock().unwrap().delete_session(id);
-        return Err(e.into());
+    if let Some(l) = lesson {
+        // Bind the result first: in a let-chain the guard's MutexGuard stays alive
+        // inside the block, so locking again here would deadlock the caller.
+        let tag = library.lock().unwrap().set_session_lesson(id, Some(l));
+        if let Err(e) = tag {
+            let _ = library.lock().unwrap().delete_session(id);
+            return Err(e.into());
+        }
     }
     let lib = library.clone();
     let features: FeatureLookup = Box::new(move |track| {
