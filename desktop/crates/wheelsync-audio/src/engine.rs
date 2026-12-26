@@ -19,6 +19,7 @@ use crate::dsp::{
     DjFilter, Smoothed, ThreeBandEq, crossfader_gains, db_to_gain, fader_gain, soft_clip,
 };
 use crate::fx::DeckFx;
+use crate::master_tap::{DeckFrame, MasterSender, MasterTap, master_tap};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +33,10 @@ const GARBAGE_QUEUE: usize = 16;
 const HOT_CUE_QUEUE: usize = 256;
 /// Simultaneous cue-bus listeners (one per streaming controller).
 const MAX_CUE_TAPS: usize = 8;
+/// Simultaneous master recorders (Mix Coach).
+const MAX_MASTER_TAPS: usize = 2;
+/// Control events buffered for an event log reader (see [`EngineHandle::log_events`]).
+const EVENT_LOG_QUEUE: usize = 65_536;
 const MAX_COMMANDS_PER_BLOCK: usize = 256;
 /// Parameter ramp time for gains.
 const RAMP_SECONDS: f32 = 0.005;
@@ -187,6 +192,7 @@ pub enum EngineCommand {
     },
     Unload(DeckId),
     AddCueTap(CueSender),
+    AddMasterTap(MasterSender),
 }
 
 /// Things the audio thread is done with, sent back so they are freed elsewhere.
@@ -195,6 +201,7 @@ enum Garbage {
     Track(DeckTrack),
     Audio(DeckAudio),
     Tap(CueSender),
+    MasterTap(MasterSender),
 }
 
 /// Everything the UI / link needs to mirror, `Copy` so publishing never allocates.
@@ -233,6 +240,25 @@ impl InputCounts {
     }
 }
 
+/// Who sent a control event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSource {
+    /// A person: desktop UI or a controller ([`EngineHandle::control`]).
+    Human,
+    /// Automation: the Auto-DJ ([`EngineHandle::control_automation`]).
+    Automation,
+}
+
+/// A control event as the event log saw it (see [`EngineHandle::log_events`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoggedEvent {
+    /// Engine frame counter when the event was queued. The engine applies it at the start
+    /// of the next block, so this is accurate to one device buffer.
+    pub frame: u64,
+    pub source: InputSource,
+    pub event: ControlEvent,
+}
+
 /// What a control event counts as in [`InputCounts`]. `None`: master/monitoring controls.
 enum InputTarget {
     Deck(DeckId),
@@ -268,6 +294,10 @@ struct InputActivity {
 
 struct Shared {
     snapshot: Mutex<EngineSnapshot>,
+    /// Frames rendered so far (the audio thread stores it every block; lock-free).
+    frames: AtomicU64,
+    /// Where control events are copied while someone records them.
+    event_log: Mutex<Option<Sender<LoggedEvent>>>,
     input: InputActivity,
     loaded: Mutex<[Option<Arc<TrackMeta>>; NUM_DECKS]>,
     garbage_rx: Receiver<Garbage>,
@@ -306,13 +336,46 @@ impl EngineHandle {
         if let Some(c) = counter {
             c.fetch_add(1, Ordering::Relaxed);
         }
+        self.log(ev, InputSource::Human);
         self.send(EngineCommand::Control(ev))
     }
 
     /// Queue a control event from automation (Auto-DJ). Same path into the engine as
     /// [`EngineHandle::control`], but not counted as human input.
     pub fn control_automation(&self, ev: ControlEvent) -> bool {
+        self.log(ev, InputSource::Automation);
         self.send(EngineCommand::Control(ev))
+    }
+
+    fn log(&self, event: ControlEvent, source: InputSource) {
+        let log = self.shared.event_log.lock().unwrap();
+        if let Some(tx) = log.as_ref() {
+            let frame = self.shared.frames.load(Ordering::Relaxed);
+            let _ = tx.try_send(LoggedEvent {
+                frame,
+                source,
+                event,
+            });
+        }
+    }
+
+    /// Start copying every control event (human and automation) to the returned
+    /// receiver, stamped with the engine frame. Replaces any earlier log; drop the
+    /// receiver or call [`EngineHandle::stop_event_log`] to stop. Events are dropped if
+    /// the reader falls more than 65 536 events behind.
+    pub fn log_events(&self) -> Receiver<LoggedEvent> {
+        let (tx, rx) = bounded(EVENT_LOG_QUEUE);
+        *self.shared.event_log.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    pub fn stop_event_log(&self) {
+        *self.shared.event_log.lock().unwrap() = None;
+    }
+
+    /// Frames the engine has rendered so far (lock-free).
+    pub fn frames_rendered(&self) -> u64 {
+        self.shared.frames.load(Ordering::Relaxed)
     }
 
     /// Running totals of human control events (see [`InputCounts`]).
@@ -428,6 +491,14 @@ impl EngineHandle {
         self.send(EngineCommand::AddCueTap(tx)).then_some(tap)
     }
 
+    /// Start recording the master output with per-block deck states (Mix Coach). Drop the
+    /// tap to stop. If the engine has no room for another recorder the tap reports
+    /// closed. `None` if the engine's command queue is full.
+    pub fn tap_master(&self) -> Option<MasterTap> {
+        let (tx, tap) = master_tap();
+        self.send(EngineCommand::AddMasterTap(tx)).then_some(tap)
+    }
+
     pub fn has_hot_cue_changes(&self) -> bool {
         !self.shared.hot_cue_rx.is_empty()
     }
@@ -464,6 +535,7 @@ pub struct Engine {
     garbage_tx: Sender<Garbage>,
     hot_cue_tx: Sender<HotCueChange>,
     cue_taps: Vec<CueSender>,
+    master_taps: Vec<MasterSender>,
     shared: Arc<Shared>,
     frames_rendered: u64,
     meters: Meters,
@@ -486,6 +558,8 @@ impl Engine {
         };
         let shared = Arc::new(Shared {
             snapshot: Mutex::new(snapshot),
+            frames: AtomicU64::new(0),
+            event_log: Mutex::new(None),
             input: InputActivity::default(),
             loaded: Mutex::new([None, None]),
             garbage_rx,
@@ -512,6 +586,7 @@ impl Engine {
             garbage_tx,
             hot_cue_tx,
             cue_taps: Vec::with_capacity(MAX_CUE_TAPS),
+            master_taps: Vec::with_capacity(MAX_MASTER_TAPS),
             shared: shared.clone(),
             frames_rendered: 0,
             meters: Meters::default(),
@@ -562,6 +637,13 @@ impl Engine {
                         self.cue_taps.push(tap);
                     } else {
                         let _ = self.garbage_tx.try_send(Garbage::Tap(tap));
+                    }
+                }
+                EngineCommand::AddMasterTap(tap) => {
+                    if self.master_taps.len() < MAX_MASTER_TAPS {
+                        self.master_taps.push(tap);
+                    } else {
+                        let _ = self.garbage_tx.try_send(Garbage::MasterTap(tap));
                     }
                 }
             }
@@ -696,6 +778,24 @@ impl Engine {
         let n = out.len() / 2;
         let sr = self.sr as f64;
         let (xa, xb) = crossfader_gains(self.mixer.crossfader, self.mixer.curve);
+        let recording = !self.master_taps.is_empty();
+        let mut deck_frames = [DeckFrame::default(); NUM_DECKS];
+        if recording {
+            for (i, f) in deck_frames.iter_mut().enumerate() {
+                let s = self.decks[i].state();
+                let ch = self.mixer.channels[i];
+                *f = DeckFrame {
+                    track_id: s.track_id,
+                    playing: s.playing,
+                    position_s: s.position_s,
+                    tempo_ratio: s.tempo_ratio,
+                    gain: fader_gain(ch.fader) * if i == 0 { xa } else { xb },
+                    trim_db: ch.trim_db,
+                    eq_low_db: ch.eq_db[EqBand::Low as usize],
+                    peak: 0.0,
+                };
+            }
+        }
         out.fill(0.0);
         let cue_buf = &mut self.cue_buf[..n * 2];
         cue_buf.fill(0.0);
@@ -757,6 +857,20 @@ impl Engine {
             pl = pl.max(fr[0].abs());
             pr = pr.max(fr[1].abs());
         }
+        if recording {
+            for (f, p) in deck_frames.iter_mut().zip(deck_peaks) {
+                f.peak = p;
+            }
+            let mut i = 0;
+            while i < self.master_taps.len() {
+                if self.master_taps[i].push(self.frames_rendered, out, deck_frames) {
+                    i += 1;
+                } else {
+                    let gone = self.master_taps.swap_remove(i);
+                    let _ = self.garbage_tx.try_send(Garbage::MasterTap(gone));
+                }
+            }
+        }
         if cue_out.is_some() || !self.cue_taps.is_empty() {
             let mix = self.mixer.headphone_mix;
             for (c, m) in cue_buf.iter_mut().zip(out.iter()) {
@@ -781,6 +895,9 @@ impl Engine {
             master_r: pr,
         };
         self.frames_rendered += n as u64;
+        self.shared
+            .frames
+            .store(self.frames_rendered, Ordering::Relaxed);
         if let Ok(mut s) = self.shared.snapshot.try_lock() {
             *s = self.snapshot();
         }
@@ -1445,5 +1562,29 @@ mod tests {
             (after - before).abs() < 2.0 / SR as f64,
             "{before} → {after}"
         );
+    }
+
+    #[test]
+    fn event_log_tags_human_and_automation_with_the_engine_frame() {
+        let (mut e, h) = Engine::new(SR);
+        h.control(ControlEvent::Crossfader { position: 0.5 });
+        let log = h.log_events();
+        let mut out = vec![0.0f32; 1024 * 2];
+        e.render(&mut out);
+        assert_eq!(h.frames_rendered(), 1024);
+        h.control(ControlEvent::Crossfader { position: -0.5 });
+        h.control_automation(ControlEvent::ChannelFader {
+            deck: DeckId::B,
+            value: 0.3,
+        });
+        let got: Vec<LoggedEvent> = log.try_iter().collect();
+        assert_eq!(got.len(), 2, "only events after the log started");
+        assert_eq!(got[0].source, InputSource::Human);
+        assert_eq!(got[0].frame, 1024);
+        assert_eq!(got[0].event, ControlEvent::Crossfader { position: -0.5 });
+        assert_eq!(got[1].source, InputSource::Automation);
+        h.stop_event_log();
+        h.control(ControlEvent::Crossfader { position: 0.0 });
+        assert!(log.try_recv().is_err());
     }
 }

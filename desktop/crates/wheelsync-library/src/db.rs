@@ -114,7 +114,7 @@ pub struct Playlist {
     pub track_count: u32,
 }
 
-const SCHEMA_VERSION: i32 = 6;
+pub(crate) const SCHEMA_VERSION: i32 = 7;
 
 /// Version of the analysis stored per track. Raise it when the algorithms improve enough
 /// that tracks should be analysed again (known BPM and key values are kept).
@@ -228,9 +228,64 @@ CREATE TABLE track_features (
 );
 "#;
 
+/// v7: Mix Coach practice sessions. A session is one recording (`dir` holds `mix.wav` and
+/// its timeline); analysis fills `session_transitions` with one row per detected
+/// transition and `transition_scores` with one row per scoring axis (`score` NULL = not
+/// applicable, e.g. beat drift on a hard cut). `session_events` is the control-event log
+/// of the recording, tagged human or Auto-DJ. Track ids are not foreign keys: a session
+/// outlives the tracks it played.
+const SCHEMA_V7: &str = r#"
+CREATE TABLE sessions (
+    id               INTEGER PRIMARY KEY,
+    started_at       INTEGER NOT NULL,
+    dir              TEXT NOT NULL,
+    duration_s       REAL NOT NULL DEFAULT 0,
+    sample_rate      INTEGER NOT NULL,
+    bit_depth        INTEGER NOT NULL CHECK (bit_depth IN (16, 24)),
+    status           TEXT NOT NULL DEFAULT 'recording'
+                     CHECK (status IN ('recording', 'recorded', 'analysed', 'failed')),
+    scoring_version  INTEGER,
+    overall_score    REAL,
+    transition_count INTEGER NOT NULL DEFAULT 0,
+    analysed_at      INTEGER,
+    summary_json     TEXT
+);
+CREATE TABLE session_transitions (
+    id            INTEGER PRIMARY KEY,
+    session_id    INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    idx           INTEGER NOT NULL,
+    start_s       REAL NOT NULL,
+    end_s         REAL NOT NULL,
+    crossover_s   REAL NOT NULL,
+    from_deck     INTEGER NOT NULL,
+    to_deck       INTEGER NOT NULL,
+    from_track_id INTEGER,
+    to_track_id   INTEGER,
+    overall_score REAL,
+    details_json  TEXT NOT NULL,
+    UNIQUE (session_id, idx)
+);
+CREATE TABLE transition_scores (
+    transition_id INTEGER NOT NULL REFERENCES session_transitions(id) ON DELETE CASCADE,
+    axis          TEXT NOT NULL,
+    score         REAL,
+    details_json  TEXT NOT NULL,
+    PRIMARY KEY (transition_id, axis)
+);
+CREATE TABLE session_events (
+    id           INTEGER PRIMARY KEY,
+    session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    t_s          REAL NOT NULL,
+    source       TEXT NOT NULL CHECK (source IN ('human', 'auto')),
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX session_events_by_time ON session_events (session_id, t_s);
+"#;
+
 /// `MIGRATIONS[n]` upgrades schema version n to n + 1. Never edit a released entry.
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
-    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
 ];
 
 const FEATURE_COLS: &str = "track_id, grid_bpm, grid_offset_s, beats_per_bar, downbeat_offset_s, downbeat_confidence, energy, loudness_db, centroid, onset_rate, band_low, band_mid, band_high";
@@ -323,7 +378,7 @@ fn row_to_track(r: &Row) -> rusqlite::Result<Track> {
     })
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -341,7 +396,7 @@ pub fn fts_query(input: &str) -> Option<String> {
 }
 
 pub struct Library {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Library {

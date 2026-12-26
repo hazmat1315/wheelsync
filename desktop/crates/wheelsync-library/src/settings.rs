@@ -18,6 +18,76 @@ const AUDIO_DEVICE: &str = "audio_device";
 const AUDIO_BUFFER: &str = "audio_buffer_frames";
 const DECK_A_COLOR: &str = "deck_a_color";
 const DECK_B_COLOR: &str = "deck_b_color";
+const COACH_BIT_DEPTH: &str = "coach_bit_depth";
+const COACH_MAX_MINUTES: &str = "coach_max_minutes";
+const COACH_WEIGHTS: &str = "coach_weights";
+const COACH_AUTO_ANALYSE: &str = "coach_auto_analyse";
+
+/// Mix Coach recording length limits, minutes: a practice session must be at least the
+/// minimum to be analysed; the maximum is a setting within this range.
+pub const COACH_MIN_MINUTES: u32 = 2;
+pub const COACH_MAX_MINUTES_LIMIT: u32 = 60;
+/// Mix Coach scoring axes, in the order of [`CoachSettings::weights`].
+pub const COACH_AXES: usize = 5;
+
+/// Mix Coach settings (all in `tools.conf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoachSettings {
+    /// WAV sample format of recordings: 16 or 24 bit. (The sample rate is the audio
+    /// device's, 44.1 or 48 kHz.)
+    pub bit_depth: u16,
+    /// Recording stops by itself after this many minutes
+    /// ([`COACH_MIN_MINUTES`]..=[`COACH_MAX_MINUTES_LIMIT`]).
+    pub max_minutes: u32,
+    /// Weight of each axis in a transition's overall score (dead air, gain match, clipping,
+    /// beat drift, phrase alignment), 0..=10; 0 leaves an axis out of the overall score.
+    pub weights: [u8; COACH_AXES],
+    /// Analyse a session as soon as its recording stops.
+    pub auto_analyse: bool,
+}
+
+impl Default for CoachSettings {
+    fn default() -> Self {
+        CoachSettings {
+            bit_depth: 16,
+            max_minutes: COACH_MAX_MINUTES_LIMIT,
+            weights: [1; COACH_AXES],
+            auto_analyse: true,
+        }
+    }
+}
+
+impl CoachSettings {
+    /// Values forced into range.
+    pub fn sanitized(mut self) -> Self {
+        if !matches!(self.bit_depth, 16 | 24) {
+            self.bit_depth = 16;
+        }
+        self.max_minutes = self
+            .max_minutes
+            .clamp(COACH_MIN_MINUTES, COACH_MAX_MINUTES_LIMIT);
+        for w in &mut self.weights {
+            *w = (*w).min(10);
+        }
+        self
+    }
+}
+
+fn parse_weights(v: &str) -> Option<[u8; COACH_AXES]> {
+    let parts: Vec<u8> = v
+        .split(',')
+        .map(|p| p.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    parts.try_into().ok()
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -31,6 +101,8 @@ pub struct Settings {
     /// Accent colours of the decks (RGB); `None` = the theme default.
     pub deck_a_color: Option<[u8; 3]>,
     pub deck_b_color: Option<[u8; 3]>,
+    /// Mix Coach; keys not in the file keep their defaults.
+    pub coach: CoachSettings,
 }
 
 /// `1AC8F5` or `#1ac8f5` → RGB.
@@ -69,6 +141,26 @@ impl Settings {
                 AUDIO_BUFFER => s.audio_buffer_frames = v.parse().ok(),
                 DECK_A_COLOR => s.deck_a_color = parse_hex_rgb(v),
                 DECK_B_COLOR => s.deck_b_color = parse_hex_rgb(v),
+                COACH_BIT_DEPTH => {
+                    if let Ok(b) = v.parse() {
+                        s.coach.bit_depth = b;
+                    }
+                }
+                COACH_MAX_MINUTES => {
+                    if let Ok(m) = v.parse() {
+                        s.coach.max_minutes = m;
+                    }
+                }
+                COACH_WEIGHTS => {
+                    if let Some(w) = parse_weights(v) {
+                        s.coach.weights = w;
+                    }
+                }
+                COACH_AUTO_ANALYSE => {
+                    if let Some(b) = parse_bool(v) {
+                        s.coach.auto_analyse = b;
+                    }
+                }
                 _ => {
                     if let Some(t) = Tool::ALL.into_iter().find(|t| t.name() == k) {
                         *s.tool_slot(t) = Some(PathBuf::from(v));
@@ -76,6 +168,7 @@ impl Settings {
                 }
             }
         }
+        s.coach = s.coach.sanitized();
         s
     }
 
@@ -103,7 +196,7 @@ impl Settings {
     /// Every managed key with its value (`None` = not set).
     fn entries(&self) -> Vec<(&'static str, Option<String>)> {
         let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
-        vec![
+        let mut out = vec![
             (Tool::YtDlp.name(), path(&self.yt_dlp)),
             (Tool::Ffmpeg.name(), path(&self.ffmpeg)),
             (Tool::Ffprobe.name(), path(&self.ffprobe)),
@@ -114,7 +207,34 @@ impl Settings {
             ),
             (DECK_A_COLOR, self.deck_a_color.map(format_hex_rgb)),
             (DECK_B_COLOR, self.deck_b_color.map(format_hex_rgb)),
-        ]
+        ];
+        // Coach keys are written only when they differ from the defaults, so a file
+        // written before the coach existed doesn't grow lines nobody chose.
+        let c = self.coach;
+        let d = CoachSettings::default();
+        let if_set = |set: bool, v: String| set.then_some(v);
+        out.extend([
+            (
+                COACH_BIT_DEPTH,
+                if_set(c.bit_depth != d.bit_depth, c.bit_depth.to_string()),
+            ),
+            (
+                COACH_MAX_MINUTES,
+                if_set(c.max_minutes != d.max_minutes, c.max_minutes.to_string()),
+            ),
+            (
+                COACH_WEIGHTS,
+                if_set(
+                    c.weights != d.weights,
+                    c.weights.map(|w| w.to_string()).join(","),
+                ),
+            ),
+            (
+                COACH_AUTO_ANALYSE,
+                if_set(c.auto_analyse != d.auto_analyse, c.auto_analyse.to_string()),
+            ),
+        ]);
+        out
     }
 
     /// The file's new content: `existing` with each managed key's line replaced (or removed
@@ -172,6 +292,36 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::tools::parse_config;
+
+    #[test]
+    fn coach_settings_parse_sanitise_and_save_only_changes() {
+        let s = Settings::parse("");
+        assert_eq!(s.coach, CoachSettings::default());
+        assert_eq!(s.update_text(""), "");
+        let s = Settings::parse(
+            "coach_bit_depth = 24\ncoach_max_minutes = 90\ncoach_weights = 2, 1,0,3,11\ncoach_auto_analyse = off\n",
+        );
+        assert_eq!(
+            s.coach,
+            CoachSettings {
+                bit_depth: 24,
+                max_minutes: 60,
+                weights: [2, 1, 0, 3, 10],
+                auto_analyse: false,
+            }
+        );
+        let bad = Settings::parse("coach_bit_depth = 20\ncoach_max_minutes = 1\ncoach_weights = 1,2\n");
+        assert_eq!(bad.coach.bit_depth, 16);
+        assert_eq!(bad.coach.max_minutes, COACH_MIN_MINUTES);
+        assert_eq!(bad.coach.weights, [1; COACH_AXES]);
+        let text = s.update_text("# mine\n");
+        assert!(text.contains("coach_weights = 2,1,0,3,10"), "{text}");
+        assert_eq!(Settings::parse(&text).coach, s.coach);
+        // Back to defaults removes the lines again.
+        let mut back = s.clone();
+        back.coach = CoachSettings::default();
+        assert_eq!(back.update_text(&text), "# mine\n");
+    }
 
     #[test]
     fn hex_colours() {

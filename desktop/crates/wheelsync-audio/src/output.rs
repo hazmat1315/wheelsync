@@ -2,11 +2,18 @@
 //! [`Engine::render`] periodically is an output.
 //!
 //! * [`MemorySink`] + [`render_offline`]: deterministic, used by tests.
+//! * [`WavWriter`]: streams interleaved stereo to a 16/24-bit PCM WAV file.
+//! * [`RecordingTap`]: drains the engine's master tap ([`crate::master_tap`]) into a
+//!   [`WavWriter`] plus a timeline of per-deck mixer state — a Mix Coach practice recording.
 //! * [`NullOutput`]: real-time paced render thread without a device (headless servers,
 //!   CI, machines without audio hardware).
 //! * [`CpalOutput`] (feature `cpal`): the real low-latency device output.
 
 use crate::engine::{Engine, MAX_BLOCK};
+use crate::master_tap::{DeckFrame, MasterBlock, MasterTap};
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -38,6 +45,348 @@ pub fn render_offline(engine: &mut Engine, frames: usize, sink: &mut dyn AudioSi
         engine.render(&mut buf[..n * 2]);
         sink.write(&buf[..n * 2]);
         left -= n;
+    }
+}
+
+/// Sample format of a recorded WAV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BitDepth {
+    #[default]
+    Pcm16,
+    Pcm24,
+}
+
+impl BitDepth {
+    pub fn bits(self) -> u16 {
+        match self {
+            BitDepth::Pcm16 => 16,
+            BitDepth::Pcm24 => 24,
+        }
+    }
+
+    pub fn from_bits(bits: u32) -> Option<BitDepth> {
+        match bits {
+            16 => Some(BitDepth::Pcm16),
+            24 => Some(BitDepth::Pcm24),
+            _ => None,
+        }
+    }
+}
+
+/// Streams interleaved stereo `f32` to a PCM WAV file. The header is written with
+/// placeholder sizes and patched by [`WavWriter::finish`]; a file that was never finished
+/// (crash) still holds all its audio and decoders that trust the file length can read it.
+/// As an [`AudioSink`] it can sit behind [`render_offline`]; write errors are kept and
+/// reported by `finish`.
+pub struct WavWriter {
+    out: BufWriter<File>,
+    path: PathBuf,
+    bits: BitDepth,
+    sample_rate: u32,
+    frames: u64,
+    error: Option<std::io::Error>,
+}
+
+const WAV_HEADER_LEN: u64 = 44;
+
+impl WavWriter {
+    pub fn create(path: &Path, sample_rate: u32, bits: BitDepth) -> std::io::Result<WavWriter> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut out = BufWriter::with_capacity(1 << 16, File::create(path)?);
+        out.write_all(&wav_header(sample_rate, bits, 0))?;
+        Ok(WavWriter {
+            out,
+            path: path.to_owned(),
+            bits,
+            sample_rate,
+            frames: 0,
+            error: None,
+        })
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_samples(&mut self, interleaved: &[f32]) -> std::io::Result<()> {
+        match self.bits {
+            BitDepth::Pcm16 => {
+                for s in interleaved {
+                    let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    self.out.write_all(&v.to_le_bytes())?;
+                }
+            }
+            BitDepth::Pcm24 => {
+                for s in interleaved {
+                    let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                    self.out.write_all(&v.to_le_bytes()[..3])?;
+                }
+            }
+        }
+        self.frames += (interleaved.len() / 2) as u64;
+        Ok(())
+    }
+
+    /// Write `frames` frames of silence.
+    pub fn write_silence(&mut self, frames: u64) {
+        let zeros = [0.0f32; MAX_BLOCK * 2];
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(MAX_BLOCK as u64) as usize;
+            self.write(&zeros[..n * 2]);
+            left -= n as u64;
+        }
+    }
+
+    /// Patch the header sizes and flush. Returns the number of frames written.
+    pub fn finish(mut self) -> std::io::Result<u64> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        self.out.flush()?;
+        let mut f = self.out.into_inner().map_err(|e| e.into_error())?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&wav_header(self.sample_rate, self.bits, self.frames))?;
+        f.sync_all()?;
+        Ok(self.frames)
+    }
+}
+
+impl AudioSink for WavWriter {
+    fn write(&mut self, interleaved: &[f32]) {
+        if self.error.is_none()
+            && let Err(e) = self.write_samples(interleaved)
+        {
+            self.error = Some(e);
+        }
+    }
+}
+
+fn wav_header(sample_rate: u32, bits: BitDepth, frames: u64) -> [u8; WAV_HEADER_LEN as usize] {
+    let block_align = 2 * bits.bits() / 8;
+    let data_len = (frames * block_align as u64).min(u32::MAX as u64 - 36) as u32;
+    let mut h = [0u8; WAV_HEADER_LEN as usize];
+    let mut put = |at: usize, bytes: &[u8]| h[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"RIFF");
+    put(4, &(36 + data_len).to_le_bytes());
+    put(8, b"WAVEfmt ");
+    put(16, &16u32.to_le_bytes());
+    put(20, &1u16.to_le_bytes()); // PCM
+    put(22, &2u16.to_le_bytes()); // channels
+    put(24, &sample_rate.to_le_bytes());
+    put(28, &(sample_rate * block_align as u32).to_le_bytes());
+    put(32, &block_align.to_le_bytes());
+    put(34, &bits.bits().to_le_bytes());
+    put(36, b"data");
+    put(40, &data_len.to_le_bytes());
+    h
+}
+
+/// Spacing of [`TimelineFrame`]s in a recording, seconds.
+pub const TIMELINE_STEP_S: f64 = 0.05;
+
+/// Mixer state at one moment of a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TimelineFrame {
+    /// Recording time, seconds (0 = first recorded frame).
+    pub t_s: f64,
+    /// Deck states at `t_s`. Positions are exact at `t_s`; `peak` is the deck's highest
+    /// contribution to the master over the step that starts at `t_s`.
+    pub decks: [DeckFrame; wheelsync_core::NUM_DECKS],
+    /// Highest |sample| of the recorded master over the step.
+    pub master_peak: f32,
+}
+
+/// A finished practice recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recording {
+    pub wav_path: PathBuf,
+    pub sample_rate: u32,
+    pub bits: BitDepth,
+    pub frames: u64,
+    /// One frame every [`TIMELINE_STEP_S`].
+    pub timeline: Vec<TimelineFrame>,
+    /// Stretches (start, end seconds) where the recorder fell behind the engine and blocks
+    /// were lost. They are filled with silence to keep timing; the coach ignores them.
+    pub gaps: Vec<(f64, f64)>,
+    /// Engine frame counter at recording frame 0 (to place logged control events).
+    pub engine_start_frame: u64,
+    /// Stopped because the length limit was reached.
+    pub reached_limit: bool,
+}
+
+impl Recording {
+    pub fn duration_s(&self) -> f64 {
+        self.frames as f64 / self.sample_rate.max(1) as f64
+    }
+}
+
+/// Drains the engine's master tap into a WAV file and a [`TimelineFrame`] timeline. Not
+/// real-time code: call [`RecordingTap::drain`] from a worker thread every few
+/// milliseconds (the tap holds [`crate::master_tap::MASTER_QUEUE_BLOCKS`] blocks), or
+/// between [`render_offline`] chunks in tests. Blocks lost to a slow drain are recorded as
+/// silence and listed in [`Recording::gaps`].
+pub struct RecordingTap {
+    tap: MasterTap,
+    wav: WavWriter,
+    first_frame: Option<u64>,
+    max_frames: Option<u64>,
+    step_frames: u64,
+    timeline: Vec<TimelineFrame>,
+    pending: Option<TimelineFrame>,
+    gaps: Vec<(f64, f64)>,
+    closed: bool,
+    reached_limit: bool,
+}
+
+impl RecordingTap {
+    /// Record into a new WAV at `path`. `max_frames`: stop after this many (the length
+    /// limit). The sample rate is the engine's.
+    pub fn new(
+        tap: MasterTap,
+        path: &Path,
+        sample_rate: u32,
+        bits: BitDepth,
+        max_frames: Option<u64>,
+    ) -> std::io::Result<RecordingTap> {
+        Ok(RecordingTap {
+            tap,
+            wav: WavWriter::create(path, sample_rate, bits)?,
+            first_frame: None,
+            max_frames,
+            step_frames: ((TIMELINE_STEP_S * sample_rate as f64).round() as u64).max(1),
+            timeline: Vec::new(),
+            pending: None,
+            gaps: Vec::new(),
+            closed: false,
+            reached_limit: false,
+        })
+    }
+
+    /// Frames recorded so far.
+    pub fn frames(&self) -> u64 {
+        self.wav.frames()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.wav.sample_rate()
+    }
+
+    /// The engine stopped feeding (dropped) or the length limit was reached.
+    pub fn is_done(&self) -> bool {
+        self.closed || self.reached_limit
+    }
+
+    pub fn reached_limit(&self) -> bool {
+        self.reached_limit
+    }
+
+    /// Write every block the engine has delivered. Returns how many were taken.
+    pub fn drain(&mut self) -> usize {
+        let mut n = 0;
+        while !self.is_done() {
+            match self.tap.try_next() {
+                Ok(Some(b)) => {
+                    self.take(&b);
+                    n += 1;
+                }
+                Ok(None) => break,
+                Err(_) => self.closed = true,
+            }
+        }
+        n
+    }
+
+    fn take(&mut self, b: &MasterBlock) {
+        let sr = self.wav.sample_rate() as f64;
+        let first = *self.first_frame.get_or_insert(b.start_frame);
+        let rel = b.start_frame.saturating_sub(first);
+        let written = self.wav.frames();
+        let mut samples = b.samples();
+        let mut rel = rel;
+        if rel > written {
+            // Lost blocks: keep the timeline honest with silence and remember where.
+            self.gaps.push((written as f64 / sr, rel as f64 / sr));
+            self.wav.write_silence(rel - written);
+        } else if rel < written {
+            let skip = ((written - rel) as usize).min(samples.len() / 2);
+            samples = &samples[skip * 2..];
+            rel = written;
+        }
+        let mut frames = (samples.len() / 2) as u64;
+        if let Some(max) = self.max_frames {
+            let room = max.saturating_sub(rel);
+            if frames >= room {
+                frames = room;
+                self.reached_limit = true;
+            }
+        }
+        let samples = &samples[..frames as usize * 2];
+        // Timeline: a frame at every step boundary inside this block.
+        let block_start = b.start_frame.saturating_sub(first);
+        let mut k = rel.div_ceil(self.step_frames);
+        while k * self.step_frames < rel + frames {
+            let at = k * self.step_frames;
+            let dt = (at as f64 - block_start as f64) / sr;
+            let decks = b.decks.map(|d| DeckFrame {
+                position_s: if d.playing {
+                    d.position_s + dt * d.tempo_ratio as f64
+                } else {
+                    d.position_s
+                },
+                peak: 0.0,
+                ..d
+            });
+            if let Some(p) = self.pending.take() {
+                self.timeline.push(p);
+            }
+            self.pending = Some(TimelineFrame {
+                t_s: at as f64 / sr,
+                decks,
+                master_peak: 0.0,
+            });
+            k += 1;
+        }
+        if let Some(p) = self.pending.as_mut() {
+            for (d, s) in p.decks.iter_mut().zip(&b.decks) {
+                d.peak = d.peak.max(s.peak);
+            }
+            let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            p.master_peak = p.master_peak.max(peak);
+        }
+        self.wav.write(samples);
+    }
+
+    /// Stop: drain what is left, close the file and return the recording.
+    pub fn finish(mut self) -> std::io::Result<Recording> {
+        self.drain();
+        if let Some(p) = self.pending.take() {
+            self.timeline.push(p);
+        }
+        let sample_rate = self.wav.sample_rate();
+        let wav_path = self.wav.path().to_owned();
+        let bits = self.wav.bits;
+        let frames = self.wav.finish()?;
+        Ok(Recording {
+            wav_path,
+            sample_rate,
+            bits,
+            frames,
+            timeline: self.timeline,
+            gaps: self.gaps,
+            engine_start_frame: self.first_frame.unwrap_or(0),
+            reached_limit: self.reached_limit,
+        })
     }
 }
 
@@ -379,7 +728,13 @@ mod cpal_out {
 mod tests {
     use super::*;
     use crate::decode::AudioBuffer;
-    use crate::engine::{AnalysisSource, prepare_buffer};
+    use crate::engine::{AnalysisSource, PreparedTrack, prepare_buffer};
+
+    impl RecordingTap {
+        fn into_gaps_for_test(&self) -> Vec<(f64, f64)> {
+            self.gaps.clone()
+        }
+    }
     use wheelsync_core::*;
 
     #[test]
@@ -401,6 +756,124 @@ mod tests {
         render_offline(&mut e, 2000, &mut sink);
         assert_eq!(sink.samples.len(), 4000);
         assert!((sink.samples[3999] - 0.5).abs() < 1e-6);
+    }
+
+    fn tone_track(seconds: f64, amp: f32) -> PreparedTrack {
+        let sr = 48_000;
+        let audio = AudioBuffer {
+            sample_rate: sr,
+            samples: (0..(seconds * sr as f64) as usize)
+                .flat_map(|i| {
+                    let v = amp * (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / sr as f32).sin();
+                    [v, v]
+                })
+                .collect(),
+        };
+        let a = AnalysisSource::Stored(TrackAnalysis {
+            bpm: Some(120.0),
+            ..TrackAnalysis::default()
+        });
+        prepare_buffer(audio, 7, "t", "a", a)
+    }
+
+    #[test]
+    fn wav_writer_round_trips_16_and_24_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        for bits in [BitDepth::Pcm16, BitDepth::Pcm24] {
+            let path = dir.path().join(format!("{}.wav", bits.bits()));
+            let mut w = WavWriter::create(&path, 44_100, bits).unwrap();
+            let src: Vec<f32> = (0..4410).flat_map(|i| [(i as f32 * 0.01).sin() * 0.5, -0.25]).collect();
+            w.write(&src);
+            w.write_silence(10);
+            assert_eq!(w.finish().unwrap(), 4420);
+            let got = crate::decode::decode_file(&path).unwrap();
+            assert_eq!(got.sample_rate, 44_100);
+            assert_eq!(got.frames(), 4420);
+            let tol = if bits == BitDepth::Pcm16 { 1e-4 } else { 1e-6 };
+            for (a, b) in src.iter().zip(&got.samples) {
+                assert!((a - b).abs() < tol, "{bits:?}: {a} vs {b}");
+            }
+            assert!(got.samples[src.len()..].iter().all(|s| *s == 0.0));
+        }
+    }
+
+    #[test]
+    fn recording_tap_captures_master_and_deck_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut e, h) = Engine::new(48_000);
+        h.load(DeckId::A, tone_track(4.0, 0.5));
+        h.control(ControlEvent::Transport {
+            deck: DeckId::A,
+            action: TransportAction::Play,
+        });
+        h.control(ControlEvent::Crossfader { position: -1.0 });
+        h.control(ControlEvent::MasterVolume { value: 1.0 });
+        // Let the load and controls land before recording starts.
+        let mut sink = MemorySink::default();
+        render_offline(&mut e, 512, &mut sink);
+        let tap = h.tap_master().unwrap();
+        let path = dir.path().join("mix.wav");
+        let mut rec = RecordingTap::new(tap, &path, 48_000, BitDepth::Pcm24, None).unwrap();
+        let mut master = MemorySink::default();
+        for _ in 0..20 {
+            render_offline(&mut e, 4_800, &mut master);
+            rec.drain();
+        }
+        let r = rec.finish().unwrap();
+        assert_eq!(r.frames, 96_000);
+        assert!(r.gaps.is_empty());
+        assert_eq!(r.timeline.len(), 40);
+        // The WAV holds exactly the master output.
+        let got = crate::decode::decode_file(&path).unwrap();
+        assert_eq!(got.frames(), 96_000);
+        for (a, b) in master.samples.iter().zip(&got.samples).step_by(97) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        // Deck A playing at full gain, its playhead advancing with recording time.
+        let f = r.timeline[10];
+        assert!((f.t_s - 0.5).abs() < 1e-9);
+        let a = f.decks[0];
+        assert_eq!(a.track_id, Some(7));
+        assert!(a.playing && (a.gain - 1.0).abs() < 1e-3, "{a:?}");
+        let p0 = r.timeline[0].decks[0].position_s;
+        assert!((a.position_s - p0 - 0.5).abs() < 1e-6, "{} {p0}", a.position_s);
+        assert!(a.peak > 0.45 && f.master_peak > 0.45);
+        assert_eq!(f.decks[1].track_id, None);
+    }
+
+    #[test]
+    fn recording_tap_marks_lost_blocks_and_stops_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut e, h) = Engine::new(48_000);
+        let tap = h.tap_master().unwrap();
+        let mut sink = MemorySink::default();
+        render_offline(&mut e, 512, &mut sink); // registers the tap (and is recorded)
+        let path = dir.path().join("mix.wav");
+        let mut rec =
+            RecordingTap::new(tap, &path, 48_000, BitDepth::Pcm16, None).unwrap();
+        render_offline(&mut e, 48_000, &mut sink);
+        rec.drain();
+        // Overflow the queue without draining: blocks are lost, not the timing.
+        let lost = crate::master_tap::MASTER_QUEUE_BLOCKS * MAX_BLOCK * 2;
+        render_offline(&mut e, lost, &mut sink);
+        rec.drain();
+        render_offline(&mut e, 48_000, &mut sink);
+        rec.drain();
+        assert!(!rec.is_done());
+        let total = rec.frames();
+        assert_eq!(total, (512 + 48_000 + lost + 48_000) as u64);
+        assert_eq!(rec.into_gaps_for_test().len(), 1);
+        // Length limit.
+        let (mut e, h) = Engine::new(48_000);
+        let tap = h.tap_master().unwrap();
+        render_offline(&mut e, 512, &mut sink);
+        let mut rec = RecordingTap::new(tap, &path, 48_000, BitDepth::Pcm16, Some(10_000)).unwrap();
+        render_offline(&mut e, 48_000, &mut sink);
+        rec.drain();
+        assert!(rec.reached_limit() && rec.is_done());
+        let r = rec.finish().unwrap();
+        assert_eq!(r.frames, 10_000);
+        assert!(r.reached_limit);
     }
 
     #[test]

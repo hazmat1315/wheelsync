@@ -8,8 +8,10 @@
 //! * [`deck`] — sample-accurate player: play/pause/CDJ cue/seek/loops/hot cues/jog.
 //! * [`engine`] — two decks + mixer; lock-free command queue in, snapshot out.
 //! * [`cue_tap`] — lock-free feed of the headphone cue mix to other threads.
+//! * [`master_tap`] — lock-free feed of the master mix + deck states (practice recording).
 //! * [`stream`] — play a remote file while it downloads (incremental decode, reconnect, seek).
-//! * [`output`] — sinks: in-memory, paced null output, and cpal (feature `cpal`).
+//! * [`output`] — sinks: in-memory, WAV file, paced null output, cpal (feature `cpal`), and
+//!   the [`output::RecordingTap`] that writes a practice mix to disk.
 //!
 //! Real-time rules for code on the render path: no allocation, no blocking locks, no I/O.
 
@@ -22,6 +24,7 @@ pub mod engine;
 pub mod features;
 pub mod fx;
 pub mod key;
+pub mod master_tap;
 pub mod output;
 pub mod stream;
 
@@ -29,9 +32,10 @@ pub use cue_tap::{CueBlock, CueTap, TapClosed};
 pub use deck::{DeckAudio, DeckTrack};
 pub use decode::{AudioBuffer, DecodeError, decode_file};
 pub use engine::{
-    AnalysisSource, Engine, EngineHandle, EngineSnapshot, HotCueChange, InputCounts, PreparedTrack,
-    TrackMeta, analyse_file, prepare_track,
+    AnalysisSource, Engine, EngineHandle, EngineSnapshot, HotCueChange, InputCounts, InputSource,
+    LoggedEvent, PreparedTrack, TrackMeta, analyse_file, prepare_track,
 };
+pub use master_tap::{DeckFrame, MasterBlock, MasterTap, MasterTapClosed};
 pub use stream::{
     DEFAULT_BUFFER_TARGET_S, FetchResponse, RangeFetcher, StreamBuffer, StreamError, StreamHandle,
     StreamOptions, StreamState, StreamStatus, start_stream, start_stream_with_status,
