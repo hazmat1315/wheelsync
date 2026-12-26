@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use wheelsync_audio::EngineHandle;
 use wheelsync_audio::output::BitDepth;
 use wheelsync_library::settings::CoachSettings;
-use wheelsync_library::{Library, LibraryError};
+use crate::drill::{DRILL_MIN_S, DrillKind, DrillPlan, DrillResult};
+use crate::guided::GUIDED_MIN_S;
+use wheelsync_library::{KIND_FREE, KIND_GUIDED, Library, LibraryError, SessionRow};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PracticeError {
@@ -28,6 +30,37 @@ pub enum PracticeError {
 pub struct Practice {
     pub recorder: Recorder,
     pub id: i64,
+    /// Session kind (`free`, `guided` or a drill kind).
+    pub kind: String,
+    /// The drill being run (rep marks are added as it goes).
+    pub drill: Option<DrillPlan>,
+}
+
+impl Practice {
+    /// A drill rep starts now (recording time). Returns its 0-based number, or `None`
+    /// when this isn't a drill or every rep has started.
+    pub fn mark_rep(&mut self) -> Option<u32> {
+        let t = self.recorder.elapsed_s();
+        let d = self.drill.as_mut()?;
+        let before = d.reps_started();
+        d.mark_rep(t);
+        (d.reps_started() > before).then_some(before)
+    }
+
+    /// Shortest recording of this kind that is kept, seconds.
+    pub fn min_s(&self) -> f64 {
+        min_session_s(&self.kind)
+    }
+}
+
+/// Shortest recording of a session kind that is kept: a free mix needs
+/// [`MIN_SESSION_S`]; the guided first mix and drills are built from short reps.
+pub fn min_session_s(kind: &str) -> f64 {
+    match kind {
+        KIND_GUIDED => GUIDED_MIN_S,
+        k if DrillKind::from_key(k).is_some() => DRILL_MIN_S,
+        _ => MIN_SESSION_S,
+    }
 }
 
 /// How a stopped recording ended up.
@@ -69,12 +102,24 @@ impl Finished {
     }
 }
 
-/// Start recording a session under `root` with the user's settings.
+/// Start recording a free practice session under `root` with the user's settings.
 pub fn start(
     engine: EngineHandle,
     library: &Arc<Mutex<Library>>,
     root: &Path,
     settings: &CoachSettings,
+) -> Result<Practice, PracticeError> {
+    start_kind(engine, library, root, settings, KIND_FREE, None)
+}
+
+/// Start recording a session of `kind` (`guided`, or a drill with its plan).
+pub fn start_kind(
+    engine: EngineHandle,
+    library: &Arc<Mutex<Library>>,
+    root: &Path,
+    settings: &CoachSettings,
+    kind: &str,
+    drill: Option<DrillPlan>,
 ) -> Result<Practice, PracticeError> {
     let s = settings.sanitized();
     let opts = RecorderOptions {
@@ -82,11 +127,13 @@ pub fn start(
         max_seconds: s.max_minutes as f64 * 60.0,
     };
     let dir = new_session_dir(root);
-    let id =
-        library
-            .lock()
-            .unwrap()
-            .create_session(&dir, engine.sample_rate(), opts.bits.bits())?;
+    let id = library.lock().unwrap().create_session_kind(
+        &dir,
+        engine.sample_rate(),
+        opts.bits.bits(),
+        kind,
+        drill.as_ref().map(DrillPlan::to_json).as_deref(),
+    )?;
     let lib = library.clone();
     let features: FeatureLookup = Box::new(move |track| {
         lib.lock()
@@ -96,7 +143,12 @@ pub fn start(
             .flatten()
     });
     match Recorder::start(engine, dir, opts, features) {
-        Ok(recorder) => Ok(Practice { recorder, id }),
+        Ok(recorder) => Ok(Practice {
+            recorder,
+            id,
+            kind: kind.to_owned(),
+            drill,
+        }),
         Err(e) => {
             let _ = library.lock().unwrap().delete_session(id);
             Err(e.into())
@@ -111,11 +163,14 @@ pub fn finish(
     library: &Mutex<Library>,
     settings: &CoachSettings,
 ) -> Result<Finished, PracticeError> {
-    finish_with_min(practice, library, settings, MIN_SESSION_S)
+    let min = practice.min_s();
+    finish_with_min(practice, library, settings, min)
 }
 
 fn finish_with_min(
-    Practice { recorder, id }: Practice,
+    Practice {
+        recorder, id, drill, ..
+    }: Practice,
     library: &Mutex<Library>,
     settings: &CoachSettings,
     min_s: f64,
@@ -140,6 +195,9 @@ fn finish_with_min(
     }
     {
         let lib = library.lock().unwrap();
+        if let Some(d) = &drill {
+            lib.set_session_drill(id, Some(&d.to_json()))?;
+        }
         lib.finish_session_recording(id, session.duration_s)?;
         lib.add_session_events(id, &event_rows(&session))?;
     }
@@ -183,6 +241,73 @@ pub fn export_markdown(
     let title = format!("Practice mix — {}", date(started_at));
     std::fs::write(&path, report.to_markdown(&title))?;
     Ok(path)
+}
+
+/// PDF export file name (next to `report.md`).
+pub const REPORT_PDF_FILE: &str = "report.pdf";
+
+/// The drill stored with a session row, if it is one.
+pub fn drill_of(row: &SessionRow) -> Option<DrillPlan> {
+    DrillKind::from_key(&row.kind)?;
+    DrillPlan::from_json(row.drill_json.as_deref()?)
+}
+
+/// Title for a session's report: "Practice mix — date", "Guided first mix — date",
+/// "Loop drill — date".
+pub fn report_title(row: &SessionRow) -> String {
+    let what = match row.kind.as_str() {
+        KIND_GUIDED => "Guided first mix",
+        k => DrillKind::from_key(k).map_or("Practice mix", DrillKind::label),
+    };
+    format!("{what} — {}", date(row.started_at))
+}
+
+/// The full Markdown report of a session: the report card plus its drill results.
+pub fn session_markdown(row: &SessionRow, report: &SessionReport) -> String {
+    let mut md = report.to_markdown(&report_title(row));
+    if let Some(plan) = drill_of(row) {
+        let res = DrillResult::score(&plan, report);
+        md.push_str(&res.to_markdown(&plan, report));
+    }
+    md
+}
+
+/// Write the session's report as Markdown (`report.md`) and PDF (`report.pdf`) into its
+/// directory. Returns both paths.
+pub fn export_session(
+    row: &SessionRow,
+    report: &SessionReport,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let md = session_markdown(row, report);
+    let md_path = row.dir.join(REPORT_FILE);
+    std::fs::write(&md_path, &md)?;
+    let pdf_path = row.dir.join(REPORT_PDF_FILE);
+    std::fs::write(
+        &pdf_path,
+        crate::pdf::markdown_to_pdf(&md, &report_title(row)),
+    )?;
+    Ok((md_path, pdf_path))
+}
+
+/// Copyable share text for one transition: score, what happened, and the coach tip.
+pub fn share_text(report: &SessionReport, index: usize) -> Option<String> {
+    let t = report.transitions.get(index)?;
+    let mut s = format!(
+        "Mix Coach · transition {} ({} → {}) · {}",
+        t.index + 1,
+        t.from_track.label,
+        t.to_track.label,
+        t.overall.map_or("not scored".to_owned(), |o| format!("{o:.0}/100"))
+    );
+    for a in &t.axes {
+        if let Some(sc) = a.score {
+            s.push_str(&format!("\n{}: {sc:.0} ({})", a.axis.label(), a.headline));
+        }
+    }
+    if let Some(c) = crate::report::coach_tips(t).first() {
+        s.push_str(&format!("\nNext: {} {}", c.title, c.fix));
+    }
+    Some(s)
 }
 
 /// Why a session failed, as stored in `summary_json`.

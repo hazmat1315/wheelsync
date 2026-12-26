@@ -57,6 +57,48 @@ pub struct SessionRow {
     pub transition_count: u32,
     pub analysed_at: Option<i64>,
     pub summary_json: Option<String>,
+    /// What the session was: [`KIND_FREE`] practice, [`KIND_GUIDED`] first mix, or a drill
+    /// kind (`loop`, `tempo_ladder`, `blind`).
+    pub kind: String,
+    /// A drill's plan and rep marks (JSON owned by `wheelsync-coach`).
+    pub drill_json: Option<String>,
+}
+
+/// A free practice recording.
+pub const KIND_FREE: &str = "free";
+/// The guided first mix.
+pub const KIND_GUIDED: &str = "guided";
+
+/// Recording-library filters (all optional; empty = every session). Combined with AND.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionFilter {
+    /// `started_at >= from` (unix seconds).
+    pub from: Option<i64>,
+    /// `started_at < to` (unix seconds).
+    pub to: Option<i64>,
+    /// Sessions with a transition between these two tracks, either direction.
+    pub track_pair: Option<(i64, i64)>,
+    /// Sessions with a transition from or to this track.
+    pub track: Option<i64>,
+    /// Overall score in `[lo, hi)`; only analysed sessions with a score match.
+    pub score: Option<(f32, f32)>,
+    /// Session kinds to include; empty = all.
+    pub kinds: Vec<String>,
+}
+
+/// One transition of an analysed session with its axis scores, for progress views.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredTransition {
+    pub session_id: i64,
+    pub started_at: i64,
+    pub kind: String,
+    pub idx: u32,
+    pub from_track_id: Option<i64>,
+    pub to_track_id: Option<i64>,
+    pub overall_score: Option<f32>,
+    pub details_json: String,
+    /// `(axis, score)` in stored order.
+    pub axes: Vec<(String, Option<f32>)>,
 }
 
 /// One logged control event of a recording.
@@ -94,7 +136,7 @@ pub struct TransitionRow {
     pub scores: Vec<AxisScoreRow>,
 }
 
-const SESSION_COLS: &str = "id, started_at, dir, duration_s, sample_rate, bit_depth, status, scoring_version, overall_score, transition_count, analysed_at, summary_json";
+const SESSION_COLS: &str = "id, started_at, dir, duration_s, sample_rate, bit_depth, status, scoring_version, overall_score, transition_count, analysed_at, summary_json, kind, drill_json";
 
 fn row_to_session(r: &Row) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -110,6 +152,8 @@ fn row_to_session(r: &Row) -> rusqlite::Result<SessionRow> {
         transition_count: r.get(9)?,
         analysed_at: r.get(10)?,
         summary_json: r.get(11)?,
+        kind: r.get(12)?,
+        drill_json: r.get(13)?,
     })
 }
 
@@ -118,21 +162,163 @@ fn finite(v: Option<f32>) -> bool {
 }
 
 impl Library {
-    /// Start a session (status `recording`). Returns its id.
+    /// Start a free practice session (status `recording`). Returns its id.
     pub fn create_session(
         &self,
         dir: &std::path::Path,
         sample_rate: u32,
         bit_depth: u16,
     ) -> Result<i64> {
+        self.create_session_kind(dir, sample_rate, bit_depth, KIND_FREE, None)
+    }
+
+    /// Start a session of `kind` (see [`SessionRow::kind`]), with a drill's plan.
+    pub fn create_session_kind(
+        &self,
+        dir: &std::path::Path,
+        sample_rate: u32,
+        bit_depth: u16,
+        kind: &str,
+        drill_json: Option<&str>,
+    ) -> Result<i64> {
         if !matches!(bit_depth, 16 | 24) {
             return Err(LibraryError::Invalid("bit depth must be 16 or 24"));
         }
+        if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return Err(LibraryError::Invalid("session kind must be a lowercase id"));
+        }
         self.conn.execute(
-            "INSERT INTO sessions (started_at, dir, sample_rate, bit_depth) VALUES (?1, ?2, ?3, ?4)",
-            params![now(), dir.to_string_lossy(), sample_rate, bit_depth],
+            "INSERT INTO sessions (started_at, dir, sample_rate, bit_depth, kind, drill_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now(), dir.to_string_lossy(), sample_rate, bit_depth, kind, drill_json],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Replace a session's drill plan/rep marks.
+    pub fn set_session_drill(&self, id: i64, drill_json: Option<&str>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET drill_json = ?2 WHERE id = ?1",
+            params![id, drill_json],
+        )?;
+        if n == 0 {
+            return Err(LibraryError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Test/demo hook: move a session's start time (e.g. to build a history).
+    pub fn set_session_started_at(&self, id: i64, started_at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET started_at = ?2 WHERE id = ?1",
+            params![id, started_at],
+        )?;
+        Ok(())
+    }
+
+    /// The recording library: sessions matching `f`, newest first.
+    pub fn search_sessions(&self, f: &SessionFilter) -> Result<Vec<SessionRow>> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let arg = |v: rusqlite::types::Value, args: &mut Vec<rusqlite::types::Value>| {
+            args.push(v);
+            format!("?{}", args.len())
+        };
+        use rusqlite::types::Value as V;
+        if let Some(from) = f.from {
+            clauses.push(format!("started_at >= {}", arg(V::Integer(from), &mut args)));
+        }
+        if let Some(to) = f.to {
+            clauses.push(format!("started_at < {}", arg(V::Integer(to), &mut args)));
+        }
+        if let Some((a, b)) = f.track_pair {
+            let (a, b) = (arg(V::Integer(a), &mut args), arg(V::Integer(b), &mut args));
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM session_transitions t WHERE t.session_id = sessions.id
+                   AND ((t.from_track_id = {a} AND t.to_track_id = {b})
+                     OR (t.from_track_id = {b} AND t.to_track_id = {a})))"
+            ));
+        }
+        if let Some(track) = f.track {
+            let t = arg(V::Integer(track), &mut args);
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM session_transitions t WHERE t.session_id = sessions.id
+                   AND (t.from_track_id = {t} OR t.to_track_id = {t}))"
+            ));
+        }
+        if let Some((lo, hi)) = f.score {
+            if !(lo.is_finite() && hi.is_finite()) {
+                return Err(LibraryError::Invalid("score range must be finite"));
+            }
+            let (lo, hi) = (
+                arg(V::Real(lo as f64), &mut args),
+                arg(V::Real(hi as f64), &mut args),
+            );
+            clauses.push(format!(
+                "overall_score IS NOT NULL AND overall_score >= {lo} AND overall_score < {hi}"
+            ));
+        }
+        if !f.kinds.is_empty() {
+            let list: Vec<String> = f
+                .kinds
+                .iter()
+                .map(|k| arg(V::Text(k.clone()), &mut args))
+                .collect();
+            clauses.push(format!("kind IN ({})", list.join(", ")));
+        }
+        let wh = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLS} FROM sessions {wh} ORDER BY started_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), row_to_session)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every scored transition of every analysed session, oldest session first (the
+    /// progress dashboard's input).
+    pub fn scored_transitions(&self) -> Result<Vec<ScoredTransition>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT s.id, s.started_at, s.kind, t.id, t.idx, t.from_track_id, t.to_track_id,
+                    t.overall_score, t.details_json
+             FROM sessions s JOIN session_transitions t ON t.session_id = s.id
+             WHERE s.status = 'analysed'
+             ORDER BY s.started_at, s.id, t.idx",
+        )?;
+        let rows: Vec<(i64, ScoredTransition)> = st
+            .query_map([], |r| {
+                Ok((
+                    r.get(3)?,
+                    ScoredTransition {
+                        session_id: r.get(0)?,
+                        started_at: r.get(1)?,
+                        kind: r.get(2)?,
+                        idx: r.get(4)?,
+                        from_track_id: r.get(5)?,
+                        to_track_id: r.get(6)?,
+                        overall_score: r.get::<_, Option<f64>>(7)?.map(|v| v as f32),
+                        details_json: r.get(8)?,
+                        axes: vec![],
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut sc = self.conn.prepare_cached(
+            "SELECT axis, score FROM transition_scores WHERE transition_id = ?1 ORDER BY rowid",
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (tid, mut t) in rows {
+            t.axes = sc
+                .query_map([tid], |r| {
+                    Ok((r.get(0)?, r.get::<_, Option<f64>>(1)?.map(|v| v as f32)))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            out.push(t);
+        }
+        Ok(out)
     }
 
     /// The recording finished: store its length (status `recorded`).
@@ -473,6 +659,127 @@ mod tests {
         assert_eq!(SessionStatus::Analysed.as_str(), "analysed");
     }
 
+    fn analysed(lib: &Library, kind: &str, at: i64, overall: f32, pair: (i64, i64)) -> i64 {
+        let id = lib
+            .create_session_kind(std::path::Path::new("/s"), 48_000, 16, kind, None)
+            .unwrap();
+        lib.set_session_started_at(id, at).unwrap();
+        lib.finish_session_recording(id, 200.0).unwrap();
+        let mut t = transition(0, Some(overall));
+        (t.from_track_id, t.to_track_id) = (Some(pair.0), Some(pair.1));
+        lib.store_session_report(id, 1, Some(overall), "{}", &[t])
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn sessions_search_by_date_pair_score_and_kind() {
+        let lib = Library::open_in_memory().unwrap();
+        let day = 86_400;
+        let a = analysed(&lib, KIND_FREE, 10 * day, 55.0, (1, 2));
+        let b = analysed(&lib, "loop", 11 * day, 80.0, (2, 1));
+        let c = analysed(&lib, "blind", 12 * day, 92.0, (3, 4));
+        let d = lib
+            .create_session_kind(std::path::Path::new("/d"), 48_000, 16, KIND_GUIDED, Some("{}"))
+            .unwrap();
+        lib.set_session_started_at(d, 13 * day).unwrap();
+        let ids = |f: SessionFilter| -> Vec<i64> {
+            lib.search_sessions(&f).unwrap().iter().map(|r| r.id).collect()
+        };
+        assert_eq!(ids(SessionFilter::default()), vec![d, c, b, a]);
+        assert_eq!(
+            ids(SessionFilter {
+                from: Some(11 * day),
+                to: Some(13 * day),
+                ..Default::default()
+            }),
+            vec![c, b]
+        );
+        // Either direction of the pair.
+        assert_eq!(
+            ids(SessionFilter {
+                track_pair: Some((1, 2)),
+                ..Default::default()
+            }),
+            vec![b, a]
+        );
+        assert_eq!(
+            ids(SessionFilter {
+                track: Some(4),
+                ..Default::default()
+            }),
+            vec![c]
+        );
+        // Half-open bands; unscored sessions never match a band.
+        assert_eq!(
+            ids(SessionFilter {
+                score: Some((75.0, 90.0)),
+                ..Default::default()
+            }),
+            vec![b]
+        );
+        assert_eq!(
+            ids(SessionFilter {
+                score: Some((0.0, 100.5)),
+                ..Default::default()
+            }),
+            vec![c, b, a]
+        );
+        assert_eq!(
+            ids(SessionFilter {
+                kinds: vec!["loop".into(), "blind".into()],
+                ..Default::default()
+            }),
+            vec![c, b]
+        );
+        assert_eq!(
+            ids(SessionFilter {
+                kinds: vec!["loop".into()],
+                score: Some((0.0, 60.0)),
+                ..Default::default()
+            }),
+            Vec::<i64>::new()
+        );
+        assert!(
+            lib.search_sessions(&SessionFilter {
+                score: Some((f32::NAN, 1.0)),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        let row = lib.get_session(d).unwrap().unwrap();
+        assert_eq!((row.kind.as_str(), row.drill_json.as_deref()), (KIND_GUIDED, Some("{}")));
+        lib.set_session_drill(d, Some("{\"reps\":[1.0]}")).unwrap();
+        assert_eq!(
+            lib.get_session(d).unwrap().unwrap().drill_json.as_deref(),
+            Some("{\"reps\":[1.0]}")
+        );
+        assert!(matches!(lib.set_session_drill(999, None), Err(LibraryError::NotFound)));
+        assert!(
+            lib.create_session_kind(std::path::Path::new("/x"), 48_000, 16, "Bad Kind", None)
+                .is_err()
+        );
+        assert_eq!(lib.get_session(a).unwrap().unwrap().kind, KIND_FREE);
+    }
+
+    #[test]
+    fn scored_transitions_list_analysed_sessions_oldest_first() {
+        let lib = Library::open_in_memory().unwrap();
+        let b = analysed(&lib, "loop", 2_000, 80.0, (2, 1));
+        let a = analysed(&lib, KIND_FREE, 1_000, 55.0, (1, 2));
+        lib.create_session(std::path::Path::new("/r"), 48_000, 16)
+            .unwrap();
+        let all = lib.scored_transitions().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].session_id, all[1].session_id), (a, b));
+        assert_eq!(all[1].kind, "loop");
+        assert_eq!((all[1].from_track_id, all[1].to_track_id), (Some(2), Some(1)));
+        assert_eq!(
+            all[0].axes,
+            vec![("dead_air".to_owned(), Some(100.0)), ("beat_drift".to_owned(), None)]
+        );
+    }
+
     #[test]
     fn v6_library_migrates_to_v7_with_empty_coach_tables() {
         let dir = tempfile::tempdir().unwrap();
@@ -505,7 +812,8 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, crate::db::SCHEMA_VERSION);
-        assert_eq!(v, 7);
+        // v7 at Phase 0; later versions (v8: session kind) must migrate through it.
+        assert!(v >= 7);
         assert_eq!(lib.count_tracks().unwrap(), 1);
         assert!(lib.list_sessions().unwrap().is_empty());
         lib.create_session(dir.path(), 48_000, 16).unwrap();

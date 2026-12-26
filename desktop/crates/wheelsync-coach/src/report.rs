@@ -209,6 +209,20 @@ pub fn weighted_overall(axes: &[AxisReport], weights: &[u8; 5]) -> Option<f32> {
     (wsum > 0.0).then(|| (sum / wsum * 10.0).round() / 10.0)
 }
 
+/// The content-library tips for a transition's axes that need work (mild or bad), worst
+/// first.
+pub fn coach_tips(t: &TransitionReport) -> Vec<crate::content::RenderedTip> {
+    use crate::content::{Severity, card_tip, seed_of};
+    let mut v: Vec<_> = t
+        .axes
+        .iter()
+        .filter_map(|a| card_tip(a, t, seed_of(t) + a.axis.index()))
+        .filter(|c| c.severity != Severity::Clean)
+        .collect();
+    v.sort_by_key(|c| std::cmp::Reverse(c.severity));
+    v
+}
+
 // ------------------------------------------------------------------ JSON / rows
 
 fn findings_json(f: &[Finding]) -> Value {
@@ -390,6 +404,9 @@ impl SessionReport {
             score(self.overall),
             self.scoring_version
         ));
+        if let Some(b) = self.overall.and_then(|o| crate::content::content().set_band(o)) {
+            md.push_str(&format!("**{}** {}\n\n", b.headline, b.body));
+        }
         md.push_str(
             "Scores are measurements of mechanical faults (gaps, levels, clipping, beat \
              alignment, bar/phrase placement). They say nothing about track choice or taste.\n\n",
@@ -447,6 +464,27 @@ impl SessionReport {
                 md.push_str("**Tips**\n\n");
                 for (axis, tip) in tips {
                     md.push_str(&format!("- *{}:* {tip}\n", axis.label()));
+                }
+                md.push('\n');
+            }
+            let coach = coach_tips(t);
+            if !coach.is_empty() {
+                md.push_str("**Coach tips**\n\n");
+                for c in coach {
+                    md.push_str(&format!(
+                        "- **{}** ({}, {}). {} {}",
+                        c.title,
+                        Axis::from_key(&c.axis).map_or("", Axis::label),
+                        crate::content::content()
+                            .band(c.severity)
+                            .map_or("", |b| b.label.as_str()),
+                        c.what_happened,
+                        c.fix
+                    ));
+                    if let Some(d) = &c.drill {
+                        md.push_str(&format!(" Drill: {d}"));
+                    }
+                    md.push('\n');
                 }
                 md.push('\n');
             }

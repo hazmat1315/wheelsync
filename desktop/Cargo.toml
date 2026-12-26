@@ -42,6 +42,9 @@ cpal = "0.18"
 # energies (MIT/Apache-2.0). Both pure Rust.
 bs1770 = "1"
 rustfft = "6"
+# Mix Coach content library (TOML in /content/coach, embedded at build time). MIT/Apache-2.0.
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+serde = { version = "1", features = ["derive"] }
 # Opus encoder for the headphone cue stream: safe bindings over the reference libopus, which
 # opusic-sys bundles and links statically (needs cmake and a C compiler at build time).
 opus = "0.4"

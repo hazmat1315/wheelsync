@@ -855,6 +855,8 @@ mod tests {
             transition_count: 0,
             analysed_at: None,
             summary_json: Some(practice::error_json(&"no audio")),
+            kind: wheelsync_library::KIND_FREE.into(),
+            drill_json: None,
         };
         assert_eq!(failure_text(&row), "Failed: no audio");
     }

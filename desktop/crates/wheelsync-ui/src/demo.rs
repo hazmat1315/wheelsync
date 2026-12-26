@@ -601,6 +601,8 @@ pub fn coach_sessions() -> (
         transition_count: n,
         analysed_at: None,
         summary_json: None,
+        kind: wheelsync_library::KIND_FREE.into(),
+        drill_json: None,
     };
     let axis = |axis, score: f32, headline: &str, tip: Option<&str>| AxisReport {
         axis,
