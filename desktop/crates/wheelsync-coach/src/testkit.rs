@@ -27,6 +27,14 @@ pub struct Synth {
     pub key: Option<MusicalKey>,
     /// Stored grid offset error added to the analysis, seconds (a wrong grid).
     pub grid_error_s: f64,
+    /// Musical structure, seeded: the bass note changes every bar (a seeded line over
+    /// scale degrees) and the kick drops out for 2 bars in every 16. `None` = one
+    /// sustained note, identical every bar (an exactly periodic loop). Imported-mix
+    /// alignment needs structure: a periodic loop matches itself at every beat.
+    pub pattern: Option<u32>,
+    /// A different production: 16th-note hats, a clap on 2 and 4 and a brighter pad,
+    /// so two synths sound like two different records rather than one with new notes.
+    pub bright: bool,
 }
 
 impl Synth {
@@ -39,8 +47,27 @@ impl Synth {
             level: 0.5,
             key: MusicalKey::parse_camelot("8A"),
             grid_error_s: 0.0,
+            pattern: None,
+            bright: false,
         }
     }
+
+    /// With a seeded musical structure (see [`Synth::pattern`]).
+    pub fn patterned(mut self, seed: u32) -> Synth {
+        self.pattern = Some(seed);
+        self
+    }
+}
+
+/// Bass frequency multiplier and kick-on flag for bar `bar` of a patterned synth.
+fn bar_shape(seed: u32, bar: i64) -> (f32, bool) {
+    const DEGREES: [f32; 6] = [1.0, 1.122, 1.189, 1.335, 1.498, 1.682];
+    let mut x = (bar as u32).wrapping_mul(0x9E37_79B9) ^ seed.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    let kick = bar.rem_euclid(16) < 14;
+    (DEGREES[(x % 6) as usize], kick)
 }
 
 pub fn synth_audio(s: &Synth) -> AudioBuffer {
@@ -54,18 +81,44 @@ pub fn synth_audio(s: &Synth) -> AudioBuffer {
         let mut v = 0.0f32;
         // Sustained bass + pad (no silences between kicks).
         let tf = t as f32;
-        v += 0.12 * (two_pi * s.bass_hz * tf).sin();
-        for (m, a) in [(4.0f32, 0.03f32), (5.0, 0.025), (6.0, 0.02)] {
-            v += a * (two_pi * s.bass_hz * m * tf).sin();
-        }
         let since = t - s.offset_s;
+        let (mult, kick_on) = match s.pattern {
+            Some(seed) => bar_shape(seed, (since / (4.0 * beat)).floor() as i64),
+            None => (1.0, true),
+        };
+        // Phase-continuous only within a bar for patterned synths (a note change).
+        let bass = s.bass_hz * mult;
+        v += 0.12 * (two_pi * bass * tf).sin();
+        let pad: [(f32, f32); 3] = if s.bright {
+            [(3.0, 0.03), (6.0, 0.025), (10.0, 0.02)]
+        } else {
+            [(4.0, 0.03), (5.0, 0.025), (6.0, 0.02)]
+        };
+        for (m, a) in pad {
+            v += a * (two_pi * bass * m * tf).sin();
+        }
         if since >= 0.0 {
             let k = (since / beat).floor();
             let dt = (since - k * beat) as f32;
             // Kick: pitch-dropping sine with a fast decay.
-            if dt < 0.15 {
+            if dt < 0.15 && kick_on {
                 let f = 50.0 + 90.0 * (-dt / 0.02).exp();
                 v += 0.55 * (-dt / 0.06).exp() * (two_pi * f * dt).sin();
+            }
+            if s.bright {
+                // 16th hats and a clap on 2 and 4.
+                let q = beat / 4.0;
+                let d16 = (since - (since / q).floor() * q) as f32;
+                if d16 < 0.02 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let n = (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
+                    v += 0.08 * (-d16 / 0.005).exp() * n;
+                }
+                if (k as i64).rem_euclid(2) == 1 && dt < 0.12 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let n = (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5;
+                    v += 0.2 * (-dt / 0.04).exp() * n;
+                }
             }
             // Off-beat hat.
             let dh = (since - (k + 0.5) * beat) as f32;
@@ -233,4 +286,57 @@ pub fn two_deck_script(out: PreparedTrack, inc: PreparedTrack, in_start_s: f64) 
         .human(0.0, ControlEvent::MasterVolume { value: 0.8 })
         .play(0.0, DeckId::A)
         .play(in_start_s, DeckId::B)
+}
+
+/// One source in a synthetic external mix ([`render_mix`]): `audio` plays from source
+/// position `src_start_s` at recording time `at_s`, at `speed` (no key lock, like a
+/// pitched deck), scaled by `gain(t)` (recording time).
+pub struct MixPart<'a> {
+    pub audio: &'a AudioBuffer,
+    pub at_s: f64,
+    pub src_start_s: f64,
+    pub speed: f64,
+    pub gain: Box<dyn Fn(f64) -> f32 + 'a>,
+}
+
+/// A mix as another DJ app would record it: the parts summed (no limiter), at [`SR`].
+/// For import tests — the recording Wheelsync never saw being made.
+pub fn render_mix(parts: &[MixPart], seconds: f64) -> AudioBuffer {
+    let n = (seconds * SR as f64) as usize;
+    let mut out = vec![0.0f32; n * 2];
+    for p in parts {
+        let src = p.audio;
+        let ratio = p.speed * src.sample_rate as f64 / SR as f64;
+        let first = (p.at_s.max(0.0) * SR as f64) as usize;
+        for i in first..n {
+            let t = i as f64 / SR as f64;
+            let g = (p.gain)(t);
+            if g == 0.0 {
+                continue;
+            }
+            let pos = p.src_start_s * src.sample_rate as f64 + (i - first) as f64 * ratio;
+            let k = pos.floor() as usize;
+            if k + 1 >= src.frames() {
+                break;
+            }
+            let f = (pos - k as f64) as f32;
+            for c in 0..2 {
+                let a = src.samples[k * 2 + c];
+                let b = src.samples[(k + 1) * 2 + c];
+                out[i * 2 + c] += g * (a + (b - a) * f);
+            }
+        }
+    }
+    AudioBuffer {
+        sample_rate: SR,
+        samples: out,
+    }
+}
+
+/// A linear fade: 1 before `t0` falling to 0 at `t1` (`up` = the reverse), as a gain.
+pub fn fade(t0: f64, t1: f64, up: bool) -> impl Fn(f64) -> f32 {
+    move |t| {
+        let x = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
+        if up { x } else { 1.0 - x }
+    }
 }

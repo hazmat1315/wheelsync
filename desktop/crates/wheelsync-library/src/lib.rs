@@ -20,7 +20,7 @@ pub use import::{
 pub use lessons::{LessonResultRow, NewLessonResult};
 pub use queue::{DownloadQueue, DownloadSlot, MAX_CONCURRENT_DOWNLOADS};
 pub use sessions::{
-    AxisScoreRow, KIND_FREE, KIND_GUIDED, ScoredTransition, SessionEvent, SessionFilter,
+    AxisScoreRow, KIND_FREE, KIND_GUIDED, KIND_IMPORTED, ScoredTransition, SessionEvent, SessionFilter,
     SessionRow, SessionStatus, TransitionRow,
 };
 pub use settings::Settings;

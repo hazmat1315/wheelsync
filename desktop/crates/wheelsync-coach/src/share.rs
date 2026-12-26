@@ -105,6 +105,7 @@ pub fn headline_tip(report: &SessionReport) -> Option<RenderedTip> {
 pub fn share_card(row: &SessionRow, report: &SessionReport) -> ShareCard {
     let kind = match row.kind.as_str() {
         KIND_GUIDED => "Guided first mix",
+        wheelsync_library::KIND_IMPORTED => "Imported mix",
         k => DrillKind::from_key(k).map_or("Practice mix", DrillKind::label),
     }
     .to_owned();
@@ -225,6 +226,7 @@ mod tests {
             drift_point_s: None,
             from_position_s: None,
             to_position_s: None,
+            attribution: crate::report::Attribution::Engine,
         }
     }
 
@@ -237,6 +239,7 @@ mod tests {
             energy: vec![],
             energy_notes: vec![],
             notes: vec![],
+            import: None,
         }
     }
 

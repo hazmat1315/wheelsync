@@ -99,6 +99,8 @@ pub enum MixedBy {
     AutoDj,
     Both,
     Unknown,
+    /// An imported recording from another DJ app: no control log exists.
+    Imported,
 }
 
 impl MixedBy {
@@ -108,6 +110,7 @@ impl MixedBy {
             MixedBy::AutoDj => "autodj",
             MixedBy::Both => "both",
             MixedBy::Unknown => "unknown",
+            MixedBy::Imported => "imported",
         }
     }
 
@@ -117,6 +120,7 @@ impl MixedBy {
             MixedBy::AutoDj => "mixed by Auto-DJ",
             MixedBy::Both => "you and Auto-DJ",
             MixedBy::Unknown => "no control moves logged",
+            MixedBy::Imported => "imported recording",
         }
     }
 
@@ -125,7 +129,144 @@ impl MixedBy {
             "human" => MixedBy::Human,
             "autodj" => MixedBy::AutoDj,
             "both" => MixedBy::Both,
+            "imported" => MixedBy::Imported,
             _ => MixedBy::Unknown,
+        }
+    }
+}
+
+/// What the coach knows about which track (deck) made which sound in a transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Attribution {
+    /// Recorded in Wheelsync: the engine logged each deck, so per-deck figures are exact.
+    Engine,
+    /// Imported, with the source tracks aligned to the recording: each track's position
+    /// and level were recovered from the audio. `confidence` 0..=1 is the weaker of the
+    /// two tracks' alignment confidence (see `import::align`).
+    Aligned { confidence: f32 },
+    /// Imported, audio only (Tier 1): which track made which sound is unknown. Axes that
+    /// need it are estimates or not scored, and say so.
+    AudioOnly,
+}
+
+impl Attribution {
+    pub fn key(self) -> &'static str {
+        match self {
+            Attribution::Engine => "engine",
+            Attribution::Aligned { .. } => "aligned",
+            Attribution::AudioOnly => "audio_only",
+        }
+    }
+
+    /// Per-track figures (drift of the incoming track, its level) are attributable.
+    pub fn per_deck(self) -> bool {
+        !matches!(self, Attribution::AudioOnly)
+    }
+
+    /// The recording came from outside Wheelsync (no control log, no deck state).
+    pub fn imported(self) -> bool {
+        !matches!(self, Attribution::Engine)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Attribution::Engine => "recorded in Wheelsync".into(),
+            Attribution::Aligned { confidence } => format!(
+                "tracks aligned to the recording ({:.0}% confidence)",
+                100.0 * confidence
+            ),
+            Attribution::AudioOnly => "audio only: which track did what is not attributable".into(),
+        }
+    }
+
+    fn from_json(d: &Value) -> Attribution {
+        match d["attribution"].as_str() {
+            Some("aligned") => Attribution::Aligned {
+                confidence: d["alignment_confidence"].as_f64().unwrap_or(0.0) as f32,
+            },
+            Some("audio_only") => Attribution::AudioOnly,
+            _ => Attribution::Engine,
+        }
+    }
+}
+
+/// How well one selected source track was found in an imported recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceAlignment {
+    pub label: String,
+    /// 0..=1 (see `import::align` for the policy).
+    pub confidence: f32,
+    /// Confident enough to attribute transitions to it.
+    pub used: bool,
+    /// Where it was heard in the recording, seconds.
+    pub span_s: Option<(f64, f64)>,
+    /// Playback speed relative to the file (1.02 = pitched up 2%).
+    pub tempo_ratio: Option<f64>,
+    /// Why it wasn't used (not found, file missing, …).
+    pub reason: Option<String>,
+}
+
+/// An imported recording ("score any mix"): where it came from and how much of it could
+/// be attributed to tracks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportSummary {
+    /// The imported file's name (not its path: the report may be shared).
+    pub file_name: String,
+    /// 1 = audio only; 2 = at least one transition attributed by alignment.
+    pub tier: u8,
+    /// One per source track the user selected (empty: none selected).
+    pub sources: Vec<SourceAlignment>,
+}
+
+impl ImportSummary {
+    fn to_json(&self) -> Value {
+        json!({
+            "file_name": self.file_name,
+            "tier": self.tier,
+            "sources": self.sources.iter().map(|s| json!({
+                "label": s.label, "confidence": s.confidence, "used": s.used,
+                "span_s": s.span_s.map(|(a, b)| json!([a, b])),
+                "tempo_ratio": s.tempo_ratio, "reason": s.reason,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<ImportSummary> {
+        Some(ImportSummary {
+            file_name: v["file_name"].as_str()?.to_owned(),
+            tier: v["tier"].as_u64().unwrap_or(1) as u8,
+            sources: v["sources"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|s| SourceAlignment {
+                            label: s["label"].as_str().unwrap_or("").to_owned(),
+                            confidence: s["confidence"].as_f64().unwrap_or(0.0) as f32,
+                            used: s["used"].as_bool().unwrap_or(false),
+                            span_s: s["span_s"]
+                                .as_array()
+                                .and_then(|p| Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?))),
+                            tempo_ratio: s["tempo_ratio"].as_f64(),
+                            reason: s["reason"].as_str().map(str::to_owned),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// One line for the report header.
+    pub fn tier_label(&self) -> String {
+        match self.tier {
+            2 => {
+                let used = self.sources.iter().filter(|s| s.used).count();
+                format!(
+                    "Tier 2: {used} of {} source track{} aligned",
+                    self.sources.len(),
+                    if self.sources.len() == 1 { "" } else { "s" }
+                )
+            }
+            _ => "Tier 1: audio only".into(),
         }
     }
 }
@@ -166,6 +307,8 @@ pub struct TransitionReport {
     /// Track positions at the window start (for "solo outgoing/incoming" playback).
     pub from_position_s: Option<f64>,
     pub to_position_s: Option<f64>,
+    /// Whether per-deck figures are known (engine), recovered (aligned) or not (audio).
+    pub attribution: Attribution,
 }
 
 impl TransitionReport {
@@ -175,6 +318,40 @@ impl TransitionReport {
 
     pub fn faults(&self) -> usize {
         self.axes.iter().filter(|a| a.fault).count()
+    }
+
+    /// "Deck A → Deck B" for an engine recording; imported recordings have no decks.
+    pub fn route(&self) -> String {
+        if self.attribution.imported() {
+            "track change".into()
+        } else {
+            format!("Deck {} → Deck {}", self.from_deck, self.to_deck)
+        }
+    }
+}
+
+/// The standing caveat on every imported report.
+pub const IMPORT_HEDGE: &str = "Scored from the mixed audio: transitions, gaps, levels, \
+    clipping and bar structure are measured; beat drift and which track did what are \
+    estimates unless the source tracks were aligned to the recording.";
+
+impl SourceAlignment {
+    /// "found 1:02–6:40 at +1.6%, 82% confidence" / why it wasn't used.
+    pub fn describe(&self) -> String {
+        let conf = format!("{:.0}% confidence", 100.0 * self.confidence);
+        match (self.used, self.span_s) {
+            (true, Some((a, b))) => format!(
+                "found {}–{}{}, {conf}",
+                clock(a),
+                clock(b),
+                self.tempo_ratio
+                    .map_or(String::new(), |r| format!(" at {:+.1}% speed", 100.0 * (r - 1.0)))
+            ),
+            _ => format!(
+                "not attributed ({}{conf})",
+                self.reason.as_deref().map_or(String::new(), |r| format!("{r}, "))
+            ),
+        }
     }
 }
 
@@ -190,6 +367,8 @@ pub struct SessionReport {
     pub energy_notes: Vec<String>,
     /// Anything that limits the analysis (recorder dropouts, too short, …).
     pub notes: Vec<String>,
+    /// Set for an imported recording ("score any mix").
+    pub import: Option<ImportSummary>,
 }
 
 /// `m:ss` (or `h:mm:ss`).
@@ -313,6 +492,11 @@ impl TransitionReport {
                 "drift_point_s": self.drift_point_s,
                 "from_position_s": self.from_position_s,
                 "to_position_s": self.to_position_s,
+                "attribution": self.attribution.key(),
+                "alignment_confidence": match self.attribution {
+                    Attribution::Aligned { confidence } => Some(confidence),
+                    _ => None,
+                },
             })
             .to_string(),
             scores: self.axes.iter().map(AxisReport::to_row).collect(),
@@ -345,6 +529,7 @@ impl TransitionReport {
             drift_point_s: d["drift_point_s"].as_f64(),
             from_position_s: d["from_position_s"].as_f64(),
             to_position_s: d["to_position_s"].as_f64(),
+            attribution: Attribution::from_json(&d),
         })
     }
 }
@@ -358,6 +543,7 @@ impl SessionReport {
             "energy": self.energy.iter().map(|(t, l)| json!([t, l])).collect::<Vec<_>>(),
             "energy_notes": self.energy_notes,
             "notes": self.notes,
+            "import": self.import.as_ref().map(ImportSummary::to_json),
         })
         .to_string()
     }
@@ -394,6 +580,7 @@ impl SessionReport {
                 .unwrap_or_default(),
             energy_notes: strings(&s["energy_notes"]),
             notes: strings(&s["notes"]),
+            import: ImportSummary::from_json(&s["import"]),
         }
     }
 
@@ -422,6 +609,20 @@ impl SessionReport {
             "Scores are measurements of mechanical faults (gaps, levels, clipping, beat \
              alignment, bar/phrase placement). They say nothing about track choice or taste.\n\n",
         );
+        if let Some(imp) = &self.import {
+            md.push_str(&format!(
+                "Imported recording `{}` · {}. {}\n\n",
+                imp.file_name.replace('`', "'"),
+                imp.tier_label(),
+                IMPORT_HEDGE
+            ));
+            for s in &imp.sources {
+                md.push_str(&format!("- Source **{}**: {}\n", s.label, s.describe()));
+            }
+            if !imp.sources.is_empty() {
+                md.push('\n');
+            }
+        }
         for n in &self.notes {
             md.push_str(&format!("> Note: {n}\n\n"));
         }
@@ -430,13 +631,15 @@ impl SessionReport {
         }
         for t in &self.transitions {
             md.push_str(&format!(
-                "## Transition {} · {}–{} · Deck {} → Deck {}\n\n",
+                "## Transition {} · {}–{} · {}\n\n",
                 t.index + 1,
                 clock(t.start_s),
                 clock(t.end_s),
-                t.from_deck,
-                t.to_deck
+                t.route()
             ));
+            if t.attribution.imported() {
+                md.push_str(&format!("*{}*\n\n", t.attribution.label()));
+            }
             md.push_str(&format!(
                 "**{}** → **{}** · {} · {} · overall **{}**\n\n",
                 t.from_track.label,
@@ -577,6 +780,7 @@ mod tests {
             drift_point_s: None,
             from_position_s: Some(120.0),
             to_position_s: Some(0.5),
+            attribution: crate::report::Attribution::Engine,
         };
         SessionReport {
             scoring_version: SCORING_VERSION,
@@ -586,6 +790,7 @@ mod tests {
             energy: vec![(0.0, -12.0), (30.0, -11.5)],
             energy_notes: vec!["Energy dipped at 1:10".into()],
             notes: vec![],
+            import: None,
         }
     }
 

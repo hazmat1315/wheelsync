@@ -591,6 +591,18 @@ impl Library {
         Ok(())
     }
 
+    /// The library track stored at `path`, if any (exact path match).
+    pub fn track_id_by_path(&self, path: &Path) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM tracks WHERE path = ?1 ORDER BY id LIMIT 1",
+                [path.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn get_track(&self, id: i64) -> Result<Option<Track>> {
         Ok(self
             .conn

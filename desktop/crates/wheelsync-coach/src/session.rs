@@ -231,6 +231,78 @@ pub struct Session {
     pub tracks: Vec<TrackRef>,
     pub events: Vec<CoachEvent>,
     pub reached_limit: bool,
+    /// Set for a recording imported from another DJ app ("score any mix"): no timeline,
+    /// no tracks, no events — the analysis works from the audio (and any source tracks).
+    pub import: Option<ImportInfo>,
+}
+
+/// A source track the user says was played in an imported mix (for alignment).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceTrack {
+    pub path: PathBuf,
+    /// The Wheelsync library track at that path, if any (enables solo playback and the
+    /// per-pair history).
+    pub library_id: Option<u64>,
+    pub title: String,
+    pub artist: String,
+}
+
+impl SourceTrack {
+    pub fn label(&self) -> String {
+        if self.artist.trim().is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} — {}", self.artist, self.title)
+        }
+    }
+}
+
+/// Where an imported session came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportInfo {
+    /// The original file's name (shown in reports; the path stays local).
+    pub file_name: String,
+    /// The original file (the session keeps its own converted copy as `mix.wav`).
+    pub original_path: PathBuf,
+    pub sources: Vec<SourceTrack>,
+}
+
+impl ImportInfo {
+    fn to_json(&self) -> Value {
+        json!({
+            "file_name": self.file_name,
+            "original_path": self.original_path.to_string_lossy(),
+            "sources": self.sources.iter().map(|s| json!({
+                "path": s.path.to_string_lossy(),
+                "library_id": s.library_id,
+                "title": s.title,
+                "artist": s.artist,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<ImportInfo> {
+        Some(ImportInfo {
+            file_name: v.get("file_name")?.as_str()?.to_owned(),
+            original_path: PathBuf::from(v.get("original_path")?.as_str()?),
+            sources: v
+                .get("sources")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| {
+                            Some(SourceTrack {
+                                path: PathBuf::from(s.get("path")?.as_str()?),
+                                library_id: s.get("library_id").and_then(Value::as_u64),
+                                title: s.get("title")?.as_str()?.to_owned(),
+                                artist: s.get("artist").and_then(Value::as_str).unwrap_or("").to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
 }
 
 impl Session {
@@ -255,6 +327,7 @@ impl Session {
             tracks,
             events,
             reached_limit: rec.reached_limit,
+            import: None,
         }
     }
 
@@ -287,6 +360,7 @@ impl Session {
             "gaps": self.gaps.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
             "tracks": self.tracks.iter().map(track_to_json).collect::<Vec<_>>(),
             "events": self.events.iter().map(CoachEvent::to_json).collect::<Vec<_>>(),
+            "import": self.import.as_ref().map(ImportInfo::to_json),
         });
         std::fs::write(
             self.dir.join(SESSION_FILE),
@@ -335,6 +409,7 @@ impl Session {
                 .iter()
                 .filter_map(CoachEvent::from_json)
                 .collect(),
+            import: meta.get("import").and_then(ImportInfo::from_json),
             timeline,
         })
     }
@@ -459,6 +534,16 @@ mod tests {
                 payload: json!({"revs": 0.1}),
             }],
             reached_limit: false,
+            import: Some(ImportInfo {
+                file_name: "set.mp3".into(),
+                original_path: PathBuf::from("/music/set.mp3"),
+                sources: vec![SourceTrack {
+                    path: PathBuf::from("/music/a.flac"),
+                    library_id: Some(7),
+                    title: "A".into(),
+                    artist: "Someone".into(),
+                }],
+            }),
         };
         s.save().unwrap();
         let back = Session::load(dir.path()).unwrap();

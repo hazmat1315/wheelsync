@@ -40,6 +40,9 @@ const SUB_PRESENT_DB: f32 = -45.0;
 const MAX_AUDIO_WINDOW_S: f64 = 180.0;
 /// Solo context used for gain and grid checks, seconds.
 const SOLO_S: f64 = 15.0;
+/// Imported recordings: the blend's sub band this far above either track alone is the
+/// audio evidence of two bass lines at once (no EQ state to confirm it).
+pub const SUB_RISE_DB: f32 = 2.5;
 
 /// Everything the scorers look at for one transition.
 pub struct Ctx<'a> {
@@ -64,7 +67,19 @@ impl Ctx<'_> {
     fn in_deck(&self) -> usize {
         self.seg.to_deck.index()
     }
-    fn deck_name(&self, incoming: bool) -> String {
+    /// The recording came from another DJ app: no deck state or control log, so trims,
+    /// faders, EQ and Wheelsync's master limiter are unknown and never quoted.
+    pub(crate) fn imported(&self) -> bool {
+        self.session.import.is_some()
+    }
+    pub(crate) fn deck_name(&self, incoming: bool) -> String {
+        if self.imported() {
+            return if incoming {
+                "the incoming track".into()
+            } else {
+                "the outgoing track".into()
+            };
+        }
         let d = if incoming {
             self.seg.to_deck
         } else {
@@ -73,16 +88,16 @@ impl Ctx<'_> {
         format!("deck {d}")
     }
     /// Pre context limited to the last `SOLO_S`; post to the first.
-    fn pre(&self) -> (f64, f64) {
+    pub(crate) fn pre(&self) -> (f64, f64) {
         (self.seg.pre.0.max(self.seg.pre.1 - SOLO_S), self.seg.pre.1)
     }
-    fn post(&self) -> (f64, f64) {
+    pub(crate) fn post(&self) -> (f64, f64) {
         (
             self.seg.post.0,
             self.seg.post.1.min(self.seg.post.0 + SOLO_S),
         )
     }
-    fn audio_region(&self, t0: f64, t1: f64) -> AudioBuffer {
+    pub(crate) fn audio_region(&self, t0: f64, t1: f64) -> AudioBuffer {
         let sr = self.audio.sample_rate as f64;
         let a = (((t0 - self.audio_start_s).max(0.0)) * sr) as usize;
         let b = (((t1 - self.audio_start_s).max(0.0)) * sr) as usize;
@@ -135,7 +150,7 @@ fn fade_span(c: &Ctx) -> (f64, f64) {
     (tl[a].t_s, tl[b].t_s)
 }
 
-fn clamp_score(v: f64) -> f32 {
+pub(crate) fn clamp_score(v: f64) -> f32 {
     (v.clamp(0.0, 100.0) * 10.0).round() as f32 / 10.0
 }
 
@@ -230,7 +245,7 @@ pub fn dead_air(c: &Ctx) -> AxisReport {
     }
 }
 
-fn capital(s: &str) -> String {
+pub(crate) fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next()
         .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
@@ -270,11 +285,13 @@ pub fn gain_match(c: &Ctx) -> AxisReport {
         timeline_median(tl, post.0, post.1, |f| f.decks[id].trim_db as f64).unwrap_or(0.0);
     let in_gain = timeline_median(tl, post.0, post.1, |f| f.decks[id].gain as f64).unwrap_or(1.0);
     let out_trim = timeline_median(tl, pre.0, pre.1, |f| f.decks[od].trim_db as f64).unwrap_or(0.0);
+    let known = !c.imported();
     let metrics = json!({
         "outgoing_lufs": lo, "incoming_lufs": li, "step_lu": step,
         "blend_lufs": blend, "blend_bump_lu": bump,
-        "incoming_trim_db": in_trim, "outgoing_trim_db": out_trim,
-        "incoming_gain_db": gain_to_db(in_gain as f32),
+        "incoming_trim_db": known.then_some(in_trim),
+        "outgoing_trim_db": known.then_some(out_trim),
+        "incoming_gain_db": known.then(|| gain_to_db(in_gain as f32)),
     });
     let step_fault = step.abs() > GAIN_STEP_FAULT_LU;
     let bump_fault = bump > 3.0;
@@ -289,13 +306,22 @@ pub fn gain_match(c: &Ctx) -> AxisReport {
                 step.abs()
             ),
         });
-        tips.push(format!(
-            "Match levels before the blend: {} trim was {in_trim:+.1} dB — set it about \
-             {:+.0} dB so both channel meters peak in the same place while you cue.",
-            c.deck_name(true),
-            in_trim - step as f64,
-        ));
-        if step > 0.0 && in_gain < 0.99 {
+        if known {
+            tips.push(format!(
+                "Match levels before the blend: {} trim was {in_trim:+.1} dB — set it about \
+                 {:+.0} dB so both channel meters peak in the same place while you cue.",
+                c.deck_name(true),
+                in_trim - step as f64,
+            ));
+        } else {
+            tips.push(format!(
+                "Match levels before the blend: turn the incoming track's trim {} about \
+                 {:.0} dB so both channel meters peak in the same place while you cue.",
+                if step > 0.0 { "down" } else { "up" },
+                step.abs()
+            ));
+        }
+        if known && step > 0.0 && in_gain < 0.99 {
             tips.push(format!(
                 "Riding the incoming channel fader down ({:.1} dB) didn't cover it — fix it \
                  with trim so the fader can sit at the top.",
@@ -353,6 +379,7 @@ pub fn clipping(c: &Ctx) -> AxisReport {
     };
     let (po, pi) = (deck_peak(c.out_deck()), deck_peak(c.in_deck()));
     let over = s.true_peak_dbtp > 0.0;
+    let known = !c.imported();
     // 15 points per percent of the time on the limiter: the fault line (2 %) scores 70,
     // and a blend that squashes its kicks a tenth of the time scores 0.
     let score = clamp_score(
@@ -399,7 +426,29 @@ pub fn clipping(c: &Ctx) -> AxisReport {
         let bar_s = c.grid(c.out_track()).map_or(2.0, |g| 4.0 * 60.0 / g.bpm);
         let has_sub = b_pre > SUB_PRESENT_DB && b_post > SUB_PRESENT_DB;
         sub = json!({"pre_db": b_pre, "post_db": b_post, "blend_db": b_blend, "both_bass_open_s": both_s, "both_bass_open_bars": both_s / bar_s});
-        if has_sub && both_s >= BASS_OVERLAP_BARS * bar_s {
+        // An imported recording has no channel/EQ state: only the audio evidence counts
+        // (the sub band during the blend clearly above either track alone, long enough
+        // to matter), and the wording stays "possible".
+        let rise = b_blend - b_pre.max(b_post);
+        let blend_bars = (seg.end_s - seg.start_s) / bar_s;
+        if !known {
+            sub["both_bass_open_s"] = json!(null);
+            sub["both_bass_open_bars"] = json!(null);
+            sub["blend_rise_db"] = json!(rise);
+        }
+        if !known && has_sub && rise >= SUB_RISE_DB && blend_bars >= BASS_OVERLAP_BARS {
+            findings.push(Finding {
+                at_s: seg.start_s,
+                text: format!(
+                    "Sub-bass ran {rise:.1} dB above either track alone through the blend"
+                ),
+            });
+            tips.push(
+                "Possible sub-bass collision: swap the bass instead of stacking it — cut the \
+                 outgoing track's low EQ as the incoming bass comes in."
+                    .into(),
+            );
+        } else if known && has_sub && both_s >= BASS_OVERLAP_BARS * bar_s {
             findings.push(Finding {
                 at_s: both_bass[0],
                 text: format!(
@@ -414,7 +463,26 @@ pub fn clipping(c: &Ctx) -> AxisReport {
             ));
         }
     }
-    if s.limiter_fraction > LIMITER_FAULT_FRACTION {
+    if !known && s.limiter_fraction > LIMITER_FAULT_FRACTION {
+        // Another app's master: whether a limiter caught it is unknown; what was measured
+        // is how long the mix sat right at the ceiling.
+        findings.push(Finding {
+            at_s: t0,
+            text: format!(
+                "The mix sat above −1 dBFS for {:.0}% of the {} ({:.1} s), true peak {:.1} dBTP",
+                100.0 * s.limiter_fraction,
+                if seg.blend { "blend" } else { "cut" },
+                s.limiter_s,
+                s.true_peak_dbtp
+            ),
+        });
+        tips.insert(
+            0,
+            "Leave headroom for two tracks: pull both channel trims down ~3 dB before the \
+             overlap instead of leaning on the master or a limiter."
+                .into(),
+        );
+    } else if s.limiter_fraction > LIMITER_FAULT_FRACTION {
         findings.push(Finding {
             at_s: t0,
             text: format!(
@@ -454,18 +522,38 @@ pub fn clipping(c: &Ctx) -> AxisReport {
         );
     }
     tips.truncate(3);
-    let metrics = json!({
-        "limiter_fraction": s.limiter_fraction, "limiter_s": s.limiter_s,
-        "hard_clips": s.hard_clips, "true_peak_dbtp": s.true_peak_dbtp,
-        "sample_peak_dbfs": s.sample_peak_dbfs,
-        "deck_peak_out_db": gain_to_db(po), "deck_peak_in_db": gain_to_db(pi),
-        "sub_bass": sub,
-    });
+    // Imported: no Wheelsync limiter and no per-deck peaks; the near-ceiling time is
+    // stored as `hot_*` so tips written about "the limiter" are never chosen for it.
+    let metrics = if known {
+        json!({
+            "limiter_fraction": s.limiter_fraction, "limiter_s": s.limiter_s,
+            "hard_clips": s.hard_clips, "true_peak_dbtp": s.true_peak_dbtp,
+            "sample_peak_dbfs": s.sample_peak_dbfs,
+            "deck_peak_out_db": gain_to_db(po), "deck_peak_in_db": gain_to_db(pi),
+            "sub_bass": sub,
+        })
+    } else {
+        json!({
+            "hot_fraction": s.limiter_fraction, "hot_s": s.limiter_s,
+            "hard_clips": s.hard_clips, "true_peak_dbtp": s.true_peak_dbtp,
+            "sample_peak_dbfs": s.sample_peak_dbfs,
+            "sub_bass": sub,
+        })
+    };
     AxisReport {
         axis: Axis::Clipping,
         score: Some(score),
         fault,
-        headline: if s.limiter_fraction > 0.0 || s.hard_clips > 0 {
+        headline: if !known && (s.limiter_fraction > 0.0 || s.hard_clips > 0) {
+            format!(
+                "Above −1 dBFS on {:.0}% of it, {} hard clips, peak {:.1} dBTP",
+                100.0 * s.limiter_fraction,
+                s.hard_clips,
+                s.true_peak_dbtp
+            )
+        } else if !known {
+            format!("Clean: peak {:.1} dBTP, never above −1 dBFS", s.true_peak_dbtp)
+        } else if s.limiter_fraction > 0.0 || s.hard_clips > 0 {
             format!(
                 "Limiter on {:.0}% of it, {} hard clips, peak {:.1} dBTP",
                 100.0 * s.limiter_fraction,
@@ -659,11 +747,13 @@ pub fn beat_drift(c: &Ctx) -> (AxisReport, Option<f64>) {
     for (fit, name) in [(fit_o, c.deck_name(false)), (fit_i, c.deck_name(true))] {
         match fit {
             Some(ms) if ms.abs() > 25.0 => hedge.push(format!(
-                "{}'s stored beat grid sits {ms:+.0} ms off its audio; figures are corrected for it, but re-check that grid.",
-                capital(&name)
+                "{}'s {} beat grid sits {ms:+.0} ms off its audio; figures are corrected for it, but re-check that grid.",
+                capital(&name),
+                if c.imported() { "detected" } else { "stored" }
             )),
             None => hedge.push(format!(
-                "Couldn't confirm {name}'s beat grid against its audio; drift figures rely on the stored grid."
+                "Couldn't confirm {name}'s beat grid against its audio; drift figures rely on the {} grid.",
+                if c.imported() { "detected" } else { "stored" }
             )),
             _ => {}
         }

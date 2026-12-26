@@ -70,6 +70,9 @@ pub struct SessionRow {
 pub const KIND_FREE: &str = "free";
 /// The guided first mix.
 pub const KIND_GUIDED: &str = "guided";
+/// A recording imported from another DJ app ("score any mix"): no control-event log, no
+/// deck metadata; the coach scored it from the audio (and any aligned source tracks).
+pub const KIND_IMPORTED: &str = "imported";
 
 /// Recording-library filters (all optional; empty = every session). Combined with AND.
 #[derive(Debug, Clone, Default, PartialEq)]

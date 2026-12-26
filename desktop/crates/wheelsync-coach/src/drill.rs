@@ -466,6 +466,7 @@ mod tests {
             drift_point_s: None,
             from_position_s: None,
             to_position_s: None,
+            attribution: crate::report::Attribution::Engine,
         }
     }
 
@@ -485,6 +486,7 @@ mod tests {
             energy: vec![],
             energy_notes: vec![],
             notes: vec![],
+            import: None,
         }
     }
 

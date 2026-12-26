@@ -108,3 +108,35 @@ title = "Possible drift on a tricky track"
 what_happened = "The coach measured about {drift_ms} ms of drift, but one of these tracks has a wandering tempo or live drums, so the measurement is less certain than usual."
 fix = "Listen back to the blend and trust your ears. If the kicks sounded together to you, this flag is probably the track, not your mixing."
 vars = ["drift_ms"]
+
+# Imported recordings, audio only (no source tracks aligned): the coach can hear how
+# clear the beat stayed through the blend and compare the tempo before and after it,
+# but it cannot tell which track drifted or by how many milliseconds. These tips are
+# chosen only for that estimate and never claim a measured offset or a deck.
+
+[[tip]]
+id = "beat_drift.none.audio_only_steady"
+severity = "none"
+context = "audio_only"
+title = "Beat sounded steady through the blend"
+what_happened = "From the mixed audio alone, the beat stayed as clear during the blend as either track on its own. That usually means the kicks were landing together."
+fix = "Nothing obvious to fix. For a millisecond-accurate check of each track, add the two source files when you import the mix."
+
+[[tip]]
+id = "beat_drift.mild.audio_only_loose"
+severity = "mild"
+context = "audio_only"
+title = "The beat may have loosened mid-blend"
+what_happened = "Around {at} the beat in the mix sounded less sharp than either track alone, which is what slightly drifting kicks sound like. This is an estimate from the mixed audio, so the coach cannot say which track moved."
+fix = "Listen back to this blend in headphones. If you hear a flam, match tempo with the pitch fader before you open the incoming channel, then nudge the jog to line the kicks up."
+vars = ["at"]
+
+[[tip]]
+id = "beat_drift.bad.audio_only_unsteady"
+severity = "bad"
+context = "audio_only"
+title = "The beats likely drifted apart"
+what_happened = "Around {at} the beat in the mix lost most of its definition, or the tempo after the blend was clearly different from before it. This is an estimate from the mixed audio, so it may also be a track with a loose groove."
+fix = "Play this blend back. If the kicks gallop, match the tempos by ear before the fader goes up, and keep one ear on the overlap the whole way through."
+drill = "Beatmatching by ear: with sync off, match one track to another using only the pitch fader and jog, and hold it for 32 bars."
+vars = ["at"]

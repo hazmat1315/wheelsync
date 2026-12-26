@@ -653,6 +653,7 @@ pub fn coach_sessions() -> (
             drift_point_s: None,
             from_position_s: Some(180.0),
             to_position_s: Some(0.0),
+            attribution: wheelsync_coach::report::Attribution::Engine,
         }
     };
     let clean = |i| {
@@ -717,6 +718,7 @@ pub fn coach_sessions() -> (
             .collect(),
         energy_notes: vec!["Energy dipped 3.1 LU around 4:00.".into()],
         notes: vec![],
+        import: None,
     };
     let sessions = vec![
         row(

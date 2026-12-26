@@ -14,6 +14,8 @@
 //! * [`analyse`] — the pipeline.
 //! * [`practice`] — a session's life in the library (record, keep or drop, analyse,
 //!   export), shared by the Coach tab and the headless recorder.
+//! * [`import`] — "score any mix": a recording from any DJ app, scored from its audio
+//!   (Tier 1) or with its source tracks aligned to it (Tier 2).
 //!
 //! Honest limits (see `research/mix-coach-feasibility.md`): scores measure mechanical
 //! faults only — never musicality, creativity or track choice; phrase checks count bars,
@@ -25,6 +27,7 @@ pub mod content;
 pub mod curriculum;
 pub mod drill;
 pub mod guided;
+pub mod import;
 pub mod measure;
 pub mod pdf;
 pub mod practice;
@@ -43,7 +46,7 @@ pub mod testkit;
 pub use analyse::{AnalyseError, DEFAULT_WEIGHTS, analyse};
 pub use recorder::{MIN_SESSION_S, Recorder, RecorderOptions, new_session_dir};
 pub use report::{Axis, AxisReport, Finding, MixedBy, SessionReport, TransitionReport};
-pub use session::{CoachEvent, Session, SessionError, TrackRef};
+pub use session::{CoachEvent, ImportInfo, Session, SessionError, SourceTrack, TrackRef};
 
 use wheelsync_library::{Library, LibraryError, SessionEvent, SessionRow};
 

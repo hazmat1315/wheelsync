@@ -62,6 +62,21 @@ pub enum DecodeError {
 
 /// Decode an entire audio file (wav, mp3, flac, ogg/vorbis, m4a/aac).
 pub fn decode_file(path: &Path) -> Result<AudioBuffer, DecodeError> {
+    let mut out: Vec<f32> = Vec::new();
+    let rate = decode_file_chunked(path, |b| out.extend_from_slice(&b.samples))?;
+    Ok(AudioBuffer {
+        sample_rate: rate,
+        samples: out,
+    })
+}
+
+/// Decode a file a packet at a time, handing each decoded block (interleaved stereo; mono
+/// duplicated) to `f`, so a file of any length can be converted or measured in bounded
+/// memory (an hour-long imported DJ mix is ≈ 1.4 GB as `f32`). Returns the sample rate.
+pub fn decode_file_chunked(
+    path: &Path,
+    mut f: impl FnMut(&AudioBuffer),
+) -> Result<u32, DecodeError> {
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -90,9 +105,12 @@ pub fn decode_file(path: &Path) -> Result<AudioBuffer, DecodeError> {
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| DecodeError::Format(e.to_string()))?;
 
-    let mut out: Vec<f32> = Vec::new();
     let mut scratch: Vec<f32> = Vec::new();
-    let mut rate = params.sample_rate.unwrap_or(0);
+    let mut block = AudioBuffer {
+        sample_rate: params.sample_rate.unwrap_or(0),
+        samples: Vec::new(),
+    };
+    let mut any = false;
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
@@ -107,12 +125,17 @@ pub fn decode_file(path: &Path) -> Result<AudioBuffer, DecodeError> {
         match decoder.decode(&packet) {
             Ok(buf) => {
                 let channels = buf.spec().channels().count().max(1);
-                rate = buf.spec().rate();
+                block.sample_rate = buf.spec().rate();
                 scratch.resize(buf.samples_interleaved(), 0.0);
                 buf.copy_to_slice_interleaved(&mut scratch);
-                for f in scratch.chunks_exact(channels) {
-                    out.push(f[0]);
-                    out.push(if channels > 1 { f[1] } else { f[0] });
+                block.samples.clear();
+                for fr in scratch.chunks_exact(channels) {
+                    block.samples.push(fr[0]);
+                    block.samples.push(if channels > 1 { fr[1] } else { fr[0] });
+                }
+                if !block.samples.is_empty() && block.sample_rate > 0 {
+                    any = true;
+                    f(&block);
                 }
             }
             // Corrupt packet: skip it, keep going (standard symphonia practice).
@@ -120,13 +143,10 @@ pub fn decode_file(path: &Path) -> Result<AudioBuffer, DecodeError> {
             Err(e) => return Err(DecodeError::Format(e.to_string())),
         }
     }
-    if out.is_empty() || rate == 0 {
+    if !any || block.sample_rate == 0 {
         return Err(DecodeError::NoAudio);
     }
-    Ok(AudioBuffer {
-        sample_rate: rate,
-        samples: out,
-    })
+    Ok(block.sample_rate)
 }
 
 /// Write a 16-bit PCM WAV (used by tests and fixtures; avoids a dev-dependency).

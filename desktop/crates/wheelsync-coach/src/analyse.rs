@@ -28,8 +28,28 @@ pub enum AnalyseError {
 /// Default axis weights (all equal).
 pub const DEFAULT_WEIGHTS: [u8; 5] = [1; 5];
 
-/// Analyse a recorded session.
+/// The recording around a transition (pre context, window, post context, plus a margin):
+/// the audio and the recording time it starts at.
+pub(crate) fn read_window(
+    wav: &mut WavReader,
+    seg: &Segment,
+) -> Result<(wheelsync_audio::AudioBuffer, f64), AnalyseError> {
+    let a = seg.pre.0 - READ_MARGIN_S;
+    let b = seg
+        .post
+        .1
+        .min(seg.start_s.max(seg.pre.1) + 2.0 * 180.0)
+        .max(seg.end_s)
+        + READ_MARGIN_S;
+    let a = a.max(0.0);
+    Ok((wav.read_region(a, b)?, a))
+}
+
+/// Analyse a session: a Wheelsync recording, or an imported one (see [`crate::import`]).
 pub fn analyse(session: &Session, weights: &[u8; 5]) -> Result<SessionReport, AnalyseError> {
+    if session.import.is_some() {
+        return crate::import::analyse_imported(session, weights, &|_| {});
+    }
     let mut wav = WavReader::open(&session.wav_path())?;
     let mut meter = LoudnessMeter::new(wav.sample_rate);
     wav.for_each_chunk(wav.sample_rate as u64 * 10, |b| meter.push(b))?;
@@ -37,15 +57,7 @@ pub fn analyse(session: &Session, weights: &[u8; 5]) -> Result<SessionReport, An
     let segs = segment(&session.timeline);
     let mut transitions = Vec::with_capacity(segs.len());
     for seg in &segs {
-        let a = seg.pre.0 - READ_MARGIN_S;
-        let b = seg
-            .post
-            .1
-            .min(seg.start_s.max(seg.pre.1) + 2.0 * 180.0)
-            .max(seg.end_s)
-            + READ_MARGIN_S;
-        let a = a.max(0.0);
-        let audio = wav.read_region(a, b)?;
+        let (audio, a) = read_window(&mut wav, seg)?;
         let ctx = Ctx {
             session,
             seg,
@@ -81,6 +93,7 @@ pub fn analyse(session: &Session, weights: &[u8; 5]) -> Result<SessionReport, An
         energy,
         energy_notes,
         notes,
+        import: None,
     })
 }
 
@@ -114,7 +127,7 @@ fn label(session: &Session, id: Option<u64>) -> TrackLabel {
     }
 }
 
-fn transition(ctx: &Ctx, weights: &[u8; 5]) -> TransitionReport {
+pub(crate) fn transition(ctx: &Ctx, weights: &[u8; 5]) -> TransitionReport {
     let seg: &Segment = ctx.seg;
     let (drift, drift_point) = score::beat_drift(ctx);
     let axes: Vec<AxisReport> = Axis::ALL
@@ -148,12 +161,13 @@ fn transition(ctx: &Ctx, weights: &[u8; 5]) -> TransitionReport {
         drift_point_s: drift_point.filter(|_| drift.fault),
         from_position_s: pos(seg.from_deck.index()),
         to_position_s: pos(seg.to_deck.index()),
+        attribution: crate::report::Attribution::Engine,
     }
 }
 
 /// Descriptive energy: short-term loudness every [`ENERGY_STEP_S`], plus where it dipped
 /// well under the set's median (dead air is excluded — that has its own axis).
-fn energy(map: &LoudnessMap) -> (Vec<(f64, f32)>, Vec<String>) {
+pub(crate) fn energy(map: &LoudnessMap) -> (Vec<(f64, f32)>, Vec<String>) {
     let curve: Vec<(f64, f32)> = map
         .curve(ENERGY_STEP_S)
         .into_iter()
