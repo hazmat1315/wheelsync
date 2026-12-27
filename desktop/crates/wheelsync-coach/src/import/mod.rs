@@ -648,18 +648,32 @@ pub fn analyse_imported(
         .iter()
         .map(|c| (c.from_track.clone(), c.to_track.clone()))
         .collect();
+    // A neighbour's aligned name is only inherited when that track is measurably present on
+    // this side of the change; otherwise the side stays a numbered section (no guessing).
+    let confirmed = |l: &TrackLabel, a: f64, b: f64| {
+        !l.label.is_empty()
+            && used.iter().any(|f| {
+                f.label == l.label && {
+                    let n = ((b - a) / 0.5).max(1.0) as usize;
+                    let mean = (0..n)
+                        .map(|k| f.alignment.presence_at(a + k as f64 * 0.5))
+                        .sum::<f32>()
+                        / n as f32;
+                    mean >= 0.8 * align::PRESENT
+                }
+            })
+    };
     for (i, c) in cards.iter_mut().enumerate() {
         c.index = i;
         if c.from_track.label.is_empty() {
-            c.from_track = if i > 0 && !names[i - 1].1.label.is_empty() {
-                names[i - 1].1.clone()
-            } else {
-                section(i + 1)
+            c.from_track = match i.checked_sub(1).map(|p| &names[p].1) {
+                Some(t) if confirmed(t, c.start_s, c.crossover_s) => t.clone(),
+                _ => section(i + 1),
             };
         }
         if c.to_track.label.is_empty() {
             c.to_track = match names.get(i + 1) {
-                Some((f, _)) if !f.label.is_empty() => f.clone(),
+                Some((f, _)) if confirmed(f, c.crossover_s, c.end_s) => f.clone(),
                 _ => section(i + 2),
             };
         }
