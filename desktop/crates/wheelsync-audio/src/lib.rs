@@ -30,7 +30,7 @@ pub mod stream;
 
 pub use cue_tap::{CueBlock, CueTap, TapClosed};
 pub use deck::{DeckAudio, DeckTrack};
-pub use decode::{AudioBuffer, DecodeError, decode_file};
+pub use decode::{AudioBuffer, DecodeError, decode_file, decode_file_chunked};
 pub use engine::{
     AnalysisSource, Engine, EngineHandle, EngineSnapshot, HotCueChange, InputCounts, InputSource,
     LoggedEvent, PreparedTrack, TrackMeta, analyse_file, prepare_track,

@@ -6,7 +6,7 @@ use crate::theme::{Theme, space};
 use eframe::egui::{self, RichText, Ui};
 use wheelsync_coach::content::content;
 use wheelsync_coach::drill::DrillKind;
-use wheelsync_library::{KIND_FREE, KIND_GUIDED, SessionFilter};
+use wheelsync_library::{KIND_FREE, KIND_GUIDED, KIND_IMPORTED, SessionFilter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Range {
@@ -55,6 +55,7 @@ pub(crate) fn kinds() -> Vec<(&'static str, &'static str)> {
     let mut v = vec![
         (KIND_FREE, "Free practice"),
         (KIND_GUIDED, "Guided first mix"),
+        (KIND_IMPORTED, "Imported mix"),
     ];
     v.extend(DrillKind::ALL.iter().map(|k| (k.key(), k.label())));
     v
@@ -65,6 +66,7 @@ pub(crate) fn kind_prefix(kind: &str) -> String {
     match kind {
         KIND_FREE => String::new(),
         KIND_GUIDED => "Guided · ".into(),
+        KIND_IMPORTED => "Imported · ".into(),
         k => DrillKind::from_key(k).map_or(String::new(), |d| format!("{} · ", d.label())),
     }
 }
@@ -220,6 +222,7 @@ mod tests {
         assert_eq!(Range::Today.from(now), Some(100 * 86_400));
         assert_eq!(kind_prefix("tempo_ladder"), "Tempo ladder · ");
         assert_eq!(kind_prefix(KIND_FREE), "");
-        assert_eq!(kinds().len(), 5);
+        assert_eq!(kinds().len(), 6);
+        assert_eq!(kind_prefix(KIND_IMPORTED), "Imported · ");
     }
 }

@@ -45,6 +45,7 @@ fn tr(index: usize, from: u64, to: u64, scores: [Option<f32>; 5]) -> TransitionR
         drift_point_s: None,
         from_position_s: None,
         to_position_s: None,
+        attribution: crate::report::Attribution::Engine,
     }
 }
 
@@ -65,6 +66,7 @@ fn report(ts: Vec<TransitionReport>) -> SessionReport {
         energy: vec![],
         energy_notes: vec![],
         notes: vec![],
+        import: None,
     }
 }
 

@@ -12,10 +12,15 @@
 //! Phase 2 adds the course ([`course`]: curriculum packs, lessons, mastery), lesson
 //! report banners that highlight the axes a lesson targets, the mastery radar and
 //! per-pair session deep dive in the progress view, and PNG share cards.
+//!
+//! Phase 3 adds [`import`]: score a mix recorded anywhere (file browser or drag and
+//! drop), optionally with its source tracks for per-track attribution. Imported report
+//! cards say what was measured and what is only estimated.
 
 mod course;
 mod drills;
 mod filters;
+mod import;
 mod progress_view;
 mod radar;
 mod tutorial;
@@ -64,6 +69,8 @@ enum Job {
         purpose: drills::LoadPurpose,
         result: Result<drills::LoadedPair, String>,
     },
+    /// An outside recording was imported and analysed: (session id, message).
+    Imported(Result<(i64, String), String>),
 }
 
 /// What the Coach panel shows.
@@ -98,6 +105,10 @@ pub(crate) struct CoachView {
     progress: progress_view::ProgressState,
     guided: Option<tutorial::GuidedState>,
     course: course::CourseState,
+    import: import::ImportDialog,
+    importing: Option<import::Running>,
+    /// Report scroll offset to apply (screenshots).
+    pub(crate) preview_scroll: Option<f32>,
 }
 
 impl CoachView {
@@ -134,6 +145,9 @@ impl CoachView {
             progress: progress_view::ProgressState::default(),
             guided: None,
             course: course::CourseState::default(),
+            import: import::ImportDialog::default(),
+            importing: None,
+            preview_scroll: None,
         }
     }
 
@@ -164,6 +178,11 @@ impl CoachView {
             "progress" => Mode::Progress,
             _ => Mode::Sessions,
         };
+    }
+
+    /// Open the import dialog on `dir` with a selection (screenshots).
+    pub fn preview_import(&mut self, dir: PathBuf, mix: PathBuf, sources: Vec<PathBuf>) {
+        self.import.preview(dir, mix, sources);
     }
 
     /// Open the guided walkthrough (screenshots).
@@ -216,6 +235,18 @@ impl CoachView {
                     }
                 }
                 Job::Loaded { purpose, result } => self.pair_loaded(purpose, result, settings),
+                Job::Imported(r) => {
+                    self.importing = None;
+                    match r {
+                        Ok((id, msg)) => {
+                            self.notice = Some((true, msg));
+                            self.mode = Mode::Sessions;
+                            self.selected = Some(id);
+                            self.forget_report(id);
+                        }
+                        Err(e) => self.notice = Some((false, e)),
+                    }
+                }
             }
             self.list_read = None;
             self.progress.stale();
@@ -340,6 +371,40 @@ impl CoachView {
         }
     }
 
+    /// Import and score an outside recording on a worker thread.
+    fn start_import(&mut self, mix: PathBuf, sources: Vec<PathBuf>, settings: &CoachSettings) {
+        if self.importing.is_some() {
+            return;
+        }
+        let sources = import::resolve_sources(&self.library, &sources);
+        let progress = Arc::new(Mutex::new("Starting…".to_owned()));
+        self.importing = Some(import::Running {
+            file: import::file_name(&mix),
+            progress: progress.clone(),
+        });
+        self.notice = None;
+        let (lib, tx, root) = (self.library.clone(), self.tx.clone(), self.root.clone());
+        let weights = settings.sanitized().weights;
+        std::thread::spawn(move || {
+            let report = |s: &str| *progress.lock().unwrap() = s.to_owned();
+            let result = practice::import_mix(&lib, &root, &mix, sources, &weights, &report)
+                .map(|(id, r)| {
+                    let n = r.transitions.len();
+                    let tier = r.import.as_ref().map_or(String::new(), |i| i.tier_label());
+                    (
+                        id,
+                        format!(
+                            "Imported {}: {n} transition{} · {tier}",
+                            import::file_name(&mix),
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    )
+                })
+                .map_err(|e| format!("Could not import {}: {e}", import::file_name(&mix)));
+            let _ = tx.send(Job::Imported(result));
+        });
+    }
+
     /// Play a stretch of the recording on a deck that isn't playing.
     fn play_region(&mut self, dir: &Path, start_s: f64, end_s: f64, from_s: f64, label: String) {
         let Some((engine, deck)) = self.free_deck() else {
@@ -438,6 +503,25 @@ impl CoachView {
             }
         });
         ui.add_space(space::S);
+        // A recording dropped on the window while the Coach is showing: import it (the
+        // first audio file; any others become its source tracks).
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_owned())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() && self.importing.is_none() && !self.import.dropped(dropped) {
+            self.notice = Some((
+                false,
+                "Drop an audio file (a recorded mix) to import it.".into(),
+            ));
+        }
+        if let import::Action::Import { mix, sources } = self.import.show(ui.ctx(), theme) {
+            self.start_import(mix, sources, settings);
+        }
         match self.mode {
             Mode::Sessions => self.sessions_panel(ui, theme, settings),
             Mode::Course => self.course_panel(ui, theme, settings),
@@ -473,10 +557,13 @@ impl CoachView {
                 vec2(ui.available_width(), avail.y),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    egui::ScrollArea::vertical()
+                    let mut area = egui::ScrollArea::vertical()
                         .id_salt("coach-report")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.report_card(ui, theme, settings));
+                        .auto_shrink([false, false]);
+                    if let Some(y) = self.preview_scroll {
+                        area = area.vertical_scroll_offset(y);
+                    }
+                    area.show(ui, |ui| self.report_card(ui, theme, settings));
                 },
             );
         });
@@ -499,6 +586,21 @@ impl CoachView {
                 } else {
                     self.start(settings);
                 }
+            }
+            if !recording
+                && ui
+                    .add(
+                        Pad::new(theme, "Import a mix")
+                            .with_icon(Icon::Download)
+                            .size(130.0, 32.0)
+                            .enabled(self.importing.is_none()),
+                    )
+                    .on_hover_text(
+                        "Score a recording from any DJ app or mixer (or drop the file on the window)",
+                    )
+                    .clicked()
+            {
+                self.import.show_dialog();
             }
             if let Some(a) = &self.active {
                 let t = a.recorder.elapsed_s();
@@ -547,6 +649,28 @@ impl CoachView {
             "Records the master output and your moves, then scores every transition.".into()
         };
         ui.label(RichText::new(hint).size(12.0).color(p.text_faint));
+        if let Some(r) = &self.importing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!(
+                        "Importing {}: {}",
+                        r.file,
+                        r.progress.lock().unwrap()
+                    ))
+                    .size(12.0)
+                    .color(p.text),
+                );
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.label(
+                RichText::new("Drop a recorded mix to import it (add its tracks too, to attribute each transition).")
+                    .size(12.0)
+                    .color(p.success),
+            );
+        }
         if let Some((ok, msg)) = &self.notice {
             ui.label(
                 RichText::new(msg)
@@ -747,6 +871,9 @@ impl CoachView {
             ui.label(RichText::new(msg).color(p.text_dim));
             return;
         };
+        if let Some(imp) = &report.import {
+            import_banner(ui, theme, imp);
+        }
         for n in &report.notes {
             ui.label(RichText::new(n).size(12.0).color(p.warning));
         }
@@ -886,11 +1013,10 @@ impl CoachView {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} · {}  {} → {}",
+                            "{} · {}  {}",
                             t.index + 1,
                             clock(t.start_s),
-                            t.from_deck,
-                            t.to_deck
+                            t.route()
                         ))
                         .font(Theme::strong(13.0))
                         .color(p.text),
@@ -912,7 +1038,11 @@ impl CoachView {
                             RichText::new(format!(
                                 "{} · {}",
                                 if t.blend { "blend" } else { "cut" },
-                                t.mixed_by.label()
+                                if t.attribution.imported() {
+                                    t.attribution.label()
+                                } else {
+                                    t.mixed_by.label().to_owned()
+                                }
                             ))
                             .size(11.5)
                             .color(p.text_faint),
@@ -937,6 +1067,12 @@ impl CoachView {
                         let r = ui.add_sized(vec2(118.0, 18.0), egui::Label::new(label));
                         if targeted {
                             r.on_hover_text("This lesson targets this axis");
+                        } else if t.attribution.imported()
+                            && let Some(info) =
+                                wheelsync_coach::content::content().axis_info(a.key())
+                            && !info.imported.is_empty()
+                        {
+                            r.on_hover_text(&info.imported);
                         }
                         let (frac, color) = match ax.score {
                             Some(s) => (s / 100.0, score_color(theme, s)),
@@ -946,9 +1082,19 @@ impl CoachView {
                         ui.add_sized(
                             vec2(30.0, 18.0),
                             egui::Label::new(
-                                RichText::new(ax.score.map_or("n/a".into(), |s| format!("{s:.0}")))
-                                    .font(Theme::mono(12.0))
-                                    .color(color),
+                                RichText::new(ax.score.map_or_else(
+                                    // Imported: a check with no score is an estimate.
+                                    || {
+                                        if t.attribution.imported() {
+                                            "est.".into()
+                                        } else {
+                                            "n/a".into()
+                                        }
+                                    },
+                                    |s| format!("{s:.0}"),
+                                ))
+                                .font(Theme::mono(12.0))
+                                .color(color),
                             ),
                         );
                         ui.label(RichText::new(&ax.headline).size(12.0).color(if ax.fault {
@@ -1058,6 +1204,42 @@ impl CoachView {
                 });
             });
     }
+}
+
+/// An imported session's banner: the file, how far the analysis could attribute, the
+/// per-source alignment results and the standing hedge.
+fn import_banner(ui: &mut Ui, theme: &Theme, imp: &wheelsync_coach::report::ImportSummary) {
+    let p = theme.p;
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(radius::MEDIUM))
+        .inner_margin(Margin::same(space::M as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = space::XS;
+            ui.horizontal(|ui| {
+                caption(ui, theme, "IMPORTED");
+                ui.label(
+                    RichText::new(&imp.file_name)
+                        .font(Theme::strong(14.0))
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(imp.tier_label())
+                        .font(Theme::strong(11.5))
+                        .color(if imp.tier >= 2 { p.success } else { p.warning }),
+                );
+            });
+            ui.label(RichText::new(imp.hedge()).size(12.0).color(p.text_dim));
+            for s in &imp.sources {
+                ui.label(
+                    RichText::new(format!("{}: {}", s.label, s.describe()))
+                        .size(12.0)
+                        .color(if s.used { p.text } else { p.text_faint }),
+                );
+            }
+        });
 }
 
 /// Load-and-play: seek and start the deck.

@@ -532,7 +532,10 @@ pub fn backfill_guided(lib: &Library) -> Result<usize, LibraryError> {
         if row.status == SessionStatus::Analysed {
             let report = crate::load_report(lib, &row);
             if let Err(e) = report {
-                tracing::warn!("could not load the report of guided session {}: {e}", row.id);
+                tracing::warn!(
+                    "could not load the report of guided session {}: {e}",
+                    row.id
+                );
                 continue;
             }
             let row = SessionRow {

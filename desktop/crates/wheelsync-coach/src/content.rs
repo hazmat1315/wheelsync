@@ -144,6 +144,10 @@ pub struct AxisInfo {
     pub measures: String,
     pub explainer: String,
     pub limits: String,
+    /// What the check can and can't know from an imported recording (another DJ app's
+    /// mix, scored from the audio). Shown on imported report cards.
+    #[serde(default)]
+    pub imported: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -353,6 +357,27 @@ impl Content {
     /// and `none` never borrows from a fault band or vice versa: when nothing fits, no tip
     /// (the measured findings still show). `seed` rotates between equally good tips so the
     /// learner doesn't read the same sentence every session.
+    /// Only a tip written for exactly this band and context (no fallback). Hedged
+    /// `audio_only` copy must never fall back to a tip that asserts a measurement.
+    pub fn pick_exact(
+        &self,
+        axis: &str,
+        severity: Severity,
+        context: &str,
+        vars: &BTreeMap<&str, String>,
+        seed: usize,
+    ) -> Option<RenderedTip> {
+        let group: Vec<&Tip> = self
+            .tips
+            .get(axis)?
+            .iter()
+            .filter(|t| t.severity == severity.key() && t.context == context)
+            .filter(|t| t.vars.iter().all(|v| vars.contains_key(v.as_str())))
+            .collect();
+        (!group.is_empty())
+            .then(|| RenderedTip::render(axis, severity, group[seed % group.len()], vars))
+    }
+
     pub fn pick(
         &self,
         axis: &str,
@@ -482,6 +507,42 @@ pub fn severity_of(a: &AxisReport) -> Option<Severity> {
 /// The tip context (`content/coach/README.md`, "Contexts") that best describes what was
 /// measured on this axis.
 pub fn context_of(a: &AxisReport, t: &TransitionReport, sev: Severity) -> &'static str {
+    let ctx = measured_context(a, t, sev);
+    if t.attribution.imported() {
+        imported_context(a.axis, ctx)
+    } else {
+        ctx
+    }
+}
+
+/// Contexts that describe the control log (README: "available for in-app recordings
+/// only"), mapped to what an imported recording actually measured. Without this an
+/// imported mix could get a tip about a fader position or an EQ boost nobody logged.
+fn imported_context(axis: Axis, ctx: &'static str) -> &'static str {
+    match (axis, ctx) {
+        (_, "fader_position" | "eq_boost" | "corrected") => "general",
+        // "While both decks were up" needs deck state; the dip itself was measured.
+        (Axis::DeadAir, "during_blend") => "general",
+        // Wheelsync's limiter isn't on another app's master.
+        (Axis::Clipping, "during_blend" | "limiter") => "near_limit",
+        _ => ctx,
+    }
+}
+
+/// Context for an estimated (unscored) axis of an imported recording: the hedged
+/// `audio_only` tips. `None` when there is no estimate to talk about.
+pub fn estimate_severity(a: &AxisReport) -> Option<Severity> {
+    // `unclear` (nothing to compare) and `unattributed` (needs the source tracks) carry
+    // no judgement either way, so no tip.
+    match a.metrics.get("estimate").and_then(Value::as_str)? {
+        "steady" => Some(Severity::Clean),
+        "loose" => Some(Severity::Mild),
+        "unsteady" => Some(Severity::Bad),
+        _ => None,
+    }
+}
+
+fn measured_context(a: &AxisReport, t: &TransitionReport, sev: Severity) -> &'static str {
     let m = &a.metrics;
     match a.axis {
         Axis::DeadAir => {
@@ -501,6 +562,8 @@ pub fn context_of(a: &AxisReport, t: &TransitionReport, sev: Severity) -> &'stat
         Axis::GainMatch => {
             let step = num(m, "step_lu").unwrap_or(0.0);
             let bump = num(m, "blend_bump_lu").unwrap_or(0.0);
+            // Unknown for imported recordings (no deck state).
+            let trim_known = num(m, "incoming_trim_db").is_some();
             let trim = num(m, "incoming_trim_db").unwrap_or(0.0);
             let fader = num(m, "incoming_gain_db").unwrap_or(0.0);
             let (lo, hi) = content().practice_target_lufs;
@@ -515,7 +578,7 @@ pub fn context_of(a: &AxisReport, t: &TransitionReport, sev: Severity) -> &'stat
                 "blend_bump"
             } else if step < 0.0 && fader < -1.0 {
                 "fader_position"
-            } else if trim.abs() < 0.05 && step.abs() > 3.0 && sev == Severity::Bad {
+            } else if trim_known && trim.abs() < 0.05 && step.abs() > 3.0 && sev == Severity::Bad {
                 "loudness_mismatch_tracks"
             } else if step > 0.0 {
                 "incoming_louder"
@@ -649,8 +712,11 @@ pub fn vars_of<'a>(a: &AxisReport, t: &TransitionReport, ctx: &str) -> BTreeMap<
                 v.insert("at", clock(w));
             }
             // Drift is measured as the incoming deck against the outgoing one, and the
-            // correction (pitch/jog) belongs on the incoming deck.
-            v.insert("deck", "incoming track".into());
+            // correction (pitch/jog) belongs on the incoming deck. Audio-only imports
+            // can't attribute it: tips that name a deck are skipped.
+            if t.attribution.per_deck() {
+                v.insert("deck", "incoming track".into());
+            }
         }
         Axis::PhraseAlignment => {
             if let Some(b) = num(m, "bar_offset_beats").or_else(|| num(m, "incoming_off_bar_beats"))
@@ -671,6 +737,12 @@ pub fn vars_of<'a>(a: &AxisReport, t: &TransitionReport, ctx: &str) -> BTreeMap<
 /// The content-library tip for one axis of a transition (`None` when the axis didn't
 /// apply). `seed` rotates between equally specific tips.
 pub fn card_tip(a: &AxisReport, t: &TransitionReport, seed: usize) -> Option<RenderedTip> {
+    if a.score.is_none() {
+        // An estimate (imported, audio only): hedged copy from the `audio_only` tips.
+        let sev = estimate_severity(a)?;
+        let vars = vars_of(a, t, "audio_only");
+        return content().pick_exact(a.axis.key(), sev, "audio_only", &vars, seed);
+    }
     let sev = severity_of(a)?;
     let ctx = context_of(a, t, sev);
     let vars = vars_of(a, t, ctx);
@@ -1414,6 +1486,7 @@ mod tests {
             drift_point_s: None,
             from_position_s: None,
             to_position_s: None,
+            attribution: crate::report::Attribution::Engine,
         }
     }
 

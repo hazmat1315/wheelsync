@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use wheelsync_audio::EngineHandle;
 use wheelsync_audio::output::BitDepth;
 use wheelsync_library::settings::CoachSettings;
-use wheelsync_library::{KIND_FREE, KIND_GUIDED, Library, LibraryError, SessionRow};
+use wheelsync_library::{KIND_FREE, KIND_GUIDED, KIND_IMPORTED, Library, LibraryError, SessionRow};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PracticeError {
@@ -24,6 +24,8 @@ pub enum PracticeError {
     Library(#[from] LibraryError),
     #[error("analysis: {0}")]
     Analyse(#[from] AnalyseError),
+    #[error("import: {0}")]
+    Import(#[from] crate::import::ImportError),
 }
 
 /// A recording in progress, with its library row.
@@ -269,6 +271,67 @@ pub fn analyse_and_store(
     }
 }
 
+/// Import a recording from any DJ app ("score any mix"): convert it into a new session
+/// directory under `root`, store it as an [`KIND_IMPORTED`] session (no event log, no
+/// deck metadata), analyse it (aligning `sources` when given) and store the report.
+/// A file that can't be read or is too short leaves nothing behind; an analysis failure
+/// leaves a `failed` row with the reason (re-analysable).
+pub fn import_mix(
+    library: &Mutex<Library>,
+    root: &Path,
+    src: &Path,
+    sources: Vec<crate::session::SourceTrack>,
+    weights: &[u8; 5],
+    progress: crate::import::Progress,
+) -> Result<(i64, SessionReport), PracticeError> {
+    let dir = new_session_dir(root);
+    progress("Converting the recording…");
+    let converted = match crate::import::convert(src, &dir, progress) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e.into());
+        }
+    };
+    let info = crate::session::ImportInfo {
+        file_name: src
+            .file_name()
+            .map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned()),
+        original_path: src.to_owned(),
+        sources,
+    };
+    let session = crate::import::session(&dir, converted, info);
+    if let Err(e) = session.save() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e.into());
+    }
+    let id = {
+        let lib = library.lock().unwrap();
+        let id = lib.create_session_kind(
+            &dir,
+            converted.sample_rate,
+            converted.bits.bits(),
+            KIND_IMPORTED,
+            None,
+        )?;
+        lib.finish_session_recording(id, converted.duration_s)?;
+        id
+    };
+    match crate::import::analyse_imported(&session, weights, progress) {
+        Ok(report) => {
+            store_report(&library.lock().unwrap(), id, &report)?;
+            Ok((id, report))
+        }
+        Err(e) => {
+            let _ = library
+                .lock()
+                .unwrap()
+                .mark_session_failed(id, Some(&error_json(&e)));
+            Err(e.into())
+        }
+    }
+}
+
 /// Write the report as Markdown (`report.md`) into the session directory.
 pub fn export_markdown(
     dir: &Path,
@@ -295,6 +358,7 @@ pub fn drill_of(row: &SessionRow) -> Option<DrillPlan> {
 pub fn report_title(row: &SessionRow) -> String {
     let what = match row.kind.as_str() {
         KIND_GUIDED => "Guided first mix",
+        KIND_IMPORTED => "Imported mix",
         k => DrillKind::from_key(k).map_or("Practice mix", DrillKind::label),
     };
     match row

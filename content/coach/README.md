@@ -81,7 +81,9 @@ polished 90 to 100.
 
 `[[axis]]` with `id`, `name`, `scored` (bool), `measures` (what the number is),
 `explainer` (why it matters, for an info popover), `limits` (what the check cannot
-know, shown so the coach stays honest).
+know, shown so the coach stays honest), and optional `imported` (what the check can
+and cannot know from an imported recording scored from the mixed audio; shown on
+imported report cards).
 
 ## tips/<axis>.toml
 
@@ -125,7 +127,7 @@ equal matches, rotate so the learner does not see the same sentence every sessio
 | dead_air | `general`, `short_overlap`, `during_blend`, `incoming_late`, `outgoing_tail`, `multiple`, `deliberate_pause` |
 | gain_match | `general`, `set_level`, `incoming_louder`, `incoming_quieter`, `fader_position`, `blend_bump`, `loudness_mismatch_tracks` |
 | clipping | `general`, `near_limit`, `limiter`, `during_blend`, `eq_boost`, `single_track`, `full_scale`, `true_peak` |
-| beat_drift | `general`, `corrected`, `start`, `end`, `steady_growth`, `oscillating`, `low_confidence` |
+| beat_drift | `general`, `corrected`, `start`, `end`, `steady_growth`, `oscillating`, `low_confidence`, `audio_only` |
 | phrase_alignment | `general`, `overlap_length`, `incoming_start`, `outgoing_cut`, `low_confidence` |
 | key_clash | `same_key`, `adjacent`, `relative`, `two_steps`, `distant`, `low_confidence` |
 
@@ -134,6 +136,17 @@ Some contexts depend on the control-event log, not the audio alone:
 attribution. These are available for in-app recordings only. `low_confidence`
 tips exist for when the grid or key reading is uncertain, so the coach can hedge
 instead of asserting.
+
+### Imported recordings (Phase 3)
+
+A mix imported from another DJ app has no control-event log. The engine remaps the
+contexts above that need one (`fader_position`, `eq_boost`, `corrected`, dead air
+`during_blend` become `general`; clipping `during_blend`/`limiter` become
+`near_limit`) and never fills `{deck}` unless the source tracks were aligned to the
+recording (Tier 2). Beat drift without alignment is an estimate, not a score: it
+picks only tips with context `audio_only` (no fallback), at severity `none`
+(steady), `mild` (loose) or `bad` (unsteady). Those tips must not quote
+milliseconds or name a deck; they may use `at`.
 
 ## onboarding.toml
 
